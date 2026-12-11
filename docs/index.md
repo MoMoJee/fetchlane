@@ -13,5 +13,6 @@
 | [开发](development.md) | 研发、验证和 Git 流程 | 初始化阶段可用 |
 | [文档规范](documentation.md) | 文档定位、命名和维护 | 当前规范 |
 | [运维](operations/index.md) | 部署与私有运维登记入口 | 规划 |
+| [首版执行手册](plan/first-release/index.md) | 工程基线、React 页面、实施任务与测试运行 | ready |
 | [计划](plan/index.md) | 在办与历史工作的入口 | 当前索引 |
 | [变更记录](changelog/index.md) | 已完成变更和验证的入口 | 当前索引 |

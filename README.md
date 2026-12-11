@@ -7,6 +7,7 @@ FetchLane 是规划中的多用户大文件下载服务。使用者可以通过 
 - [文档索引](docs/index.md)
 - [首版需求与验收](docs/requirements.md)
 - [架构设计](docs/architecture.md)
+- [首版执行手册](docs/plan/first-release/index.md)
 - [首版验收](docs/acceptance.md)
 - [部署与运维入口](docs/operations/index.md)
 

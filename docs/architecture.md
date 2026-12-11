@@ -4,7 +4,7 @@
 
 ## 应用和数据流
 
-首版计划使用单机 Go 应用与 SQLite。应用提供 Web、HTTP API、授权、调度与管理员总览。SQLite 保存用户、策略、任务、作业关联、文件归属、检查点和审计元数据。下载内容与归档存放在文件系统。
+首版使用单机 Go 应用与 SQLite，面板用 React、TypeScript 和 Vite，生产通过 Go 同源提供。应用提供 Web、HTTP API、授权、调度与管理员总览。具体页面与接口见 [React 实施方案](plan/first-release/web.md) 和 [数据与 API 契约](plan/first-release/backend-contracts.md)。SQLite 保存用户、策略、任务、作业关联、文件归属、检查点和审计元数据。下载内容与归档存放在文件系统。
 
 本地账号由管理员通过 SSH 管理命令创建。公司 OIDC 回调校验发行方、受众、签名和请求关联，以 `(issuer, sub)` 复用用户。通过公司统一入口准入的组织用户首次登录时自动开户。FetchLane API Token 代表已存在的用户。下载器凭据存于后端凭据管理，百度 OAuth 专供适配器使用。真实 OIDC 配置由部署人员登记。
 
