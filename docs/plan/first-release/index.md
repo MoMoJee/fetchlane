@@ -1,6 +1,6 @@
 # FetchLane 首版执行手册
 
-> 任务 `2026-12-12-02-first-release-delivery` · 2026-12-12 · ready
+> 任务 `2026-12-12-02-first-release-delivery` · 2026-12-12 · in-progress
 
 首版采用 Go + SQLite 后端与 React + TypeScript 前端。同一 Go 服务提供 Web 面板和 API。迅雷与百度网盘是必需后端，aria2 为可选。有真实账号或部署依赖的任务在联调时接入，应用骨架、受控夹具和数据库可立即开工。
 
