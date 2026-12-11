@@ -1,0 +1,15 @@
+# 下载器能力表
+
+> 最近核对 2026-12-12 · 首版目标及文档核查，现场能力待验证
+
+| 后端 | 首版地位 | 输入与能力声明 | 接入和验收证据 |
+|---|---|---|---|
+| 迅雷 | 必需 | 候选 HTTP、HTTPS、FTP、磁力、种子与迅雷链接，逐项实测确定。声明进度、取消、续传、作业关联、产物和清理、会员能力及各参数实际范围。 | E01、E07、E08、E11、E15。记录会员状态、输入到产物的绑定以及尚不可用的参数。 |
+| 百度网盘 | 必需 | 使用百度网盘专用协议，接收获授权网盘路径、文件标识、无提取码或带提取码分享。声明 OAuth 目录及账号权益、转存与状态查询、下载地址、Range、错误透传及临时转存清理。 | E18。由真实账号测准入与能力，记录路径与文件标识下载、两类分享尝试、授权内转存链路和实际错误。 |
+| aria2 | 可选 | 可作为普通 HTTP(S) 后端及基线候选。所支持的其他协议、并发、限速、断点、取消与原始错误按实测登记。 | 启用时按 E08、E09、E17 记录真实结果。原始错误契约始终覆盖 aria2 的消息结构。 |
+
+## 百度网盘技术依据与能力检查
+
+- 百度官方 Go SDK 提供目录级 OAuth、文件列举、元信息与下载调用。FAQ 的 `dir` 用来限定查询路径，最终访问范围仍须验证授权结果及应用侧约束。实施时验证授权回调、凭据有效期及失效后的重新授权，在受控环境检查授权目录、转存、容量和权益。 [百度网盘 Go SDK](https://github.com/baidu-netdisk/baidu-drive-sdk-go) · [开放平台指定目录说明](https://help.baidu.com/question?class=0&id=1002139&prod_id=257)
+- 开放平台 FAQ 将分享接口限定在开放平台创建与获授权的链接，并注明企业开发者限制。百度官方工具文档给出无码分享、内嵌提取码或单独提供提取码、指定转存目录、等待异步转存再下载的流程。FetchLane 尝试处理两类分享，验收按真实账号权限记录每类结果。 [开放平台分享限制](https://help.baidu.com/question?class=0&id=1002133&prod_id=257) · [百度 CLI 下载与转存文档](https://github.com/baidu-netdisk/bdpan-storage/blob/main/skills/baidu-drive/reference/bdpan-commands.md#download---下载文件)
+- 开放平台支持 HTTP Range，客户端负责组装。百度对超过 50 MiB 的下载有 User-Agent 要求，验收使用符合要求的原生客户端标识。百度 FAQ 说明超级会员不受该下载限速策略约束，实际速度仍按账号和链路采样。 [Range 说明](https://help.baidu.com/question?class=0&id=1002150&prod_id=257) · [User-Agent 说明](https://help.baidu.com/question?class=0&id=1002117&prod_id=257) · [会员限速说明](https://help.baidu.com/question?class=0&id=1002116&prod_id=257)

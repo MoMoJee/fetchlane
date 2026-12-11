@@ -1,0 +1,14 @@
+{
+  "scheduler": {
+    "max_running_tasks": 16,
+    "default_user_max_running_tasks": 4
+  },
+  "storage": {
+    "default_user_quota_bytes": 53687091200,
+    "file_retention_seconds": 604800,
+    "zip_retention_seconds": 86400
+  },
+  "recovery": {
+    "max_checkpoint_interval_seconds": 300
+  }
+}
