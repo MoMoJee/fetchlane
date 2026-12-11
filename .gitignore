@@ -1,0 +1,31 @@
+# Local environment and runtime configuration
+/.env
+/.env.*
+/config/local/
+/config/private/
+*.local.yaml
+*.local.yml
+*.local.toml
+*.local.json
+*.pem
+*.key
+
+# Runtime data and caches
+/data/
+/cache/
+/tmp/
+/logs/
+*.sqlite
+*.sqlite3
+*.sqlite-wal
+*.sqlite-shm
+*.sqlite3-wal
+*.sqlite3-shm
+
+# Build and test output
+/bin/
+/dist/
+/coverage/
+*.test
+*.prof
+/node_modules/
