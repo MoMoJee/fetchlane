@@ -1,6 +1,6 @@
 # 数据、API 与任务执行契约
 
-> 2026-12-12 · 待实施 · [执行手册索引](index.md)
+> 2026-12-12 · Web 相关契约已核对 · [执行手册索引](index.md)
 
 先建立 OpenAPI 和迁移，再按 [任务清单](implementation.md) 分批提交。接口统一前缀 `/api/v1`，OIDC 跳转与探活独立。Go 的 HTTP 层负责解析与序列化，授权与业务规则进入共享服务层，Web 和外部调用走同一规则。
 
@@ -16,12 +16,20 @@
 
 SQLite 迁移按版本与校验值登记，单实例执行并拦截未知较高版本。每次迁移测试空库、上一个版本、有历史行和失败回滚。事务提交后才向调用者报告已确认；读写事务使用上下文超时，忙等待及时退回可解释错误。
 
+## Web 接口的可见范围
+
+- 个人任务和文件按所有者读取。文件列表的 `task_title` 复用任务显示名。`is_archive` 区分平台打包产物和下载的原始 ZIP，`in_active_archive` 标记打包占用。删除时服务端重新检查占用和读取状态。
+- 打包列表返回创建时间和文件数。详情按输入顺序返回 `inputs`，包含仍能查到的原名、来源任务和包内名称。原文件清理后，无法确定的字段留空。
+- 个人 Token 列表隐藏代签人 ID，保留本人签发的标识。管理员查询用户 Token 时可见签发人。两种列表均不返回明文。
+- 管理队列和管理任务详情返回 `owner_name` 与 `owner_id`。队列筛选 `status=active` 与总览的运行数同口径，包括派发、下载、核对、取消中和保存。管理用户列表先按 `q` 匹配姓名片段或完整 ID，再取最多 100 人。`running_limit` 给出可设的并发上限。
+- 普通下载器接口移除了 `slots`。依赖该字段的管理客户端需使用管理接口。字段定义见 [OpenAPI](../../../api/openapi.yaml)。
+
 ## API 操作与结果
 
 | 操作 | 主要输入与输出 | 权限与失败 |
 |---|---|---|
 | `GET /api/v1/session`、`POST /api/v1/session/local`、`DELETE /api/v1/session`；`GET /auth/oidc/start`、`GET /auth/oidc/callback` | 返回用户、角色与 CSRF 元数据；本地登录成功和 OIDC 回调建立会话，退出立即失效。 | 校验来源、口令频率登录限制、OIDC state/nonce/PKCE/签名/issuer/audience 与站内返回路径；接受的组织用户按主体自动开通。 |
-| `GET /api/v1/downloaders` | 返回已获准的后端、来源类型、显式参数范围、默认、限制、健康与能力版本。 | 普通用户只看可申请后端，与提交时同一服务再次校验。参数声明含 `name`、`type`、`label`、适用的上下界和单位。后端声明 `parameter_mode`，未显式提交的参数使用引擎默认值。 |
+| `GET /api/v1/downloaders` | 按当前账号策略返回获准的下载器、来源类型、协议、参数和可用状态。槽位仅由管理接口返回。 | 普通用户只看可申请后端，与提交时同一服务再次校验。参数声明含 `name`、`type`、`label`、适用的上下界和单位。后端声明 `parameter_mode`，未显式提交的参数使用引擎默认值。 |
 | `POST /api/v1/tasks`、`GET /api/v1/tasks`、`GET /api/v1/tasks/{id}` | `source` 区分 `url`、`baidu_path`、`baidu_file_id`、`baidu_share`；`selection.mode` 为 `smart`/`manual`，后者必带 `downloader_id`；`options` 按能力声明。创建返回 `202` 和任务 ID，列表用游标及 `status`、`downloader_id` 筛选。 | 读写均校验归属。按用户与操作对 `Idempotency-Key` 去重；同键同规范化请求返回原任务，同键异参 `409`。 |
 | `POST /api/v1/tasks/{id}/cancel`、`POST /api/v1/tasks/{id}/retry` | 排队取消可立即终止，已派发使用 `202` 及取消中状态。重试返回原任务的新尝试或已有重试结果。 | 取消是幂等的，重试需要幂等键及许可的状态；终态冲突 `409`，跨用户按无权可见对象处理。 |
 | `GET /api/v1/files`、`GET /api/v1/files/{id}`、`GET`/`HEAD /api/v1/files/{id}/content` | 分页元数据、大小、摘要、归属、有效期；内容提供 `Content-Length`、`Content-Disposition`、`Accept-Ranges`、稳定 ETag，单范围返回 `206` 与 `Content-Range`。 | 在读元数据与开启内容前校验权限、可用状态与引用，范围不满足返回 `416`，多范围明确拒绝。成功传完请求数据才刷新取回时间；`HEAD` 和断开失败不刷新。 |

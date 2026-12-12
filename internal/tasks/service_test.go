@@ -179,8 +179,26 @@ func TestE05ToE13BrowserAPIIsolationDeliveryAndArchive(t *testing.T) {
 			t.Fatal(resp.Code, resp.Body.String())
 		}
 	}
+	if listing := request(mux, "GET", "/api/v1/files", "", a, nil); listing.Code != 200 || !strings.Contains(listing.Body.String(), `"in_active_archive":true`) {
+		t.Fatal(listing.Code, listing.Body.String())
+	}
 	if err := s.archiveTick(ctx); err != nil {
 		t.Fatal(err)
+	}
+	listed := request(mux, "GET", "/api/v1/files", "", a, nil)
+	if listed.Code != 200 || strings.Contains(listed.Body.String(), `"in_active_archive":true`) || !strings.Contains(listed.Body.String(), `"is_archive":true`) || !strings.Contains(listed.Body.String(), `"is_archive":false`) {
+		t.Fatal(listed.Code, listed.Body.String())
+	}
+	var ownedArchive string
+	if err := s.DB.QueryRow(`SELECT id FROM archives WHERE owner_id=?`, userA.ID).Scan(&ownedArchive); err != nil {
+		t.Fatal(err)
+	}
+	detail := request(mux, "GET", "/api/v1/archives/"+ownedArchive, "", a, nil)
+	if detail.Code != 200 || !strings.Contains(detail.Body.String(), `"stored_name":"same.bin"`) || !strings.Contains(detail.Body.String(), `"task_title":"same.bin"`) || strings.Contains(detail.Body.String(), "a.example") || !strings.Contains(detail.Body.String(), `"file_count":1`) {
+		t.Fatal(detail.Code, detail.Body.String())
+	}
+	if other := request(mux, "GET", "/api/v1/archives/"+ownedArchive, "", b, nil); other.Code != 404 {
+		t.Fatal(other.Code)
 	}
 	var zipPath sql.NullString
 	if err := s.DB.QueryRow(`SELECT f.relative_path FROM archives a LEFT JOIN files f ON f.id=a.destination_id WHERE a.owner_id=?`, userA.ID).Scan(&zipPath); err != nil || !zipPath.Valid {
@@ -216,6 +234,16 @@ func TestE04TokenAndBaiduUnavailable(t *testing.T) {
 	response := request(mux, "POST", uri, `{"label":"fixture"}`, admin, map[string]string{"X-CSRF-Token": csrf})
 	if response.Code != 201 {
 		t.Fatal(response.Code, response.Body.String())
+	}
+	for _, tc := range []struct {
+		path       string
+		cookie     *http.Cookie
+		showIssuer bool
+	}{{"/api/v1/tokens", c, false}, {uri, admin, true}} {
+		list := request(mux, "GET", tc.path, "", tc.cookie, nil)
+		if list.Code != 200 || !strings.Contains(list.Body.String(), `"fixture"`) || strings.Contains(list.Body.String(), `"issued_by"`) != tc.showIssuer {
+			t.Fatal(list.Code, list.Body.String())
+		}
 	}
 	var issued map[string]string
 	_ = json.Unmarshal(response.Body.Bytes(), &issued)
@@ -265,6 +293,9 @@ func TestE08E09CapabilitiesAndHotPolicy(t *testing.T) {
 		var task Task
 		_ = json.Unmarshal(w.Body.Bytes(), &task)
 		return task, w.Code
+	}
+	if w := request(mux, "GET", "/api/v1/downloaders", "", a, nil); w.Code != 200 || !strings.Contains(w.Body.String(), `"parameter_mode":"configurable"`) || !strings.Contains(w.Body.String(), `"protocols":["http","https"`) {
+		t.Fatal(w.Code, w.Body.String())
 	}
 	smart := `{"source":{"kind":"url","url":"https://example.invalid/test"},"selection":{"mode":"smart"},"options":{"split":4,"resume":false}}`
 	manual := strings.Replace(smart, `"mode":"smart"`, `"mode":"manual","downloader_id":"xunlei"`, 1)
@@ -319,6 +350,18 @@ func TestE08E09CapabilitiesAndHotPolicy(t *testing.T) {
 	if tsk, _ := svc.get(ctx, alice.ID, a2.ID); tsk.Reason != "user_concurrency" {
 		t.Fatal(tsk)
 	}
+	ownTask := request(mux, "GET", "/api/v1/tasks/"+a1.ID, "", a, nil)
+	if ownTask.Code != 200 || strings.Contains(ownTask.Body.String(), `"owner_name"`) || strings.Contains(ownTask.Body.String(), `"owner_id"`) {
+		t.Fatal(ownTask.Code, ownTask.Body.String())
+	}
+	users := request(mux, "GET", "/api/v1/admin/users?q=LIC", "", admin, nil)
+	if users.Code != 200 || !strings.Contains(users.Body.String(), alice.ID) || strings.Contains(users.Body.String(), `"display_name":"admin"`) {
+		t.Fatal(users.Code, users.Body.String())
+	}
+	active := request(mux, "GET", "/api/v1/admin/queue?status=active", "", admin, nil)
+	if active.Code != 200 || !strings.Contains(active.Body.String(), `"owner_name":"alice"`) || !strings.Contains(active.Body.String(), a1.ID) || strings.Contains(active.Body.String(), a2.ID) {
+		t.Fatal(active.Code, active.Body.String())
+	}
 	route := "/api/v1/admin/users/" + alice.ID + "/policy"
 	change := func(body string, want int) {
 		t.Helper()
@@ -341,7 +384,7 @@ func TestE08E09CapabilitiesAndHotPolicy(t *testing.T) {
 	if task, _ := svc.get(ctx, alice.ID, a1.ID); task.State != "dispatching" {
 		t.Fatal("running attempt was preempted", task)
 	}
-	if w := request(mux, "GET", "/api/v1/downloaders", "", a, nil); w.Code != 200 || !strings.Contains(w.Body.String(), `"parameter_mode":"configurable"`) || !strings.Contains(w.Body.String(), `"protocols":["http","https"`) {
+	if w := request(mux, "GET", "/api/v1/downloaders", "", a, nil); w.Code != 200 || strings.Contains(w.Body.String(), `"aria2"`) || strings.Contains(w.Body.String(), `"slots"`) || !strings.Contains(w.Body.String(), `"xunlei"`) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	if _, status := create("disallowed", smart, a, csrf); status != 422 {

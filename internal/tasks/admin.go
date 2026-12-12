@@ -23,6 +23,7 @@ type policy struct {
 	Version     int      `json:"version"`
 }
 type profile struct {
+	RunningLimit  int    `json:"running_limit"`
 	ID            string `json:"id"`
 	Name          string `json:"display_name"`
 	Role          string `json:"role"`
@@ -111,14 +112,21 @@ func (s Service) registerAdmin(mux *http.ServeMux) {
 				return err
 			}
 		}
-		rows, err := s.DB.QueryContext(r.Context(), `SELECT `+taskFields+` FROM tasks WHERE (?='' OR owner_id=?) AND (?='' OR backend=?) AND (?='' OR state=?) AND (?='' OR (created_at,id)<(?,?)) ORDER BY created_at DESC,id DESC LIMIT 51`, user, user, backend, backend, state, state, cursor, cutoff, cursor)
+		rows, err := s.DB.QueryContext(r.Context(), `SELECT `+taskFields+`,owner_id,(SELECT display_name FROM users WHERE id=tasks.owner_id) FROM tasks WHERE (?='' OR owner_id=?) AND (?='' OR backend=?) AND (?='' OR state=? OR (?='active' AND state IN ('dispatching','running','cancel_requested','reconciling','finalizing'))) AND (?='' OR (created_at,id)<(?,?)) ORDER BY created_at DESC,id DESC LIMIT 51`, user, user, backend, backend, state, state, state, cursor, cutoff, cursor)
 		if err != nil {
 			return err
 		}
 		defer rows.Close()
-		items := []Task{}
+		type queueItem struct {
+			Task
+			OwnerID   string `json:"owner_id"`
+			OwnerName string `json:"owner_name"`
+		}
+		items := []queueItem{}
 		for rows.Next() {
-			item, err := scanTask(rows)
+			var item queueItem
+			task, err := scanTask(rows, &item.OwnerID, &item.OwnerName)
+			item.Task = task
 			if err != nil {
 				return err
 			}
@@ -138,7 +146,11 @@ func (s Service) registerAdmin(mux *http.ServeMux) {
 	for _, pattern := range []string{"GET /api/v1/admin/users", "GET /api/v1/admin/users/{id}"} {
 		mux.HandleFunc(pattern, s.admin(func(w http.ResponseWriter, r *http.Request, _ identity.Principal) error {
 			id := r.PathValue("id")
-			rows, err := s.DB.QueryContext(r.Context(), `SELECT u.id,u.display_name,u.role,u.disabled,COALESCE((SELECT sum(bytes) FROM files WHERE owner_id=u.id),0),COALESCE(p.quota_bytes,?),COALESCE(p.max_running,?),COALESCE(p.priority,0),p.downloaders_json,COALESCE(p.version,0),(SELECT count(*) FROM tasks WHERE owner_id=u.id AND state IN ('running','dispatching','reconciling','cancel_requested','finalizing')),(SELECT COALESCE(sum(reserved_bytes),0) FROM tasks WHERE owner_id=u.id)+(SELECT COALESCE(sum(reserved_bytes),0) FROM archives WHERE owner_id=u.id),(SELECT sum(speed_bps) FROM tasks WHERE owner_id=u.id AND state='running' AND sample_at>=unixepoch()-15) FROM users u LEFT JOIN user_policies p ON p.user_id=u.id WHERE (?='' OR u.id=?) ORDER BY u.created_at DESC LIMIT 100`, s.QuotaBytes, s.UserMaxRunning, id, id)
+			var search string
+			if id == "" {
+				search = r.URL.Query().Get("q")
+			}
+			rows, err := s.DB.QueryContext(r.Context(), `SELECT u.id,u.display_name,u.role,u.disabled,COALESCE((SELECT sum(bytes) FROM files WHERE owner_id=u.id),0),COALESCE(p.quota_bytes,?),COALESCE(p.max_running,?),COALESCE(p.priority,0),p.downloaders_json,COALESCE(p.version,0),(SELECT count(*) FROM tasks WHERE owner_id=u.id AND state IN ('running','dispatching','reconciling','cancel_requested','finalizing')),(SELECT COALESCE(sum(reserved_bytes),0) FROM tasks WHERE owner_id=u.id)+(SELECT COALESCE(sum(reserved_bytes),0) FROM archives WHERE owner_id=u.id),(SELECT sum(speed_bps) FROM tasks WHERE owner_id=u.id AND state='running' AND sample_at>=unixepoch()-15) FROM users u LEFT JOIN user_policies p ON p.user_id=u.id WHERE (?='' OR u.id=?) AND (?='' OR u.id=? OR instr(lower(u.display_name),lower(?))>0) ORDER BY u.created_at DESC,u.id LIMIT 100`, s.QuotaBytes, s.UserMaxRunning, id, id, search, search, search)
 			if err != nil {
 				return err
 			}
@@ -152,6 +164,7 @@ func (s Service) registerAdmin(mux *http.ServeMux) {
 				if err := rows.Scan(&p.ID, &p.Name, &p.Role, &p.Disabled, &used, &quota, &p.Policy.MaxRunning, &p.Policy.Priority, &engines, &p.Policy.Version, &p.Running, &reserved, &speed); err != nil {
 					return err
 				}
+				p.RunningLimit = s.MaxRunning
 				p.Bytes = strconv.FormatInt(used, 10)
 				p.Reserved = strconv.FormatInt(reserved, 10)
 				if speed.Valid {
@@ -295,6 +308,9 @@ func (s Service) listTokens(w http.ResponseWriter, r *http.Request, _ identity.P
 		var scopes sql.NullString
 		if err := rows.Scan(&t.ID, &t.Label, &t.Created, &t.Expires, &t.Revoked, &t.IssuedBy, &t.LastUsed, &scopes); err != nil {
 			return err
+		}
+		if r.Pattern == "GET /api/v1/tokens" && t.IssuedBy != nil && *t.IssuedBy != r.PathValue("id") {
+			t.IssuedBy = nil
 		}
 		if scopes.Valid {
 			if err := json.Unmarshal([]byte(scopes.String), &t.Scopes); err != nil {

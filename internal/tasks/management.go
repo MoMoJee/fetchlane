@@ -102,10 +102,10 @@ func (s Service) currentAlerts(stamp time.Time, disks map[string]map[string]any,
 func (s Service) adminTask(w http.ResponseWriter, r *http.Request, _ identity.Principal) error {
 	ctx := r.Context()
 	id := r.PathValue("id")
-	var owner, requested, selection, volume, host string
+	var owner, ownerName, requested, selection, volume, host string
 	var attempts int
 	var started, finished sql.NullInt64
-	err := s.DB.QueryRowContext(ctx, `SELECT owner_id,requested_backend,selection_reason,staging_volume,source_host,retries,started_at,finished_at FROM tasks WHERE id=?`, id).Scan(&owner, &requested, &selection, &volume, &host, &attempts, &started, &finished)
+	err := s.DB.QueryRowContext(ctx, `SELECT owner_id,(SELECT display_name FROM users WHERE id=tasks.owner_id),requested_backend,selection_reason,staging_volume,source_host,retries,started_at,finished_at FROM tasks WHERE id=?`, id).Scan(&owner, &ownerName, &requested, &selection, &volume, &host, &attempts, &started, &finished)
 	if errors.Is(err, sql.ErrNoRows) {
 		return missing()
 	}
@@ -116,7 +116,7 @@ func (s Service) adminTask(w http.ResponseWriter, r *http.Request, _ identity.Pr
 	if err != nil {
 		return err
 	}
-	httpapi.WriteJSON(w, 200, map[string]any{"task": item, "owner_id": owner, "requested_backend": requested, "selection_reason": selection, "staging_volume": volume, "source_host": host, "retries": attempts, "started_at": nullableInt(started), "finished_at": nullableInt(finished)})
+	httpapi.WriteJSON(w, 200, map[string]any{"task": item, "owner_id": owner, "owner_name": ownerName, "requested_backend": requested, "selection_reason": selection, "staging_volume": volume, "source_host": host, "retries": attempts, "started_at": nullableInt(started), "finished_at": nullableInt(finished)})
 	return nil
 }
 

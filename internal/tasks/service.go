@@ -246,14 +246,15 @@ const taskFields = `id,state,backend,progress,created_at,revision,error_json,rea
 
 type scanner interface{ Scan(...any) error }
 
-func scanTask(row scanner) (Task, error) {
+func scanTask(row scanner, extra ...any) (Task, error) {
 	var t Task
 	var timestamp int64
 	var errorJSON, sourceJSON, failoverJSON []byte
 	var received, total, speed, sampled, started, finished sql.NullInt64
 	var result int64
 	var file sql.NullString
-	err := row.Scan(&t.ID, &t.State, &t.Backend, &t.Progress, &timestamp, &t.Revision, &errorJSON, &t.Reason, &sourceJSON, &received, &total, &speed, &t.SpeedSource, &sampled, &result, &started, &finished, &t.NativeState, &file, &failoverJSON)
+	columns := []any{&t.ID, &t.State, &t.Backend, &t.Progress, &timestamp, &t.Revision, &errorJSON, &t.Reason, &sourceJSON, &received, &total, &speed, &t.SpeedSource, &sampled, &result, &started, &finished, &t.NativeState, &file, &failoverJSON}
+	err := row.Scan(append(columns, extra...)...)
 	if err != nil {
 		return t, err
 	}
@@ -409,7 +410,10 @@ func (s Service) Register(mux *http.ServeMux) {
 		}
 		result := make([]map[string]any, 0, len(s.Engines))
 		for _, engine := range s.Engines {
-			result = append(result, map[string]any{"id": engine.ID, "source_kinds": engine.Kinds, "slots": engine.Slots, "parameters": engine.Capability.Parameters, "protocols": engine.Capability.Protocols, "parameter_mode": engine.Capability.ParameterMode, "available": engine.Adapter != nil && allowedEngine(allowed, engine.ID)})
+			if !allowedEngine(allowed, engine.ID) {
+				continue
+			}
+			result = append(result, map[string]any{"id": engine.ID, "source_kinds": engine.Kinds, "parameters": engine.Capability.Parameters, "protocols": engine.Capability.Protocols, "parameter_mode": engine.Capability.ParameterMode, "available": engine.Adapter != nil})
 		}
 		httpapi.WriteJSON(w, 200, map[string]any{"items": result})
 		return nil

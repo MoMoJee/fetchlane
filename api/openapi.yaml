@@ -787,6 +787,7 @@ paths:
         schema: {type: string}
       - in: query
         name: status
+        description: A task state, or active for all tasks counted as running on the overview.
         schema: {type: string}
       - in: query
         name: cursor
@@ -802,7 +803,13 @@ paths:
                   items:
                     type: array
                     items:
-                      $ref: '#/components/schemas/Task'
+                      allOf:
+                      - $ref: '#/components/schemas/Task'
+                      - type: object
+                        properties:
+                          owner_id: {type: string}
+                          owner_name: {type: string}
+                        required: [owner_id, owner_name]
                   next_cursor:
                     type: string
                 required:
@@ -816,6 +823,11 @@ paths:
   /api/v1/admin/users:
     get:
       operationId: adminUsers
+      parameters:
+      - in: query
+        name: q
+        description: Filter by display name fragment or exact user ID before limiting to 100 users.
+        schema: {type: string}
       security:
       - session: []
       responses:
@@ -1205,12 +1217,11 @@ components:
       - selection
     Downloader:
       type: object
-      required: [id, source_kinds, protocols, slots, available, parameters, parameter_mode]
+      required: [id, source_kinds, protocols, available, parameters, parameter_mode]
       properties:
         id: {type: string}
         source_kinds: {type: array, items: {type: string}}
         protocols: {type: array, items: {type: string}}
-        slots: {type: integer, minimum: 0}
         available: {type: boolean}
         parameters:
           type: array
@@ -1231,6 +1242,15 @@ components:
     File:
       type: object
       properties:
+        task_title:
+          type: string
+          description: Display name of the source task on listed original files.
+        in_active_archive:
+          type: boolean
+          description: True on listed files needed by a queued or running archive. Deletion is unavailable.
+        is_archive:
+          type: boolean
+          description: A generated ZIP, excluded from the inputs for another archive.
         id:
           type: string
         task_id:
@@ -1248,10 +1268,22 @@ components:
       - name
       - bytes
       - sha256
+      - is_archive
       - expires_at
     Archive:
       type: object
       properties:
+        created_at: {type: string, format: date-time}
+        file_count: {type: integer, minimum: 0}
+        inputs:
+          type: array
+          description: Original files in selection order on the detail endpoint. Removed files have no name.
+          items:
+            type: object
+            properties:
+              name: {type: string}
+              task_title: {type: string}
+              stored_name: {type: string}
         id:
           type: string
         status:
@@ -1288,6 +1320,7 @@ components:
     Profile:
       type: object
       properties:
+        running_limit: {type: integer, description: Maximum allowed value for the per-user running task limit.}
         id:
           type: string
         display_name:
@@ -1406,6 +1439,7 @@ components:
       properties:
         task: {$ref: '#/components/schemas/Task'}
         owner_id: {type: string}
+        owner_name: {type: string}
         requested_backend: {type: string}
         selection_reason: {type: string}
         staging_volume: {type: string}
@@ -1427,7 +1461,7 @@ components:
         revoked_at:
           type: integer
           nullable: true
-        issued_by: {type: string}
+        issued_by: {type: string, description: Issuer ID is omitted for tokens issued by someone else in personal lists.}
         last_used_at: {type: integer, format: int64}
         scopes:
           description: Null identifies a token issued with the legacy permissions.

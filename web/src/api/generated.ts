@@ -699,7 +699,6 @@ export interface components {
             id: string;
             source_kinds: string[];
             protocols: string[];
-            slots: number;
             available: boolean;
             parameters: components["schemas"]["DownloaderParameter"][];
             /** @enum {string} */
@@ -715,6 +714,12 @@ export interface components {
             maximum?: number;
         };
         File: {
+            /** @description Display name of the source task on listed original files. */
+            task_title?: string;
+            /** @description True on listed files needed by a queued or running archive. Deletion is unavailable. */
+            in_active_archive?: boolean;
+            /** @description A generated ZIP, excluded from the inputs for another archive. */
+            is_archive: boolean;
             id: string;
             task_id: string;
             name: string;
@@ -724,6 +729,15 @@ export interface components {
             sha256: string;
         };
         Archive: {
+            /** Format: date-time */
+            created_at?: string;
+            file_count?: number;
+            /** @description Original files in selection order on the detail endpoint. Removed files have no name. */
+            inputs?: {
+                name?: string;
+                task_title?: string;
+                stored_name?: string;
+            }[];
             id: string;
             status: string;
             file_id?: string;
@@ -739,6 +753,8 @@ export interface components {
             version: number;
         };
         Profile: {
+            /** @description Maximum allowed value for the per-user running task limit. */
+            running_limit?: number;
             id: string;
             display_name: string;
             role: string;
@@ -826,6 +842,7 @@ export interface components {
         AdminTaskDetail: {
             task: components["schemas"]["Task"];
             owner_id: string;
+            owner_name?: string;
             requested_backend: string;
             selection_reason: string;
             staging_volume: string;
@@ -842,6 +859,7 @@ export interface components {
             created_at: number;
             expires_at: number;
             revoked_at: number | null;
+            /** @description Issuer ID is omitted for tokens issued by someone else in personal lists. */
             issued_by?: string;
             /** Format: int64 */
             last_used_at?: number;
@@ -1872,6 +1890,7 @@ export interface operations {
             query?: {
                 user?: string;
                 backend?: string;
+                /** @description A task state, or active for all tasks counted as running on the overview. */
                 status?: string;
                 cursor?: string;
             };
@@ -1888,7 +1907,10 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        items: components["schemas"]["Task"][];
+                        items: (components["schemas"]["Task"] & {
+                            owner_id: string;
+                            owner_name: string;
+                        })[];
                         next_cursor?: string;
                     };
                 };
@@ -1906,7 +1928,10 @@ export interface operations {
     };
     adminUsers: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Filter by display name fragment or exact user ID before limiting to 100 users. */
+                q?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;

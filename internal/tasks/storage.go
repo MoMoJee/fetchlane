@@ -24,16 +24,18 @@ import (
 var opaqueID = regexp.MustCompile(`^[a-f0-9]{32}$`)
 
 type fileEntry struct {
-	ID       string `json:"id"`
-	TaskID   string `json:"task_id"`
-	Name     string `json:"name"`
-	Bytes    string `json:"bytes"`
-	Hash     string `json:"sha256"`
-	Expires  string `json:"expires_at"`
-	rel      string
-	created  int64
-	accessed int64
-	archive  bool
+	ID        string `json:"id"`
+	TaskID    string `json:"task_id"`
+	Name      string `json:"name"`
+	Bytes     string `json:"bytes"`
+	Hash      string `json:"sha256"`
+	Expires   string `json:"expires_at"`
+	rel       string
+	created   int64
+	accessed  int64
+	Archive   bool   `json:"is_archive"`
+	TaskTitle string `json:"task_title,omitempty"`
+	InArchive bool   `json:"in_active_archive,omitempty"`
 }
 
 func (s Service) cleanAttempt(backend, attempt, volume, mapping string) error {
@@ -226,7 +228,7 @@ func copyPublishedFile(source, target *os.Root, sourcePath, rel string, expected
 func (s Service) file(ctx context.Context, owner, id string) (fileEntry, error) {
 	var f fileEntry
 	var size, expires int64
-	err := s.DB.QueryRowContext(ctx, `SELECT id,task_id,name,bytes,sha256,relative_path,created_at,last_access,archive_id IS NOT NULL,last_access+CASE WHEN archive_id IS NULL THEN ? ELSE ? END FROM files WHERE owner_id=? AND id=?`, s.FileTTL, s.ZIPTTL, owner, id).Scan(&f.ID, &f.TaskID, &f.Name, &size, &f.Hash, &f.rel, &f.created, &f.accessed, &f.archive, &expires)
+	err := s.DB.QueryRowContext(ctx, `SELECT id,task_id,name,bytes,sha256,relative_path,created_at,last_access,archive_id IS NOT NULL,last_access+CASE WHEN archive_id IS NULL THEN ? ELSE ? END FROM files WHERE owner_id=? AND id=?`, s.FileTTL, s.ZIPTTL, owner, id).Scan(&f.ID, &f.TaskID, &f.Name, &size, &f.Hash, &f.rel, &f.created, &f.accessed, &f.Archive, &expires)
 	f.Bytes = strconv.FormatInt(size, 10)
 	f.Expires = time.Unix(expires, 0).UTC().Format(time.RFC3339)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -234,6 +236,12 @@ func (s Service) file(ctx context.Context, owner, id string) (fileEntry, error) 
 	}
 	return f, err
 }
+
+// Keep the potentially large torrent body out of list and archive queries.
+// Only taskTitle's display label is included in the response.
+const displaySourceSQL = `(SELECT CASE WHEN json_valid(CAST(source_json AS TEXT)) THEN json_remove(CAST(source_json AS TEXT),'$.torrent') END FROM tasks WHERE tasks.id=f.task_id AND tasks.owner_id=f.owner_id AND f.archive_id IS NULL)`
+
+const activeInputSQL = `EXISTS(SELECT 1 FROM archive_inputs i JOIN archives a ON a.id=i.archive_id WHERE a.owner_id=f.owner_id AND i.file_id=f.id AND a.state IN ('queued','running'))`
 
 func (s Service) registerFiles(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/quota", s.authorized(func(w http.ResponseWriter, r *http.Request, p identity.Principal) error {
@@ -259,7 +267,7 @@ func (s Service) registerFiles(mux *http.ServeMux) {
 			}
 			cursorID = id
 		}
-		rows, err := s.DB.QueryContext(r.Context(), `SELECT id,task_id,name,bytes,sha256,created_at,last_access+CASE WHEN archive_id IS NULL THEN ? ELSE ? END FROM files WHERE owner_id=? AND (?='' OR (task_id=? AND archive_id IS NULL)) AND (?='' OR (created_at,id)<(?,?)) ORDER BY created_at DESC,id DESC LIMIT 101`, s.FileTTL, s.ZIPTTL, p.ID, taskID, taskID, cursor, cutoff, cursorID)
+		rows, err := s.DB.QueryContext(r.Context(), `SELECT id,task_id,name,bytes,sha256,created_at,archive_id IS NOT NULL,`+displaySourceSQL+`,`+activeInputSQL+`,last_access+CASE WHEN archive_id IS NULL THEN ? ELSE ? END FROM files f WHERE owner_id=? AND (?='' OR (task_id=? AND archive_id IS NULL)) AND (?='' OR (created_at,id)<(?,?)) ORDER BY created_at DESC,id DESC LIMIT 101`, s.FileTTL, s.ZIPTTL, p.ID, taskID, taskID, cursor, cutoff, cursorID)
 		if err != nil {
 			return err
 		}
@@ -268,8 +276,12 @@ func (s Service) registerFiles(mux *http.ServeMux) {
 		for rows.Next() {
 			var f fileEntry
 			var bytes, expires int64
-			if err := rows.Scan(&f.ID, &f.TaskID, &f.Name, &bytes, &f.Hash, &f.created, &expires); err != nil {
+			var source []byte
+			if err := rows.Scan(&f.ID, &f.TaskID, &f.Name, &bytes, &f.Hash, &f.created, &f.Archive, &source, &f.InArchive, &expires); err != nil {
 				return err
+			}
+			if len(source) > 0 {
+				f.TaskTitle = taskTitle(source)
 			}
 			f.Bytes = strconv.FormatInt(bytes, 10)
 			f.Expires = time.Unix(expires, 0).UTC().Format(time.RFC3339)
@@ -317,7 +329,7 @@ func (s Service) removeOwnedFile(w http.ResponseWriter, r *http.Request, p ident
 	defer tx.Rollback()
 	var relative string
 	var busy bool
-	err = tx.QueryRowContext(ctx, `SELECT relative_path,EXISTS(SELECT 1 FROM archive_inputs i JOIN archives a ON a.id=i.archive_id WHERE i.file_id=f.id AND a.state IN ('queued','running')) FROM files f WHERE id=? AND owner_id=?`, id, p.ID).Scan(&relative, &busy)
+	err = tx.QueryRowContext(ctx, `SELECT relative_path,`+activeInputSQL+` FROM files f WHERE id=? AND owner_id=?`, id, p.ID).Scan(&relative, &busy)
 	if errors.Is(err, sql.ErrNoRows) {
 		return httpapi.NewProblem(404, "file_not_found", "File not found")
 	}
@@ -394,7 +406,7 @@ func (s Service) content(w http.ResponseWriter, r *http.Request, p identity.Prin
 	if r.Method == http.MethodGet {
 		writer.onBytes = func(bytes uint64) {
 			s.traffic.retrieved.Add(bytes)
-			if f.archive {
+			if f.Archive {
 				s.traffic.archives.Add(bytes)
 			}
 		}

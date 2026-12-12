@@ -1,325 +1,1789 @@
+import { Retrieve } from './Retrieve';
+import { Gauge, OverviewCharts } from './Charts';
+import { Icon, FileIcon, Empty, Courier } from '../app/Artwork';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRef, useState, type FormEvent } from 'react';
 import { Link, NavLink, useLocation, useNavigate, useSearchParams } from 'react-router';
 import type { components } from '../api/generated';
 import { ApiError, api, type Issue, type Session } from '../api/client';
-import { AdminAudit, AdminStorage, AdminTaskDetail, OwnTokens, ResourceHistory, FailoverNotice, SlotForm, TokenScopes, type HostAlert, type Fields } from './Management';
-import { identifyLink, encodeTorrent, formatBytes } from './transfers';
+import {
+  AdminAudit,
+  AdminStorage,
+  AdminTaskDetail,
+  OwnTokens,
+  ResourceHistory,
+  FailoverNotice,
+  SlotForm,
+  TokenScopes,
+  type HostAlert,
+  type Fields,
+} from './Management';
+import { stateNames, engineNames, identifyLink, encodeTorrent, formatBytes } from './transfers';
 import { metricLabels, metricValue } from './metrics-display';
 import { ErrorMessage, IssueMessage } from '../app/App';
 
 type Engine = components['schemas']['Downloader'];
 type Parameter = components['schemas']['DownloaderParameter'];
-const parameterNames: Record<string,string> = {split:'分片并发数',connections_per_server:'单服务器连接数',min_split_bytes:'最小分片字节数',max_download_bytes_per_second:'下载限速（0 为不限速）',connect_timeout_seconds:'连接超时（秒）',transfer_timeout_seconds:'传输超时（秒）',max_tries:'最大尝试次数',resume:'断点续传'};
-type Task = Omit<components['schemas']['Task'], 'error'|'failover'> & { error?: Issue; failover?: components['schemas']['TaskFailover'] & {error?: Issue|null} };
+const parameterNames: Record<string, string> = {
+  split: '分片并发数',
+  connections_per_server: '单服务器连接数',
+  min_split_bytes: '最小分片字节数',
+  max_download_bytes_per_second: '下载限速（0 为不限速）',
+  connect_timeout_seconds: '连接超时（秒）',
+  transfer_timeout_seconds: '传输超时（秒）',
+  max_tries: '最大尝试次数',
+  resume: '断点续传',
+};
+type Task = Omit<components['schemas']['Task'], 'error' | 'failover'> & {
+  error?: Issue;
+  failover?: components['schemas']['TaskFailover'] & { error?: Issue | null };
+};
 type FileItem = components['schemas']['File'];
-const stateNames: Record<string,string> = { queued:'排队',dispatching:'派发中',running:'下载中',reconciling:'待对账',finalizing:'移交中',ready:'已完成',failed:'失败',cancel_requested:'取消中',cancelled:'已取消' };
-const waitingNames: Record<string,string> = {user_quota:'用户配额不足',platform_concurrency:'平台并发已满',user_concurrency:'用户并发已满',ssd_watermark:'SSD 到达水位',ssd_budget:'SSD 暂存预算不足',raid_budget:'RAID 暂存预算不足',raid_unavailable:'下载器未接入 RAID 暂存',persistent_budget:'持久卷预算不足',downloader_capacity:'下载器槽位已满',no_eligible_downloader:'没有可用后端',storage_unavailable:'存储卷不可用',user_disabled:'账号已停用',failover_stopping:'正在停止原下载器，等待改派',failover_no_eligible_downloader:'备选下载器已不可用'};
-const sourceNames: Record<string,string> = { url:'URL',baidu_path:'百度网盘路径',baidu_file_id:'百度网盘文件 ID',baidu_share:'百度分享链接' };
-const engineNames: Record<string,string> = { xunlei:'迅雷',baidu:'百度网盘',aria2:'aria2',fixture:'测试下载器' };
+const waitingNames: Record<string, string> = {
+  user_quota: '空间不足，请先删除不需要的文件。',
+  platform_concurrency: '正在等待空闲下载位置',
+  user_concurrency: '同时下载的任务已达上限',
+  downloader_capacity: '正在等待下载器空闲',
+  no_eligible_downloader: '暂无可用下载器',
+  user_disabled: '账号已停用',
+  failover_stopping: '正在切换下载器',
+  failover_no_eligible_downloader: '没有其他可用下载器',
+};
+const sourceNames: Record<string, string> = {
+  url: 'URL',
+  baidu_path: '百度网盘路径',
+  baidu_file_id: '百度网盘文件 ID',
+  baidu_share: '百度分享链接',
+};
 
-export function Workspace({session}: {session:Session}) {
- const {pathname}=useLocation();
- return <div className="workspace"><nav aria-label="工作区">
-   <NavLink to="/tasks">任务</NavLink><NavLink to="/files">成品</NavLink><NavLink to="/archives">归档</NavLink>
-   {session.user.role==='admin' && <NavLink to="/admin">管理</NavLink>}
- </nav>
- {pathname==='/tasks/new' ? <NewTask session={session}/> : pathname.startsWith('/tasks/') ? <TaskDetail key={pathname} session={session} id={pathname.slice(7)}/> : pathname==='/files' ? <Files session={session}/> : pathname.startsWith('/archives') ? <Archives session={session}/> : pathname==='/account/tokens' ? <OwnTokens session={session}/> : pathname.startsWith('/admin') ? <Admin session={session}/> : <TaskList session={session}/>}
- </div>;
+export function Workspace({ session }: { session: Session }) {
+  const { pathname, search } = useLocation();
+  return (
+    <div className="workspace">
+      {' '}
+      {pathname === '/tasks/new' ? (
+        <NewTask session={session} />
+      ) : pathname.startsWith('/tasks/') ? (
+        <TaskDetail key={pathname} session={session} id={pathname.slice(7)} />
+      ) : pathname === '/files' ? (
+        <Files session={session} />
+      ) : pathname.startsWith('/archives') ? (
+        <Archives session={session} />
+      ) : pathname === '/account/tokens' ? (
+        <OwnTokens session={session} />
+      ) : pathname.startsWith('/admin') ? (
+        <Admin key={pathname + search} session={session} />
+      ) : (
+        <TaskList session={session} />
+      )}
+    </div>
+  );
 }
 
-function NewTask({session,quick=false}: {session:Session;quick?:boolean}) {
- const navigate=useNavigate();
- const capabilities=useQuery({queryKey:['downloaders'],queryFn:({signal})=>api<{items:Engine[]}>('/api/v1/downloaders',{signal})});
- const [kind,setKind]=useState('url');
- const [engine,setEngine]=useState('');
- const [source,setSource]=useState('');
- const [torrent,setTorrent]=useState<File>();
- const [extraction,setExtraction]=useState('');
- const [created,setCreated]=useState<Task>();
- const busy=useRef(false);
- const client=useQueryClient();
- const fileInput=useRef<HTMLInputElement>(null);
- const [settings,setSettings]=useState<Record<string,string>>({});
- const [pending,setPending]=useState(false);
- const [error,setError]=useState<unknown>();
- const previous=useRef({encoded:'',key:''});
- const engines=capabilities.data?.items??[];
- function sourceType(value: string, file?:File) {
-   if (file) return {kind:'torrent_file',scheme:'torrent_file'};
-   return kind === 'url' ? identifyLink(value) : {kind,scheme:kind};
- }
- function available(type: {kind:string;scheme:string}) {
-   return engines.filter(item => item.available && item.source_kinds.includes(type.kind) && (!type.scheme || item.protocols.includes(type.scheme)));
- }
- const type=sourceType(source.trim(),torrent);
- const validFile = !torrent || (torrent.name.toLowerCase().endsWith('.torrent') && torrent.size>0 && torrent.size<=2*1024*1024);
- const active = available(type);
- const selected = engine ? active.filter(item=>item.id===engine) : active;
- const parameters = Array.from(new Map(selected.flatMap(item => item.parameters.map(p => [p.name, p] as const))).values());
- const explicit=Object.entries(settings).filter(([,value])=>value!=='');
- function fits(parameter: Parameter, value: string) {
-  if (parameter.type === 'boolean') return value === 'true' || value === 'false';
-  const number = Number(value);
-  return /^-?\d+$/.test(value) && Number.isSafeInteger(number) && number >= (parameter.minimum ?? -Infinity) && number <= (parameter.maximum ?? Infinity);
- }
- const eligible=selected.filter(item=>explicit.every(([name,value])=>{
-  const param=item.parameters.find(p=>p.name===name);
-  return param!==undefined&&fits(param,value);
- }));
- async function submitValue(value:string, file?:File) {
-  if (busy.current || !validFile || (!value && !file)) return;
-  const link=sourceType(value,file);
-  if(!link.scheme || (quick ? !available(link).length : !eligible.length)) return;
-  const field=link.kind==='baidu_path'?'path':link.kind==='baidu_file_id'?'file_id':'url';
-  const options=Object.fromEntries(explicit.map(([name,text])=>[name,parameters.find(p=>p.name===name)?.type==='boolean'?text==='true':Number(text)]));
-  busy.current=true;setPending(true);setError(undefined);
-  try {
-    const taskSource=file?{kind:'torrent_file',name:file.name,torrent:await encodeTorrent(file)}:{kind:link.kind,[field]:value,...(link.kind==='baidu_share'&&extraction?{extraction_code:extraction}:{})};
-    const encoded=JSON.stringify({...(explicit.length?{options}:{}),source:taskSource,selection:engine?{mode:'manual',downloader_id:engine}:{mode:'smart'}});
-    if(previous.current.encoded!==encoded || created) previous.current={encoded,key:crypto.randomUUID()};
-    const task=await api<Task>('/api/v1/tasks',{method:'POST',headers:{'X-CSRF-Token':session.csrf,'Idempotency-Key':previous.current.key},body:encoded});
-    void client.invalidateQueries({queryKey:['tasks']});
-    if (quick) { setCreated(task);setSource('');setTorrent(undefined); }
-    else navigate(`/tasks/${task.id}`);
-  } catch(problem){setError(problem);}
-  finally{busy.current=false;setPending(false);}
- }
- function submit(event:FormEvent<HTMLFormElement>) { event.preventDefault();void submitValue(source.trim(),torrent); }
- return <section className={quick?'composer':'panel wide composer-full'} aria-label="提交下载">{!quick&&<h1>提交下载</h1>}
- <form onSubmit={submit}>
- {!quick&&<label>来源类型<select value={kind} onChange={e=>{setKind(e.target.value);setEngine('');setSource('');setTorrent(undefined);setSettings({})}}>{Object.entries(sourceNames).map(([id,label])=><option key={id} value={id}>{id==='url'?'自动识别链接':label}</option>)}</select></label>}
- <div className="compose-row"><label>{quick?'下载链接':sourceNames[kind]}<input name="source" autoComplete="off" placeholder="粘贴下载链接" value={source} disabled={!!torrent} onChange={e=>setSource(e.target.value)} onPaste={e=>{
-  const value=e.clipboardData.getData('text').trim();
-  if(!quick||!value||!sourceType(value).scheme||!available(sourceType(value)).length) return;
-  e.preventDefault();setSource(value);void submitValue(value);
- }}/></label>
- <button disabled={pending||!validFile||(!source.trim()&&!torrent)||!type.scheme||eligible.length===0}>{pending?'正在提交…':quick?'开始下载':'提交'}</button></div>
- <div className="compose-tools"><input ref={fileInput} tabIndex={-1} hidden type="file" accept=".torrent,application/x-bittorrent" onChange={e=>{setTorrent(e.target.files?.[0]);e.target.value='';setSource('');setEngine('');setSettings({});}}/>
- <button type="button" className="secondary" onClick={()=>fileInput.current?.click()}>上传 BT 种子</button>
- {torrent&&<><span className="task-meta">{torrent.name}</span><button type="button" className="secondary" onClick={()=>setTorrent(undefined)}>移除种子</button></>}
- {quick&&<Link to="/tasks/new">手选与参数</Link>}</div>
- {!validFile&&<p role="alert">请选择不超过 2 MiB 的 .torrent 文件。</p>}
- {kind==='baidu_share'&&<label>提取码<input name="code" autoComplete="off" value={extraction} onChange={e=>setExtraction(e.target.value)}/></label>}
- {!quick&& <label>下载器<select value={engine} onChange={e=>{setEngine(e.target.value);setSettings({});}}><option value="">智能选择</option>{active.map(item=><option value={item.id} key={item.id}>{engineNames[item.id]??item.id}</option>)}</select></label>}
- {!capabilities.isPending && active.length===0 && (source || torrent || kind!=='url') && <p>此类来源暂无可用下载器。</p>}
- {!quick&&parameters.length>0&&<fieldset><legend>可选下载参数</legend>{parameters.map(p=><label key={p.name}>{parameterNames[p.name]??p.label}
-   {p.type==='boolean'?<select value={settings[p.name]??''} onChange={e=>setSettings({...settings,[p.name]:e.target.value})}><option value="">使用引擎默认</option><option value="true">启用</option><option value="false">关闭</option></select>:<input type="number" step="1" min={p.minimum} max={p.maximum} value={settings[p.name]??''} placeholder="使用引擎默认" onChange={e=>setSettings({...settings,[p.name]:e.target.value})}/>}
- </label>)}</fieldset>}
- {explicit.length>0&&eligible.length===0&&<p role="alert">当前协议与参数组合没有可用下载器。</p>}
- {!engine&&explicit.length>0&&eligible.length>0&&<p>符合参数的下载器：{eligible.map(item=>engineNames[item.id]??item.id).join('、')}</p>}
- </form>
- {quick&&<ProtocolHints engines={engines}/>}
- <ul className="engine-strip" aria-label="下载器状态">{engines.map(item=><li key={item.id}>{engineNames[item.id]??item.id} · {item.available?'可用':'暂不可用'}</li>)}</ul>
- {capabilities.isError&&<ErrorMessage error={capabilities.error}/>} {error!=null&&<ErrorMessage error={error}/>}
- {created&&<p role="status">任务已建立 · <Link to={`/tasks/${created.id}`}>查看进度</Link></p>}</section>;
+function NewTask({ session, onCreated }: { session: Session; onCreated?: () => void }) {
+  const quick = !!onCreated;
+  const [instant, setInstant] = useState(() => sessionStorage.getItem('fetchlane.instant') !== 'off');
+  const navigate = useNavigate();
+  const capabilities = useQuery({
+    queryKey: ['downloaders'],
+    queryFn: ({ signal }) => api<{ items: Engine[] }>('/api/v1/downloaders', { signal }),
+  });
+  const [kind, setKind] = useState('url');
+  const [engine, setEngine] = useState('');
+  const [source, setSource] = useState('');
+  const [torrent, setTorrent] = useState<File>();
+  const [extraction, setExtraction] = useState('');
+  const [created, setCreated] = useState<Task>();
+  const busy = useRef(false);
+  const client = useQueryClient();
+  const fileInput = useRef<HTMLInputElement>(null);
+  const [settings, setSettings] = useState<Record<string, string>>({});
+  const [pending, setPending] = useState(false);
+  const [error, setError] = useState<unknown>();
+  const previous = useRef({ encoded: '', key: '' });
+  const engines = capabilities.data?.items ?? [];
+  function sourceType(value: string, file?: File) {
+    if (file) return { kind: 'torrent_file', scheme: 'torrent_file' };
+    return kind === 'url' ? identifyLink(value) : { kind, scheme: kind };
+  }
+  function available(type: { kind: string; scheme: string }) {
+    return engines.filter(
+      (item) =>
+        item.available &&
+        item.source_kinds.includes(type.kind) &&
+        (!type.scheme || item.protocols.includes(type.scheme)),
+    );
+  }
+  const type = sourceType(source.trim(), torrent);
+  function changeSource(value: string) {
+    setCreated(undefined);
+    setError(undefined);
+    setSource(value);
+    const next = sourceType(value.trim());
+    if (next.kind !== type.kind) setSettings({});
+    if (next.scheme && !available(next).some((item) => item.id === engine) && engine) {
+      setEngine('');
+      setSettings({});
+    }
+    if (next.kind !== 'baidu_share') setExtraction('');
+  }
+
+  const validFile =
+    !torrent ||
+    (torrent.name.toLowerCase().endsWith('.torrent') && torrent.size > 0 && torrent.size <= 2 * 1024 * 1024);
+  const active = available(type);
+  const uploadSupported = available({ kind: 'torrent_file', scheme: 'torrent_file' }).length > 0;
+  const value = source.trim();
+  const invalid =
+    kind === 'baidu_path' && value && !value.startsWith('/')
+      ? '网盘路径应以 / 开头。'
+      : kind === 'baidu_file_id' && value && !/^[1-9]\d{0,29}$/.test(value)
+        ? '请输入有效的数字文件 ID。'
+        : kind === 'baidu_share' && value && !/^https?:\/\/[^/\s]+/i.test(value)
+          ? '请输入完整的百度分享链接。'
+          : '';
+
+  const selected = engine ? active.filter((item) => item.id === engine) : active;
+  const parameters = Array.from(
+    new Map(selected.flatMap((item) => item.parameters.map((p) => [p.name, p] as const))).values(),
+  );
+  const explicit = Object.entries(settings).filter(([, value]) => value !== '');
+  function fits(parameter: Parameter, value: string) {
+    if (parameter.type === 'boolean') return value === 'true' || value === 'false';
+    const number = Number(value);
+    return (
+      /^-?\d+$/.test(value) &&
+      Number.isSafeInteger(number) &&
+      number >= (parameter.minimum ?? -Infinity) &&
+      number <= (parameter.maximum ?? Infinity)
+    );
+  }
+  const eligible = selected.filter((item) =>
+    explicit.every(([name, value]) => {
+      const param = item.parameters.find((p) => p.name === name);
+      return param !== undefined && fits(param, value);
+    }),
+  );
+  async function submitValue(value: string, file?: File) {
+    if (busy.current || invalid || !validFile || (!value && !file)) return;
+    const link = sourceType(value, file);
+    if (!link.scheme || (quick ? !available(link).length : !eligible.length)) return;
+    const field = link.kind === 'baidu_path' ? 'path' : link.kind === 'baidu_file_id' ? 'file_id' : 'url';
+    const options = Object.fromEntries(
+      explicit.map(([name, text]) => [
+        name,
+        parameters.find((p) => p.name === name)?.type === 'boolean' ? text === 'true' : Number(text),
+      ]),
+    );
+    busy.current = true;
+    setPending(true);
+    setError(undefined);
+    try {
+      const taskSource = file
+        ? { kind: 'torrent_file', name: file.name, torrent: await encodeTorrent(file) }
+        : {
+            kind: link.kind,
+            [field]: value,
+            ...(link.kind === 'baidu_share' && extraction ? { extraction_code: extraction } : {}),
+          };
+      const encoded = JSON.stringify({
+        ...(explicit.length ? { options } : {}),
+        source: taskSource,
+        selection: engine ? { mode: 'manual', downloader_id: engine } : { mode: 'smart' },
+      });
+      if (previous.current.encoded !== encoded || !previous.current.key)
+        previous.current = { encoded, key: crypto.randomUUID() };
+      const task = await api<Task>('/api/v1/tasks', {
+        method: 'POST',
+        headers: { 'X-CSRF-Token': session.csrf, 'Idempotency-Key': previous.current.key },
+        body: encoded,
+      });
+      previous.current.key = '';
+      void client.invalidateQueries({ queryKey: ['tasks'] });
+      if (onCreated) {
+        onCreated();
+        setCreated(task);
+        setSource('');
+        setTorrent(undefined);
+        setExtraction('');
+      } else navigate(`/tasks/${task.id}`);
+    } catch (problem) {
+      setError(problem);
+    } finally {
+      busy.current = false;
+      setPending(false);
+    }
+  }
+  function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    void submitValue(source.trim(), torrent);
+  }
+  const info = (
+    <>
+      <ProtocolHints engines={engines} />
+      <ul className="engine-strip" aria-label="下载器状态">
+        {engines.map((item) => (
+          <li key={item.id}>
+            {engineNames[item.id] ?? item.id} · {item.available ? '可用' : '暂不可用'}
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+  return (
+    <section className={quick ? 'composer' : 'panel composer-full'} aria-label="提交下载">
+      {!quick && (
+        <>
+          <Link className="back" to="/tasks">
+            返回下载任务
+          </Link>
+          <h1>
+            <Icon name="sliders" />
+            高级下载
+          </h1>
+        </>
+      )}
+      <form onSubmit={submit}>
+        {!quick && (
+          <label>
+            来源类型
+            <select
+              disabled={pending}
+              value={kind}
+              onChange={(e) => {
+                setKind(e.target.value);
+                setEngine('');
+                changeSource('');
+                setExtraction('');
+                setTorrent(undefined);
+                setSettings({});
+              }}
+            >
+              {Object.entries(sourceNames)
+                .filter(([id]) => id === 'url' || engines.some((item) => item.source_kinds.includes(id)))
+                .map(([id, label]) => (
+                  <option key={id} value={id}>
+                    {id === 'url' ? '自动识别链接' : label}
+                  </option>
+                ))}
+            </select>
+          </label>
+        )}
+        <div className="compose-row">
+          {!torrent ? (
+            <label className="source">
+              <span className={quick ? 'sr-only' : ''}>{quick ? '下载链接' : sourceNames[kind]}</span>
+              <span className="link-field">
+                <Icon name="link" />
+                <input
+                  name="source"
+                  id="source"
+                  autoComplete="off"
+                  placeholder={
+                    quick
+                      ? instant
+                        ? '粘贴链接即开始下载'
+                        : '输入或粘贴下载链接'
+                      : kind === 'url'
+                        ? '输入下载链接'
+                        : `输入${sourceNames[kind]}`
+                  }
+                  value={source}
+                  disabled={pending}
+                  onChange={(e) => changeSource(e.target.value)}
+                  onPaste={(e) => {
+                    const value = e.clipboardData.getData('text').trim();
+                    const link = sourceType(value);
+                    if (
+                      !quick ||
+                      !instant ||
+                      pending ||
+                      !value ||
+                      !link.scheme ||
+                      link.kind === 'baidu_share' ||
+                      !available(link).length
+                    )
+                      return;
+                    e.preventDefault();
+                    changeSource(value);
+                    void submitValue(value);
+                  }}
+                />
+              </span>
+            </label>
+          ) : (
+            <div className="selected-file">
+              <Icon name="file" />
+              {torrent.name}
+              <button
+                type="button"
+                className="plain"
+                disabled={pending}
+                onClick={() => setTorrent(undefined)}
+              >
+                移除种子
+              </button>
+            </div>
+          )}
+          {quick && (
+            <button
+              className="start"
+              disabled={
+                pending ||
+                !!invalid ||
+                !validFile ||
+                (!source.trim() && !torrent) ||
+                !type.scheme ||
+                eligible.length === 0
+              }
+            >
+              {pending ? '正在提交…' : '开始下载'}
+            </button>
+          )}
+        </div>
+        <div className="compose-tools">
+          <input
+            ref={fileInput}
+            tabIndex={-1}
+            hidden
+            type="file"
+            accept=".torrent,application/x-bittorrent"
+            onChange={(e) => {
+              const file = e.target.files?.[0];
+              if (!file) return;
+              setTorrent(file);
+              e.target.value = '';
+              changeSource('');
+              setKind('url');
+              setEngine('');
+              setSettings({});
+            }}
+          />
+          {uploadSupported && !torrent && (
+            <button
+              type="button"
+              className="plain"
+              disabled={pending}
+              onClick={() => fileInput.current?.click()}
+            >
+              <Icon name="upload" />
+              上传 BT 种子
+            </button>
+          )}
+          {quick && (
+            <>
+              <Link to="/tasks/new">
+                <Icon name="sliders" />
+                高级下载
+              </Link>
+              <label className="instant">
+                <input
+                  type="checkbox"
+                  checked={instant}
+                  onChange={(e) => {
+                    setInstant(e.target.checked);
+                    sessionStorage.setItem('fetchlane.instant', e.target.checked ? 'on' : 'off');
+                  }}
+                />
+                粘贴即下载
+              </label>
+              <details>
+                <summary>支持的链接</summary>
+                {info}
+              </details>
+            </>
+          )}
+        </div>
+        {!validFile && <p role="alert">请选择非空且不超过 2 MiB 的 .torrent 文件。</p>}
+        {invalid && <p role="alert">{invalid}</p>}
+        {type.kind === 'baidu_share' && active.length > 0 && (
+          <label>
+            提取码（选填）
+            <input
+              name="code"
+              maxLength={32}
+              autoComplete="off"
+              value={extraction}
+              onChange={(e) => setExtraction(e.target.value)}
+            />
+          </label>
+        )}
+        {!quick && (
+          <label>
+            下载器
+            <select
+              disabled={pending}
+              value={engine}
+              onChange={(e) => {
+                setEngine(e.target.value);
+                setSettings({});
+              }}
+            >
+              <option value="">智能选择</option>
+              {active.map((item) => (
+                <option value={item.id} key={item.id}>
+                  {engineNames[item.id] ?? item.id}
+                </option>
+              ))}
+            </select>
+          </label>
+        )}
+        {capabilities.isPending && <p role="status">正在读取下载器…</p>}
+        {capabilities.isSuccess &&
+          (source.trim() && !type.scheme ? (
+            <p role="alert">请输入完整的下载链接，例如 https://example.com/file.zip。</p>
+          ) : (
+            active.length === 0 &&
+            (source || torrent || kind !== 'url' || !engines.some((item) => item.available)) && (
+              <p role="alert">暂无可用下载器，请更换来源或稍后重试。</p>
+            )
+          ))}
+        {!quick && parameters.length > 0 && (
+          <fieldset>
+            <legend>可选下载参数</legend>
+            {parameters.map((p) => (
+              <label key={p.name}>
+                {parameterNames[p.name] ?? p.label}
+                {p.type === 'boolean' ? (
+                  <select
+                    value={settings[p.name] ?? ''}
+                    onChange={(e) => setSettings({ ...settings, [p.name]: e.target.value })}
+                  >
+                    <option value="">使用默认值</option>
+                    <option value="true">启用</option>
+                    <option value="false">关闭</option>
+                  </select>
+                ) : (
+                  <input
+                    type="number"
+                    step="1"
+                    min={p.minimum}
+                    max={p.maximum}
+                    value={settings[p.name] ?? ''}
+                    placeholder="使用默认值"
+                    onChange={(e) => setSettings({ ...settings, [p.name]: e.target.value })}
+                  />
+                )}
+              </label>
+            ))}
+          </fieldset>
+        )}
+        {explicit.length > 0 && eligible.length === 0 && (
+          <p role="alert">当前协议与参数组合没有可用下载器。</p>
+        )}
+        {!engine && explicit.length > 0 && eligible.length > 0 && (
+          <p>可用下载器 · {eligible.map((item) => engineNames[item.id] ?? item.id).join('、')}</p>
+        )}
+        {!quick && (
+          <>
+            <button
+              disabled={
+                pending ||
+                !!invalid ||
+                !validFile ||
+                (!source.trim() && !torrent) ||
+                !type.scheme ||
+                eligible.length === 0
+              }
+            >
+              {pending ? '正在提交…' : '开始下载'}
+            </button>
+            {info}
+          </>
+        )}
+      </form>
+      {capabilities.isError && <ErrorMessage error={capabilities.error} />}{' '}
+      {error != null && <ErrorMessage error={error} />}
+      {created && (
+        <p role="status">
+          已添加下载任务 · <Link to={`/tasks/${created.id}`}>查看进度</Link>
+        </p>
+      )}
+    </section>
+  );
 }
 
-function ProtocolHints({engines}: {engines:Engine[]}) {
- const protocols=new Set(engines.filter(item=>item.available).flatMap(item=>item.protocols));
- const labels: [string[],string][] = [[['http','https'],'HTTP(S)'],[['ftp'],'FTP'],[['sftp'],'SFTP'],[['magnet'],'磁力'],[['torrent_url','torrent_file'],'BT 种子'],[['thunder'],'迅雷链接'],[['ed2k'],'电驴']];
- const supported=labels.filter(([names])=>names.some(name=>protocols.has(name))).map(([,label])=>label);
- return supported.length>0?<p className="protocol-line">当前支持 {supported.join(' · ')}</p>:null;
+function ProtocolHints({ engines }: { engines: Engine[] }) {
+  const protocols = new Set(engines.filter((item) => item.available).flatMap((item) => item.protocols));
+  const labels: [string[], string][] = [
+    [['http', 'https'], 'HTTP(S)'],
+    [['ftp'], 'FTP'],
+    [['sftp'], 'SFTP'],
+    [['magnet'], '磁力'],
+    [['torrent_url', 'torrent_file'], 'BT 种子'],
+    [['thunder'], '迅雷链接'],
+    [['ed2k'], '电驴'],
+  ];
+  const supported = labels
+    .filter(([names]) => names.some((name) => protocols.has(name)))
+    .map(([, label]) => label);
+  return supported.length > 0 ? <p className="protocol-line">当前支持 {supported.join(' · ')}</p> : null;
 }
 
-function TaskMeter({task}: {task:Task}) {
- return <div className="task-meter"><div className="meter-line"><progress aria-label="下载进度" value={task.progress} max="100"/><strong>{Number(task.progress.toFixed(1))}%</strong></div>
- <div className="task-facts"><span>{formatBytes(task.received_bytes)}{task.total_bytes&&` / ${formatBytes(task.total_bytes)}`}{task.downloader_id==='xunlei'&&task.status!=='ready'&&task.total_bytes&&task.received_bytes&&'（估算）'}</span>
- {task.status==='running'&&<span>实时速率 {task.speed_bps!=null?`${formatBytes(task.speed_bps)}/s`:'未提供'}</span>}
- {task.status==='ready'&&<span>平均速率 {task.average_bps!=null?`${formatBytes(task.average_bps)}/s`:'未提供'}</span>}</div></div>;
+function TaskMeter({ task }: { task: Task }) {
+  const unknown = task.status === 'running' && !Number(task.total_bytes) && !task.progress;
+  return (
+    <div className="task-meter">
+      <div className="meter-line">
+        <progress aria-label="下载进度" value={unknown ? undefined : task.progress} max="100" />
+        <strong>{unknown ? '大小未知' : `${Number(task.progress.toFixed(1))}%`}</strong>
+      </div>
+      <div className="task-facts">
+        <span>
+          {formatBytes(task.received_bytes)}
+          {task.total_bytes && ` / ${formatBytes(task.total_bytes)}`}
+          {task.downloader_id === 'xunlei' &&
+            task.status !== 'ready' &&
+            task.total_bytes &&
+            task.received_bytes &&
+            '（估算）'}
+        </span>
+        {task.status === 'running' && (
+          <span>实时速率 {task.speed_bps != null ? `${formatBytes(task.speed_bps)}/s` : '未提供'}</span>
+        )}
+        {task.status === 'ready' && (
+          <span>平均速率 {task.average_bps != null ? `${formatBytes(task.average_bps)}/s` : '未提供'}</span>
+        )}
+      </div>
+    </div>
+  );
 }
 
-function taskState(t:Task) {
- return t.status==='running' && ['PHASE_TYPE_PAUSED','paused'].includes(t.native_state??'')?'已暂停':stateNames[t.status]??t.status;
+function taskState(t: Task) {
+  return t.queue_reason === 'failover_stopping'
+    ? '切换中'
+    : t.status === 'running' && ['PHASE_TYPE_PAUSED', 'paused'].includes(t.native_state ?? '')
+      ? '已暂停'
+      : (stateNames[t.status] ?? t.status);
 }
 
-function TaskList({session}: {session:Session}){
- const [cursor,setCursor]=useState('');
- const [status,setStatus]=useState('');
- const query=useQuery({queryKey:['tasks',cursor,status],queryFn:({signal})=>api<{items:Task[];next_cursor:string}>(`/api/v1/tasks?${new URLSearchParams({cursor,status})}`,{signal}),refetchInterval:2000});
- return <><section className="download-hero"><div className="list-heading"><h1>下载任务</h1></div><NewTask session={session} quick/></section>
- <section className="panel wide"><div className="list-heading"><h2>任务列表</h2>
- <label>状态<select value={status} onChange={e=>{setStatus(e.target.value);setCursor('')}}><option value="">全部</option>{Object.entries(stateNames).map(([id,label])=><option key={id} value={id}>{label}</option>)}</select></label></div>
- {query.isPending&&<p>正在读取任务…</p>}{query.isError&&<ErrorMessage error={query.error}/>}
- {query.data?.items.length===0&&<p>暂无任务。</p>}
- <ul className="task-cards">{query.data?.items.map(t=><li key={t.id}>
- <div className="task-top"><Link to={`/tasks/${t.id}`}>{t.title||t.id.slice(0,8)}</Link><span className={`task-state state-${t.status}`}>{taskState(t)}</span></div>
- <p className="task-meta">{t.downloader_id?(engineNames[t.downloader_id]??t.downloader_id):'待派发'} · {new Date(t.created_at).toLocaleString()}</p>
- <TaskMeter task={t}/>{t.status==='ready'&&<div className="task-actions">{t.primary_file_id?<a className="button secondary" href={`/api/v1/files/${t.primary_file_id}/content`}>取回文件</a>:<Link to={`/files?task_id=${t.id}`}>查看成品</Link>}</div>}{t.queue_reason&&<p className="task-meta">{waitingNames[t.queue_reason]??t.queue_reason}</p>}{t.error&&<IssueMessage issue={t.error}/>}<FailoverNotice failover={t.failover}/>
- </li>)}</ul>
- {cursor&&<button className="secondary" onClick={()=>setCursor('')}>返回第一页</button>}{query.data?.next_cursor&&<button className="secondary" onClick={()=>setCursor(query.data.next_cursor)}>下一页</button>}</section></>;
+function Storage() {
+  const quota = useQuery({
+    queryKey: ['quota'],
+    queryFn: ({ signal }) =>
+      api<{ remaining_bytes: string; quota_bytes: string }>('/api/v1/quota', { signal }),
+    refetchInterval: 30000,
+  });
+  if (quota.isError) return <ErrorMessage error={quota.error} />;
+  if (!quota.data) return null;
+  const total = Number(quota.data.quota_bytes),
+    remaining = Number(quota.data.remaining_bytes);
+  return (
+    <div className="quota">
+      <Icon name="drive" />
+      个人剩余额度 {formatBytes(remaining)} / {formatBytes(total)}
+      {total > 0 && <progress aria-label="个人剩余额度" max={total} value={remaining} />}
+    </div>
+  );
 }
 
-function TaskDetail({session,id}:{session:Session;id:string}){
- const client=useQueryClient();
- const [busy,setBusy]=useState(false);
- const [error,setError]=useState<unknown>();
- const retryKey=useRef('');
- const task=useQuery({queryKey:['task',id],queryFn:({signal})=>api<Task>(`/api/v1/tasks/${id}`,{signal}),refetchInterval:query=>['ready','failed','cancelled'].includes(query.state.data?.status??'')?false:2000});
- async function mutate(op:'cancel'|'retry'){
-  if(busy)return;
-  setBusy(true);setError(undefined);
-  const headers:Record<string,string>={'X-CSRF-Token':session.csrf};
-  if(op==='retry'){retryKey.current ||= crypto.randomUUID();headers['Idempotency-Key']=retryKey.current;}
-  try{const result=await api<Task>(`/api/v1/tasks/${id}/${op}`,{method:'POST',headers});retryKey.current='';client.setQueryData(['task',id],result);void client.invalidateQueries({queryKey:['tasks']});}
-  catch(problem){setError(problem);}finally{setBusy(false);}
- }
- const t=task.data;
- return <section className="panel"><h1>任务详情</h1>{task.isPending&&<p>正在读取任务…</p>}{task.isError&&<ErrorMessage error={task.error}/>}
- {t&&<><h2 className="file-title">{t.title||t.id}</h2><p>{taskState(t)} · {engineNames[t.downloader_id??'']??t.downloader_id}</p><TaskMeter task={t}/>
- {t.native_state&&<p className="task-meta">原生状态 {t.native_state}</p>}
- {t.queue_reason&&<p>{waitingNames[t.queue_reason]??t.queue_reason}</p>}
- {t.error&&<IssueMessage issue={t.error}/>}<FailoverNotice failover={t.failover}/>
- {t.status==='ready'?<p>{t.primary_file_id&&<><a className="button" href={`/api/v1/files/${t.primary_file_id}/content`}>取回文件</a> · </>}<Link to={`/files?task_id=${encodeURIComponent(id)}`}>查看成品</Link></p>:['cancelled','failed'].includes(t.status)?<button disabled={busy} onClick={()=>void mutate('retry')}>重试</button>:<button disabled={busy||t.status==='cancel_requested'} onClick={()=>void mutate('cancel')}>取消</button>}</>}
- {error!=null&&<ErrorMessage error={error}/>}</section>;
+function TaskList({ session }: { session: Session }) {
+  const [params, setParams] = useSearchParams();
+  const status = params.get('status') ?? '';
+  const downloader = params.get('downloader_id') ?? '';
+  const downloaders = useQuery({
+    queryKey: ['downloaders'],
+    queryFn: ({ signal }) => api<{ items: Engine[] }>('/api/v1/downloaders', { signal }),
+  });
+  const cursor = params.get('cursor') ?? '';
+  const query = useQuery({
+    queryKey: ['tasks', cursor, status, downloader],
+    queryFn: ({ signal }) =>
+      api<{ items: Task[]; next_cursor: string }>(
+        `/api/v1/tasks?${new URLSearchParams({ cursor, status, downloader_id: downloader })}`,
+        { signal },
+      ),
+    refetchInterval: 2000,
+  });
+  const common = ['', 'running', 'queued', 'ready', 'failed'];
+  function filter(value: string, engine = downloader) {
+    setParams({ ...(value ? { status: value } : {}), ...(engine ? { downloader_id: engine } : {}) });
+  }
+  return (
+    <>
+      <section className="download-hero">
+        <div>
+          <h1>下载任务</h1>
+          <NewTask
+            session={session}
+            onCreated={() => {
+              if (status || cursor || downloader) setParams({});
+            }}
+          />
+        </div>
+        <Courier />
+      </section>
+      <section className="panel wide tasks" aria-label="任务列表">
+        <div className="list-heading">
+          <h2>任务列表</h2>
+          <Storage />
+        </div>
+        <div className="filters" role="group" aria-label="任务状态">
+          {common.map((value) => (
+            <button
+              className="plain"
+              key={value}
+              aria-pressed={status === value}
+              onClick={() => filter(value)}
+            >
+              {stateNames[value] ?? '全部'}
+            </button>
+          ))}
+          <select
+            aria-label="更多状态"
+            value={common.includes(status) ? '' : status}
+            onChange={(e) => filter(e.target.value)}
+          >
+            <option value="">更多状态</option>
+            {Object.entries(stateNames)
+              .filter(([id]) => !common.includes(id))
+              .map(([id, label]) => (
+                <option key={id} value={id}>
+                  {label}
+                </option>
+              ))}
+          </select>
+          <select
+            aria-label="按下载器筛选"
+            value={downloader}
+            onChange={(e) => filter(status, e.target.value)}
+          >
+            <option value="">全部下载器</option>
+            {downloaders.data?.items.map((d) => (
+              <option key={d.id} value={d.id}>
+                {engineNames[d.id] ?? d.id}
+              </option>
+            ))}
+          </select>
+          <button
+            className="plain refresh"
+            aria-label="刷新任务"
+            title="刷新任务"
+            onClick={() => void query.refetch()}
+          >
+            <Icon name="refresh" />
+          </button>
+        </div>
+        {query.isPending && <p role="status">正在读取任务…</p>}
+        {query.isError && <ErrorMessage error={query.error} />}
+        {query.data?.items.length === 0 &&
+          (status || cursor || downloader ? (
+            <Empty icon="search" title="没有符合条件的任务">
+              <button className="plain" onClick={() => filter('', '')}>
+                查看全部任务
+              </button>
+            </Empty>
+          ) : (
+            <Empty icon="inbox" title="还没有下载任务">
+              <button className="plain" onClick={() => document.getElementById('source')?.focus()}>
+                输入第一个下载链接
+              </button>
+            </Empty>
+          ))}
+        <ul className="rows">
+          {query.data?.items.map((t) => (
+            <li key={t.id}>
+              <div className="task-row">
+                <FileIcon name={t.title ?? ''} />
+                <div>
+                  <Link className="filename" to={`/tasks/${t.id}`}>
+                    {t.title || t.id.slice(0, 8)}
+                  </Link>
+                  <p className="task-meta">
+                    {t.downloader_id ? (engineNames[t.downloader_id] ?? t.downloader_id) : '等待分配'} ·{' '}
+                    {new Date(t.created_at).toLocaleString()}
+                  </p>
+                </div>
+                <span className={`task-state state-${t.status}`}>
+                  {t.status === 'ready' ? (t.primary_file_id ? '可取回' : '已完成') : taskState(t)}
+                </span>
+                <TaskMeter task={t} />
+                {t.status === 'ready' && t.primary_file_id ? (
+                  <Retrieve id={t.primary_file_id} />
+                ) : (
+                  <Link
+                    className="button secondary"
+                    to={t.status === 'ready' ? `/files?task_id=${t.id}` : `/tasks/${t.id}`}
+                  >
+                    {t.status === 'ready'
+                      ? '查看文件'
+                      : ['cancelled', 'failed'].includes(t.status)
+                        ? '查看与重试'
+                        : '查看详情'}
+                  </Link>
+                )}
+              </div>
+              {t.queue_reason && (
+                <p className="task-meta">{waitingNames[t.queue_reason] ?? '正在等待调度'}</p>
+              )}
+              {t.error && <IssueMessage issue={t.error} />}
+              <FailoverNotice failover={t.failover} />
+            </li>
+          ))}
+        </ul>
+        <div className="actions">
+          {cursor && (
+            <button className="secondary" onClick={() => filter(status)}>
+              返回第一页
+            </button>
+          )}
+          {query.data?.next_cursor && (
+            <button
+              className="secondary"
+              onClick={() => setParams({ status, downloader_id: downloader, cursor: query.data.next_cursor })}
+            >
+              下一页
+            </button>
+          )}
+        </div>
+      </section>
+    </>
+  );
 }
 
-function Files({session}: {session:Session}) {
- const [search] = useSearchParams();
- return <FileList key={search.get('task_id') ?? ''} session={session} taskID={search.get('task_id') ?? ''} />;
+function TaskDetail({ session, id }: { session: Session; id: string }) {
+  const client = useQueryClient();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState<unknown>();
+  const retryKey = useRef('');
+  const task = useQuery({
+    queryKey: ['task', id],
+    queryFn: ({ signal }) => api<Task>(`/api/v1/tasks/${id}`, { signal }),
+    refetchInterval: (query) =>
+      ['ready', 'failed', 'cancelled'].includes(query.state.data?.status ?? '') ? false : 2000,
+  });
+  async function mutate(op: 'cancel' | 'retry') {
+    if (busy) return;
+    setBusy(true);
+    setError(undefined);
+    const headers: Record<string, string> = { 'X-CSRF-Token': session.csrf };
+    if (op === 'retry') {
+      retryKey.current ||= crypto.randomUUID();
+      headers['Idempotency-Key'] = retryKey.current;
+    }
+    try {
+      const result = await api<Task>(`/api/v1/tasks/${id}/${op}`, { method: 'POST', headers });
+      retryKey.current = '';
+      client.setQueryData(['task', id], result);
+      void client.invalidateQueries({ queryKey: ['tasks'] });
+    } catch (problem) {
+      setError(problem);
+    } finally {
+      setBusy(false);
+    }
+  }
+  const t = task.data;
+  const canCancel =
+    t &&
+    (['queued', 'dispatching', 'running', 'reconciling', 'finalizing'].includes(t.status) ||
+      (t.status === 'cancel_requested' && t.queue_reason === 'failover_stopping'));
+  return (
+    <section className="panel">
+      <Link className="back" to="/tasks">
+        返回下载任务
+      </Link>
+      <h1>
+        <Icon name="inbox" />
+        任务详情
+      </h1>
+      {task.isPending && <p>正在读取任务…</p>}
+      {task.isError && <ErrorMessage error={task.error} />}
+      {t && (
+        <>
+          <h2 className="file-title">
+            <FileIcon name={t.title ?? ''} />
+            {t.title || t.id}
+          </h2>
+          <p>
+            <span className={`task-state state-${t.status}`}>
+              {t.status === 'ready' ? (t.primary_file_id ? '可取回' : '已完成') : taskState(t)}
+            </span>{' '}
+            {engineNames[t.downloader_id ?? ''] ?? t.downloader_id}
+          </p>
+          <TaskMeter task={t} />
+
+          {t.queue_reason && <p>{waitingNames[t.queue_reason] ?? '正在等待调度'}</p>}
+          {t.error && <IssueMessage issue={t.error} />}
+          <FailoverNotice failover={t.failover} />
+          {t.status === 'ready' ? (
+            <div className="actions">
+              {t.primary_file_id && <Retrieve id={t.primary_file_id} primary />}
+              <Link to={`/files?task_id=${encodeURIComponent(id)}`}>查看文件</Link>
+            </div>
+          ) : ['cancelled', 'failed'].includes(t.status) ? (
+            <button disabled={busy} onClick={() => void mutate('retry')}>
+              重试
+            </button>
+          ) : (
+            canCancel && (
+              <button disabled={busy} className="secondary danger" onClick={() => void mutate('cancel')}>
+                取消下载
+              </button>
+            )
+          )}
+        </>
+      )}
+      {error != null && <ErrorMessage error={error} />}
+    </section>
+  );
 }
 
-function FileList({session, taskID}: {session:Session; taskID:string}) {
- const [cursor, setCursor] = useState('');
- const [ids, setIDs] = useState<string[]>([]);
- const [error, setError] = useState<unknown>();
- const [busy, setBusy] = useState(false);
- const submission = useRef({ body: '', key: '', inFlight: false });
- const navigate = useNavigate();
- const params = new URLSearchParams({ cursor, task_id: taskID });
- const quota=useQuery({queryKey:['quota'],queryFn:({signal})=>api<{remaining_bytes:string;quota_bytes:string}>('/api/v1/quota',{signal})});
- const client=useQueryClient();
- const [removeID,setRemoveID]=useState('');
- async function remove() {
-  try { await api(`/api/v1/files/${removeID}`,{method:'DELETE',headers:{'X-CSRF-Token':session.csrf}});setRemoveID('');setIDs(list=>list.filter(id=>id!==removeID));void client.invalidateQueries({queryKey:['files']});void client.invalidateQueries({queryKey:['quota']}); }
-  catch(problem){setError(problem);}
- }
- const files = useQuery({ queryKey: ['files', taskID, cursor], queryFn: ({signal}) => api<{items:FileItem[]; next_cursor?:string}>(`/api/v1/files?${params}`, {signal}) });
- async function archive() {
-   if (submission.current.inFlight || ids.length === 0 || ids.length > 200) return;
-   const body = JSON.stringify({file_ids: ids});
-   if (submission.current.body !== body) submission.current = {body, key:crypto.randomUUID(), inFlight:false};
-   submission.current.inFlight = true;
-   setBusy(true);
-   setError(undefined);
-   try {
-     const a = await api<{id:string}>('/api/v1/archives', { method:'POST', headers:{'X-CSRF-Token':session.csrf,'Idempotency-Key':submission.current.key}, body });
-     navigate(`/archives/${a.id}`);
-   } catch (problem) { setError(problem); }
-   finally { submission.current.inFlight = false; setBusy(false); }
- }
- return <section className="panel wide"><h1>成品</h1>
- {quota.data&&<p className="task-meta">可用额度 {formatBytes(quota.data.remaining_bytes)} / {formatBytes(quota.data.quota_bytes)}</p>}
- {taskID && <p><Link to="/files">查看全部成品</Link> · <Link to={`/tasks/${encodeURIComponent(taskID)}`}>返回任务</Link></p>}
- {files.isError && <ErrorMessage error={files.error}/>}{files.isPending && <p role="status">正在读取成品…</p>}
- {files.data?.items.length === 0 && <p>暂无成品。</p>}{error != null && <ErrorMessage error={error}/>}
- <ul>{files.data?.items.map(f => <li key={f.id}><input aria-label={`选择 ${f.name}`} type="checkbox" checked={ids.includes(f.id)} disabled={busy || (ids.length >= 200 && !ids.includes(f.id))} onChange={e => setIDs(e.target.checked ? [...ids,f.id] : ids.filter(id => id !== f.id))}/><a href={`/api/v1/files/${f.id}/content`}>{f.name}</a> · {f.bytes} B · 到期 {new Date(f.expires_at).toLocaleString()} · <button type="button" className="secondary" onClick={()=>setRemoveID(f.id)}>删除</button></li>)}</ul>
- {cursor && <button onClick={() => setCursor('')}>返回第一页</button>}
- {files.data?.next_cursor && <button onClick={() => setCursor(files.data?.next_cursor ?? '')}>下一页</button>}
- {removeID&&<section className="trend-panel" aria-label="确认删除"><p>删除此成品？</p><button onClick={()=>void remove()}>确认删除</button> <button className="secondary" onClick={()=>setRemoveID('')}>取消</button></section>}
- <p role="status">已选 {ids.length} 个文件</p><button disabled={!ids.length || busy} onClick={() => setIDs([])}>清空选择</button>
- <button disabled={!ids.length || busy} onClick={() => void archive()}>{busy ? '正在提交…' : '创建 ZIP'}</button></section>;
+function Files({ session }: { session: Session }) {
+  const [search] = useSearchParams();
+  return (
+    <FileList key={search.get('task_id') ?? ''} session={session} taskID={search.get('task_id') ?? ''} />
+  );
 }
 
-type Archive={id:string;status:string;file_id?:string;expires_at?:string;error?:Issue};
-function Archives({session}: {session:Session}){
- const id=useLocation().pathname.split('/')[2];
- const client=useQueryClient();
- const query=useQuery({queryKey:['archives',id],queryFn:async({signal})=>id?{items:[await api<Archive>(`/api/v1/archives/${id}`,{signal})]}:api<{items:Archive[]}>('/api/v1/archives',{signal}),refetchInterval:state=>id && state.state.data?.items.every(item=>['ready','failed','cancelled'].includes(item.status))?false:4000});
- const [error,setError]=useState<unknown>();
- async function cancel(id:string){try{await api(`/api/v1/archives/${id}/cancel`,{method:'POST',headers:{'X-CSRF-Token':session.csrf}});void client.invalidateQueries({queryKey:['archives']});}catch(problem){setError(problem);}}
- return <section className="panel wide"><h1>归档</h1>{query.isError&&<ErrorMessage error={query.error}/>}{error!=null&&<ErrorMessage error={error}/>}<ul>{query.data?.items.map(a=><li key={a.id}><Link to={`/archives/${a.id}`}>{a.id.slice(0,8)}</Link> · {stateNames[a.status]??a.status} {a.file_id&&<a href={`/api/v1/files/${a.file_id}/content`}>取回 ZIP</a>} {a.expires_at&&`· 到期 ${new Date(a.expires_at).toLocaleString()}`} {['queued','running'].includes(a.status)&&<button onClick={()=>void cancel(a.id)}>取消</button>}{a.error&&<IssueMessage issue={a.error}/>}</li>)}</ul>{query.data?.items.length===0&&<p>暂无归档。</p>}</section>;
+function FileList({ session, taskID }: { session: Session; taskID: string }) {
+  const [cursor, setCursor] = useState('');
+  const client = useQueryClient();
+  const selectionKey = ['file-selection', session.user.id, taskID];
+  const [ids, setSelected] = useState<string[]>(() => client.getQueryData<string[]>(selectionKey) ?? []);
+  function setIDs(next: string[]) {
+    setSelected(next);
+    client.setQueryData(selectionKey, next);
+  }
+  const [error, setError] = useState<unknown>();
+  const [busy, setBusy] = useState(false);
+  const submission = useRef({ body: '', key: '', inFlight: false });
+  const navigate = useNavigate();
+  const params = new URLSearchParams({ cursor, task_id: taskID });
+  const archives = useQuery({
+    queryKey: ['archives', undefined],
+    queryFn: ({ signal }) => api<{ items: Archive[] }>('/api/v1/archives', { signal }),
+    refetchInterval: 5000,
+  });
+  const activeArchive = archives.data?.items.find((a) => ['queued', 'running'].includes(a.status));
+  const [removing, setRemoving] = useState<FileItem>();
+  async function remove(file: FileItem) {
+    if (busy) return;
+    setBusy(true);
+    setError(undefined);
+    try {
+      await api(`/api/v1/files/${file.id}`, { method: 'DELETE', headers: { 'X-CSRF-Token': session.csrf } });
+      setIDs(ids.filter((id) => id !== file.id));
+      client.setQueriesData<string[]>({ queryKey: ['file-selection', session.user.id] }, (list) =>
+        list?.filter((id) => id !== file.id),
+      );
+      void client.invalidateQueries({ queryKey: ['files'] });
+      void client.invalidateQueries({ queryKey: ['quota'] });
+      void client.invalidateQueries({ queryKey: ['archives'] });
+      void client.invalidateQueries({ queryKey: ['task'] });
+      void client.invalidateQueries({ queryKey: ['tasks'] });
+    } catch (problem) {
+      setError(problem);
+    } finally {
+      setBusy(false);
+      setRemoving(undefined);
+    }
+  }
+  const files = useQuery({
+    queryKey: ['files', taskID, cursor, activeArchive?.id],
+    queryFn: ({ signal }) =>
+      api<{ items: FileItem[]; next_cursor?: string }>(`/api/v1/files?${params}`, { signal }),
+  });
+  async function archive() {
+    if (activeArchive || submission.current.inFlight || ids.length === 0 || ids.length > 200) return;
+    const body = JSON.stringify({ file_ids: ids });
+    if (submission.current.body !== body)
+      submission.current = { body, key: crypto.randomUUID(), inFlight: false };
+    submission.current.inFlight = true;
+    setBusy(true);
+    setError(undefined);
+    try {
+      const a = await api<{ id: string }>('/api/v1/archives', {
+        method: 'POST',
+        headers: { 'X-CSRF-Token': session.csrf, 'Idempotency-Key': submission.current.key },
+        body,
+      });
+      setIDs([]);
+      void client.invalidateQueries({ queryKey: ['archives'] });
+      navigate(`/archives/${a.id}`);
+    } catch (problem) {
+      setError(problem);
+      if (problem instanceof ApiError && problem.status === 404) {
+        setIDs([]);
+        void client.invalidateQueries({ queryKey: ['files'] });
+      }
+    } finally {
+      submission.current.inFlight = false;
+      setBusy(false);
+    }
+  }
+  return (
+    <section className="panel wide">
+      <div className="list-heading">
+        <h1>
+          <Icon name="folder" />
+          我的文件
+        </h1>
+        <Storage />
+      </div>
+      {taskID && (
+        <div className="actions">
+          <Link to="/files">查看全部文件</Link>
+          <Link to={`/tasks/${encodeURIComponent(taskID)}`}>返回任务</Link>
+        </div>
+      )}
+      {files.isError && <ErrorMessage error={files.error} />}
+      {files.isPending && <p role="status">正在读取文件…</p>}
+      {files.data?.items.length === 0 && (
+        <Empty icon="folder" title={taskID ? '这项任务下没有可取回的文件' : '还没有可取回的文件'}>
+          <Link to="/tasks">查看下载任务</Link>
+        </Empty>
+      )}
+      {error != null && <ErrorMessage error={error} />}
+      {activeArchive && (
+        <p role="status">
+          正在打包文件。<Link to={`/archives/${activeArchive.id}`}>查看打包进度</Link>
+        </p>
+      )}
+      {(files.data?.items.some((f) => !f.is_archive) || ids.length > 0) && (
+        <div className="selection actions">
+          <span role="status">已选 {ids.length} 个文件</span>
+          {ids.length > 0 && (
+            <button className="plain" disabled={busy} onClick={() => setIDs([])}>
+              清空选择
+            </button>
+          )}
+          <button disabled={!!activeArchive || !ids.length || busy} onClick={() => void archive()}>
+            {busy && !removing ? '正在提交…' : '创建 ZIP'}
+          </button>
+        </div>
+      )}
+      <ul className="rows">
+        {files.data?.items.map((f) => (
+          <li className="file-row" key={f.id}>
+            {f.is_archive ? (
+              <span />
+            ) : (
+              <input
+                aria-label={`选择 ${f.name}`}
+                type="checkbox"
+                checked={ids.includes(f.id)}
+                disabled={busy || (ids.length >= 200 && !ids.includes(f.id))}
+                onChange={(e) => setIDs(e.target.checked ? [...ids, f.id] : ids.filter((id) => id !== f.id))}
+              />
+            )}
+            <FileIcon name={f.name} />
+            <div>
+              <strong>{f.name}</strong>
+              {f.task_title && f.task_title !== f.name && (
+                <p className="task-meta">
+                  来自任务 <Link to={`/tasks/${f.task_id}`}>{f.task_title}</Link>
+                </p>
+              )}
+              {f.is_archive && <span className="task-state">已打包</span>}
+              <details>
+                <summary>文件信息</summary>
+                <p>{f.bytes} B</p>
+                <p>SHA-256 · {f.sha256}</p>
+                {!f.is_archive && (!f.task_title || f.task_title === f.name) && (
+                  <Link to={`/tasks/${f.task_id}`}>查看原任务</Link>
+                )}
+              </details>
+              <p className="task-meta">
+                {formatBytes(f.bytes)} · {new Date(f.expires_at).toLocaleString()} 到期
+              </p>
+            </div>
+            <div className="actions">
+              <Retrieve id={f.id} zip={f.is_archive} />
+              {f.in_active_archive ? (
+                <span className="task-meta">正在打包，暂时无法删除</span>
+              ) : (
+                <button type="button" className="plain danger" disabled={busy} onClick={() => setRemoving(f)}>
+                  删除
+                </button>
+              )}
+            </div>
+          </li>
+        ))}
+      </ul>
+      <div className="actions">
+        {cursor && (
+          <button className="secondary" onClick={() => setCursor('')}>
+            返回第一页
+          </button>
+        )}
+        {files.data?.next_cursor && (
+          <button className="secondary" onClick={() => setCursor(files.data?.next_cursor ?? '')}>
+            下一页
+          </button>
+        )}
+      </div>
+      {removing && (
+        <dialog
+          ref={(el) => {
+            if (el && !el.open) el.showModal();
+          }}
+          aria-labelledby="confirm-title"
+          onCancel={(event) => {
+            if (busy) event.preventDefault();
+            else setRemoving(undefined);
+          }}
+        >
+          <h2 id="confirm-title">确认删除文件？</h2>
+          <p>
+            删除后无法取回「{removing.name}」。
+            {removing.task_title &&
+              removing.task_title !== removing.name &&
+              `来自任务「${removing.task_title}」。`}
+          </p>
+          <div className="actions">
+            <button className="secondary" disabled={busy} onClick={() => setRemoving(undefined)}>
+              取消
+            </button>
+            <button className="destructive" disabled={busy} onClick={() => void remove(removing)}>
+              确认删除
+            </button>
+          </div>
+        </dialog>
+      )}
+    </section>
+  );
 }
 
-type Policy = { quota_bytes:string; max_running:number; priority:number; downloaders:string[]|null; version:number };
-type Profile = {id:string;display_name:string;role:string;disabled:boolean;bytes:string;running:number;reserved_bytes:string;download_speed_bps?:number;policy:Policy};
-type Token = {id:string;label:string;created_at:number;expires_at:number;revoked_at:number|null};
-type Overview = { sampled_at:string;alerts?:HostAlert[];traffic?:Fields;queue:Record<string,number>;storage:Record<string,string>;host:Record<string,unknown>;process:Record<string,unknown>;downloaders:{id:string;available:boolean;slots:number;configured_slots:number;running:number;queued:number;failed:number;ready:number;last_error?:Issue;telemetry_status:string;telemetry?:Record<string,unknown>}[] };
-function DashboardFields({fields}: {fields:Record<string,unknown>}) {
- const status=fields.field_status as Record<string,string>|undefined;
- return <dl>{Object.entries(fields).filter(([key])=>Object.hasOwn(metricLabels,key)).map(([key,value])=>
-  <div key={key}><dt>{metricLabels[key]}</dt><dd>{metricValue(key,value)}{key!=='status'&&status?.[key]==='stale'?'（已过期）':''}</dd></div>
- )}</dl>;
+type Archive = Omit<components['schemas']['Archive'], 'error'> & { error?: Issue };
+function Archives({ session }: { session: Session }) {
+  const id = useLocation().pathname.split('/')[2];
+  const client = useQueryClient();
+  const query = useQuery({
+    queryKey: ['archives', id],
+    queryFn: async ({ signal }) =>
+      id
+        ? { items: [await api<Archive>(`/api/v1/archives/${id}`, { signal })] }
+        : api<{ items: Archive[] }>('/api/v1/archives', { signal }),
+    refetchInterval: (state) =>
+      id && state.state.data?.items.every((item) => ['ready', 'failed', 'cancelled'].includes(item.status))
+        ? false
+        : 4000,
+  });
+  const [error, setError] = useState<unknown>();
+  const [cancelling, setCancelling] = useState(false);
+  async function cancel(id: string) {
+    if (cancelling) return;
+    setCancelling(true);
+    setError(undefined);
+    try {
+      await api(`/api/v1/archives/${id}/cancel`, {
+        method: 'POST',
+        headers: { 'X-CSRF-Token': session.csrf },
+      });
+      await client.invalidateQueries({ queryKey: ['archives'] });
+      void client.invalidateQueries({ queryKey: ['files'] });
+    } catch (problem) {
+      setError(problem);
+    } finally {
+      setCancelling(false);
+    }
+  }
+  return (
+    <section className="panel wide">
+      {id && (
+        <Link className="back" to="/archives">
+          返回打包记录
+        </Link>
+      )}
+      <div className="list-heading">
+        <h1>
+          <Icon name="box" />
+          {id ? '打包详情' : '打包记录'}
+        </h1>
+        {!query.data?.items.some((item) => ['queued', 'running'].includes(item.status)) && (
+          <Link className="button secondary" to="/files">
+            选择文件打包
+          </Link>
+        )}
+      </div>
+      {query.isPending && <p role="status">正在读取压缩包…</p>}
+      {query.isError && <ErrorMessage error={query.error} />}
+      {error != null && <ErrorMessage error={error} />}
+      <ul className="rows">
+        {query.data?.items.map((a) => (
+          <li key={a.id}>
+            <div className="archive-row">
+              <Icon name="zip" />
+              <div>
+                {id ? (
+                  <strong>archive-{a.id.slice(0, 8)}.zip</strong>
+                ) : (
+                  <Link className="filename" to={`/archives/${a.id}`}>
+                    archive-{a.id.slice(0, 8)}.zip
+                  </Link>
+                )}
+                {a.created_at && (
+                  <p className="task-meta">
+                    {a.file_count} 个文件 · {new Date(a.created_at).toLocaleString()} 创建
+                  </p>
+                )}
+                {a.expires_at && <p className="task-meta">{new Date(a.expires_at).toLocaleString()} 到期</p>}
+              </div>
+              <span className={`task-state state-${a.status}`}>
+                {a.status === 'ready' && !a.file_id
+                  ? '文件已清理'
+                  : a.status === 'running'
+                    ? '打包中'
+                    : (stateNames[a.status] ?? a.status)}
+              </span>
+              {a.status === 'ready' && a.file_id && <Retrieve id={a.file_id} zip />}
+              {['queued', 'running'].includes(a.status) && (
+                <button className="plain danger" disabled={cancelling} onClick={() => void cancel(a.id)}>
+                  {cancelling ? '正在取消…' : '取消打包'}
+                </button>
+              )}
+            </div>
+            {a.error && <IssueMessage issue={a.error} />}
+            {a.inputs && (
+              <section className="archive-inputs">
+                <h2>{a.status === 'ready' ? '包内文件' : '打包来源'}</h2>
+                <ol>
+                  {a.inputs.map((item, index) => (
+                    <li key={index}>
+                      {item.stored_name ||
+                        (a.status === 'ready' && item.name
+                          ? '原名 ' + item.name + ' · 包内名称未知'
+                          : item.name) ||
+                        '原文件已清理'}
+                      {item.stored_name && item.name !== item.stored_name && ` · 原名 ${item.name}`}
+                      {item.task_title && item.task_title !== item.name && ` · 来自任务 ${item.task_title}`}
+                    </li>
+                  ))}
+                </ol>
+              </section>
+            )}
+          </li>
+        ))}
+      </ul>
+      {query.data?.items.length === 0 && (
+        <Empty icon="zip" title="还没有打包记录">
+          在“我的文件”中勾选文件，再点“创建 ZIP”。
+        </Empty>
+      )}
+    </section>
+  );
 }
 
-function Admin({session}: {session:Session}){
- const location=useLocation();
- const client=useQueryClient();
- const [status,setStatus]=useState('');
- const [backend,setBackend]=useState('');
- const [owner,setOwner]=useState(new URLSearchParams(location.search).get('user')??'');
- const [cursor,setCursor]=useState('');
- const admin=session.user.role==='admin';
- const tab=location.pathname.split('/')[2]??'';
- const userId=location.pathname.split('/')[3];
- const query=useQuery({queryKey:['overview'],queryFn:({signal})=>api<Overview>('/api/v1/admin/overview',{signal}),enabled:admin&&(!tab||tab==='downloaders'),refetchInterval:5000});
- const users=useQuery({queryKey:['admin-users'],queryFn:({signal})=>api<{items:Profile[]}>('/api/v1/admin/users',{signal}),enabled:admin&&tab==='users'&&!userId});
- const queue=useQuery({queryKey:['admin-queue',status,backend,owner,cursor],queryFn:({signal})=>api<{items:Task[];next_cursor:string}>(`/api/v1/admin/queue?${new URLSearchParams({status,backend,user:owner,cursor})}`,{signal}),enabled:admin&&tab==='queue',refetchInterval:5000});
- const policy=useQuery({queryKey:['admin-selection'],queryFn:({signal})=>api<{source_policy:string;strategies:string[]}>('/api/v1/admin/selection',{signal}),enabled:admin&&tab==='downloaders'});
- if(!admin)return <section className="panel"><h1>管理</h1><p role="alert">需要管理员权限。</p></section>;
- return <section className="panel wide"><h1>管理总览</h1><nav aria-label="管理区"><NavLink to="/admin" end>资源</NavLink><NavLink to="/admin/downloaders">下载器</NavLink><NavLink to="/admin/queue">任务</NavLink><NavLink to="/admin/users">用户</NavLink><NavLink to="/admin/storage">存储</NavLink><NavLink to="/admin/audit">审计</NavLink></nav>
- {((!tab||tab==='downloaders')&&query.isError)&&<ErrorMessage error={query.error}/>}
- {((!tab||tab==='downloaders')&&query.isPending)&&<p role="status">正在读取管理数据…</p>}
- {tab==='queue'&&(queue.isPending?<p role="status">正在读取队列…</p>:queue.data?.items.length===0&&<p>暂无任务。</p>)}
- {tab==='users'&&!userId&&(users.isPending?<p role="status">正在读取用户…</p>:users.data?.items.length===0&&<p>暂无用户。</p>)}
- {!tab&&query.data&&<><p className="task-meta">采集于 {new Date(query.data.sampled_at).toLocaleString()}</p>
- {query.data.alerts?.map(item=><p role="alert" key={`${item.code}-${item.object}`}><strong>{item.object}</strong> · {item.action}</p>)}
- <ResourceHistory downloaders={query.data.downloaders.map(item=>item.id)}/>
- <div className="metrics"><section><h2>队列</h2><DashboardFields fields={query.data.queue}/></section><section><h2>存储</h2><DashboardFields fields={query.data.storage}/></section><section><h2>主机</h2><DashboardFields fields={query.data.host}/></section><section><h2>应用进程</h2><DashboardFields fields={query.data.process}/></section>{query.data.traffic&&<section><h2>业务流量</h2><DashboardFields fields={query.data.traffic}/></section>}</div></>}
- {tab==='downloaders'&&<>{policy.data&&<p className="task-meta">来源策略 {policy.data.source_policy==='protocol_only'?'按下载器支持的协议识别':policy.data.source_policy} · 手选固定引擎，智能按能力、近期失败和吞吐选择</p>}
- <ul className="record-list">{query.data?.downloaders.map(item=><li key={item.id}><h2>{engineNames[item.id]??item.id}</h2><p>{item.available?'已启用':'暂不可用'} · 使用 {item.running}/{item.slots} 槽 · 排队 {item.queued} · 已完成 {item.ready} · 失败 {item.failed}</p>
- {item.last_error&&<IssueMessage issue={item.last_error}/>} {item.telemetry&&<DashboardFields fields={item.telemetry}/>}
- {item.available&&<SlotForm key={`${item.id}-${item.slots}`} id={item.id} slots={item.slots} capacity={item.configured_slots} session={session} onSaved={()=>void client.invalidateQueries({queryKey:['overview']})}/>}</li>)}</ul></>}
- {tab==='queue'&&<><div className="filter-bar"><label>任务状态<select value={status} onChange={e=>{setStatus(e.target.value);setCursor('')}}><option value="">全部</option>{Object.entries(stateNames).map(([id,text])=><option value={id} key={id}>{text}</option>)}</select></label>
- <label>后端<select value={backend} onChange={e=>{setBackend(e.target.value);setCursor('')}}><option value="">全部</option>{Object.entries(engineNames).map(([id,text])=><option value={id} key={id}>{text}</option>)}</select></label><label>用户 ID<input value={owner} onChange={e=>{setOwner(e.target.value);setCursor('')}}/></label></div>
- {queue.isError?<ErrorMessage error={queue.error}/>:<ul className="record-list">{queue.data?.items.map(t=><li key={t.id}><Link to={`/admin/tasks/${t.id}`}>{t.title||t.id}</Link> · {taskState(t)} · {t.downloader_id}<TaskMeter task={t}/>{t.error&&<IssueMessage issue={t.error}/>}</li>)}</ul>}
- {cursor&&<button className="secondary" onClick={()=>setCursor('')}>返回第一页</button>}{queue.data?.next_cursor&&<button className="secondary" onClick={()=>setCursor(queue.data?.next_cursor??'')}>下一页</button>}</>}
- {tab==='tasks'&&userId&&<AdminTaskDetail id={userId}/>}
- {tab==='storage'&&<AdminStorage showFields={fields=><DashboardFields fields={fields}/>}/>}
- {tab==='audit'&&<AdminAudit/>}
- {tab==='users'&&(userId?<UserSettings key={userId} session={session} id={userId}/>:users.isError?<ErrorMessage error={users.error}/>:<ul>{users.data?.items.map(u=><li key={u.id}><Link to={`/admin/users/${u.id}`}>{u.display_name}</Link> · {u.role} · {formatBytes(u.bytes)}</li>)}</ul>)}
- </section>;
+type Policy = {
+  quota_bytes: string;
+  max_running: number;
+  priority: number;
+  downloaders: string[] | null;
+  version: number;
+};
+type Profile = {
+  running_limit?: number;
+  id: string;
+  display_name: string;
+  role: string;
+  disabled: boolean;
+  bytes: string;
+  running: number;
+  reserved_bytes: string;
+  download_speed_bps?: number;
+  policy: Policy;
+};
+type Token = { id: string; label: string; created_at: number; expires_at: number; revoked_at: number | null };
+type Overview = {
+  sampled_at: string;
+  alerts?: HostAlert[];
+  traffic?: Fields;
+  queue: Record<string, number>;
+  storage: Record<string, string>;
+  host: Record<string, unknown>;
+  process: Record<string, unknown>;
+  downloaders: {
+    id: string;
+    available: boolean;
+    slots: number;
+    configured_slots: number;
+    running: number;
+    queued: number;
+    failed: number;
+    ready: number;
+    last_error?: Issue;
+    telemetry_status: string;
+    telemetry?: Record<string, unknown>;
+  }[];
+};
+function DashboardFields({ fields }: { fields: Record<string, unknown> }) {
+  const status = fields.field_status as Record<string, string> | undefined;
+  return (
+    <dl>
+      {Object.entries(fields)
+        .filter(([key]) => Object.hasOwn(metricLabels, key))
+        .map(([key, value]) => (
+          <div key={key}>
+            <dt>{metricLabels[key]}</dt>
+            <dd>
+              {metricValue(key, value)}
+              {key !== 'status' && status?.[key] === 'stale' ? '（已过期）' : ''}
+            </dd>
+          </div>
+        ))}
+    </dl>
+  );
 }
 
-function UserSettings({session,id}: {session:Session;id:string}){
- const client=useQueryClient();
- const [error,setError]=useState<unknown>();
- const [token,setToken]=useState<{id:string;token:string}>();
- const [busy,setBusy]=useState(false);
- const [feedback,setFeedback]=useState('');
- const user=useQuery({queryKey:['admin-user',id],queryFn:({signal})=>api<Profile>(`/api/v1/admin/users/${id}`,{signal})});
- const route=`/api/v1/admin/users/${id}/tokens`;
- const tokens=useQuery({queryKey:['tokens',id],queryFn:({signal})=>api<{items:Token[]}>(route,{signal})});
- async function action(method:string,url:string,body?:unknown){
-  if(busy)return;
-  setBusy(true);setError(undefined);setFeedback('');
-  try{
-   if(url===route&&method==='POST')setToken(await api<{id:string;token:string}>(url,{method,headers:{'X-CSRF-Token':session.csrf},body:JSON.stringify(body)}));
-   else await api(url,{method,headers:{'X-CSRF-Token':session.csrf},body:body?JSON.stringify(body):undefined});
-   await Promise.all([client.invalidateQueries({queryKey:['admin-user',id]}),client.invalidateQueries({queryKey:['admin-users']}),client.invalidateQueries({queryKey:['tokens',id]})]);
-   if(method==='PATCH')setFeedback('策略已保存。');
-  } catch(problem){
-   setError(problem);
-   if(method==='PATCH'&&problem instanceof ApiError&&problem.status===409) {
-    await client.invalidateQueries({queryKey:['admin-user',id]});
-    setFeedback('已重新读取策略，请核对后重试。');
-   }
-  } finally{setBusy(false);}
- }
- function exportToken(){
-  if(!token)return;
-  const url=URL.createObjectURL(new Blob([JSON.stringify(token,null,2)],{type:'application/json'}));
-  const link=document.createElement('a');link.href=url;link.download='fetchlane-token.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
- }
- if(user.isError)return <ErrorMessage error={user.error}/>;
- if(!user.data)return <p>正在读取用户…</p>;
- const {policy}=user.data;
- return <><h2>{user.data.display_name}</h2><p>用量 {formatBytes(user.data.bytes)} · 预留 {formatBytes(user.data.reserved_bytes)} · 运行 {user.data.running}/{policy.max_running} · 已采集下行 {user.data.download_speed_bps==null?'未提供':`${formatBytes(user.data.download_speed_bps)}/s`}</p>{error!=null&&<ErrorMessage error={error}/>} {feedback&&<p role="status">{feedback}</p>}
- <form key={policy.version} onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);const entries=String(f.get('engines')).trim();void action('PATCH',`/api/v1/admin/users/${id}/policy`,{quota_bytes:f.get('quota'),max_running:Number(f.get('concurrency')),priority:Number(f.get('priority')),downloaders:f.get('engine_policy')==='all'?null:entries.split(',').map(v=>v.trim()).filter(Boolean),version:policy.version});}}>
- <label>配额（字节）<input name="quota" inputMode="numeric" defaultValue={policy.quota_bytes} required/></label><label>运行任务上限<input name="concurrency" type="number" min="1" defaultValue={policy.max_running} required/></label>
- <label>优先级<input name="priority" type="number" min="0" max="100" defaultValue={policy.priority} required/></label><label>下载器权限<select name="engine_policy" defaultValue={policy.downloaders===null?'all':'selected'}><option value="all">允许全部</option><option value="selected">仅允许所列下载器</option></select></label><label>允许的下载器 ID（逗号分隔）<input name="engines" defaultValue={policy.downloaders?.join(',')??''}/></label><button disabled={busy}>{busy?'正在保存…':'保存策略'}</button></form>
- <div className="compose-tools"><Link to={`/admin/queue?user=${id}`}>查看用户任务</Link><button className="secondary" disabled={busy||session.user.id===id} onClick={()=>void action('PATCH',`/api/v1/admin/users/${id}/status`,{disabled:!user.data.disabled})}>{user.data.disabled?'重新启用账号':'停用账号'}</button></div>
- <h2>API Token</h2><form onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);void action('POST',route,{label:f.get('label'),days:Number(f.get('days')),scopes:f.getAll('scope')});}}><label>用途<input name="label" required maxLength={100}/></label><label>有效期（天）<input name="days" type="number" min="1" max="90" defaultValue="30" required/></label><TokenScopes/><button disabled={busy}>签发</button></form>
- {token&&<div role="region" aria-label="一次性 Token"><p>请在关闭前保存 Token。</p><input aria-label="Token 明文" readOnly value={token.token}/><button onClick={exportToken}>导出 JSON</button> <button onClick={()=>setToken(undefined)}>关闭</button></div>}
- {tokens.isError&&<ErrorMessage error={tokens.error}/>}<ul>{tokens.data?.items.map(t=><li key={t.id}>{t.label} · {new Date(t.expires_at*1000).toLocaleDateString()} · {t.revoked_at?'已撤销':<button disabled={busy} onClick={()=>void action('DELETE',`${route}/${t.id}`)}>撤销</button>}</li>)}</ul></>;
+function Admin({ session }: { session: Session }) {
+  const location = useLocation();
+  const client = useQueryClient();
+  const [status, setStatus] = useState(new URLSearchParams(location.search).get('status') ?? '');
+  const [backend, setBackend] = useState('');
+  const [owner, setOwner] = useState(new URLSearchParams(location.search).get('user') ?? '');
+  const [cursor, setCursor] = useState('');
+  const admin = session.user.role === 'admin';
+  const tab = location.pathname.split('/')[2] ?? '';
+  const userId = location.pathname.split('/')[3];
+  const query = useQuery({
+    queryKey: ['overview'],
+    queryFn: ({ signal }) => api<Overview>('/api/v1/admin/overview', { signal }),
+    enabled: admin && (!tab || tab === 'downloaders'),
+    refetchInterval: 5000,
+  });
+  const [userSearch, setUserSearch] = useState('');
+  const userFilter = (
+    <form
+      className="actions"
+      onSubmit={(event) => {
+        event.preventDefault();
+        setUserSearch(String(new FormData(event.currentTarget).get('q') ?? '').trim());
+        setOwner('');
+        setCursor('');
+      }}
+    >
+      <label>
+        查找用户
+        <input type="search" name="q" placeholder="姓名或用户 ID" />
+      </label>
+      <button className="secondary">查找</button>
+    </form>
+  );
+  const users = useQuery({
+    queryKey: ['admin-users', userSearch],
+    queryFn: ({ signal }) =>
+      api<{ items: Profile[] }>(
+        '/api/v1/admin/users' + (userSearch ? '?q=' + encodeURIComponent(userSearch) : ''),
+        { signal },
+      ),
+    enabled: admin && ((tab === 'users' && !userId) || tab === 'queue'),
+  });
+  const adminEngines = useQuery({
+    queryKey: ['admin-engines'],
+    queryFn: ({ signal }) => api<{ items: Overview['downloaders'] }>('/api/v1/admin/downloaders', { signal }),
+    enabled: admin && (tab === 'queue' || (!!userId && tab === 'users')),
+  });
+  const queue = useQuery({
+    queryKey: ['admin-queue', status, backend, owner, cursor],
+    queryFn: ({ signal }) =>
+      api<{ items: (Task & { owner_id: string; owner_name: string })[]; next_cursor: string }>(
+        `/api/v1/admin/queue?${new URLSearchParams({ status, backend, user: owner, cursor })}`,
+        { signal },
+      ),
+    enabled: admin && tab === 'queue',
+    refetchInterval: 5000,
+  });
+  const policy = useQuery({
+    queryKey: ['admin-selection'],
+    queryFn: ({ signal }) =>
+      api<{ source_policy: string; strategies: string[] }>('/api/v1/admin/selection', { signal }),
+    enabled: admin && tab === 'downloaders',
+  });
+  if (!admin)
+    return (
+      <section className="panel">
+        <h1>无法访问此页面</h1>
+        <p role="alert">需要管理员权限。</p>
+        <Link to="/tasks">返回下载任务</Link>
+      </section>
+    );
+  return (
+    <section className="panel wide">
+      <h1>
+        <Icon name="gear" />
+        管理中心
+      </h1>
+      <nav aria-label="管理区">
+        <NavLink to="/admin" end>
+          资源
+        </NavLink>
+        <NavLink to="/admin/downloaders">下载器</NavLink>
+        <NavLink to="/admin/queue">任务</NavLink>
+        <NavLink to="/admin/users">用户</NavLink>
+        <NavLink to="/admin/storage">存储</NavLink>
+        <NavLink to="/admin/audit">审计</NavLink>
+      </nav>
+      {(!tab || tab === 'downloaders') && query.isError && <ErrorMessage error={query.error} />}
+      {(!tab || tab === 'downloaders') && query.isPending && <p role="status">正在读取管理数据…</p>}
+      {((tab === 'users' && !userId) || tab === 'queue') &&
+        (userSearch || users.data?.items.length === 100) &&
+        userFilter}
+      {tab === 'queue' && userSearch && !users.isPending && (
+        <p role="status">找到 {users.data?.items.length ?? 0} 位用户，请在提交人中选择。</p>
+      )}
+      {tab === 'queue' && users.isError && <ErrorMessage error={users.error} />}
+      {tab === 'queue' &&
+        (queue.isPending ? (
+          <p role="status">正在读取队列…</p>
+        ) : (
+          queue.data?.items.length === 0 && <p>暂无任务。</p>
+        ))}
+      {tab === 'users' &&
+        !userId &&
+        (users.isPending ? (
+          <p role="status">正在读取用户…</p>
+        ) : (
+          users.data?.items.length === 0 && <p>暂无用户。</p>
+        ))}
+      {!tab && query.data && (
+        <>
+          <p className="task-meta">采集于 {new Date(query.data.sampled_at).toLocaleString()}</p>
+          {query.data.alerts?.map((item) => (
+            <p role="alert" key={`${item.code}-${item.object}`}>
+              <strong>{item.object}</strong> · {item.action}
+            </p>
+          ))}
+          {typeof query.data.host.reason === 'string' && (
+            <p className="collection-note">{metricValue('reason', query.data.host.reason)}</p>
+          )}
+          <OverviewCharts queue={query.data.queue} host={query.data.host} storage={query.data.storage} />
+          <ResourceHistory downloaders={query.data.downloaders.map((item) => item.id)} />
+          <div className="metrics">
+            <section>
+              <h2>存储</h2>
+              <DashboardFields fields={query.data.storage} />
+            </section>
+            <section>
+              <h2>主机</h2>
+              <DashboardFields fields={query.data.host} />
+            </section>
+            <section>
+              <h2>应用进程</h2>
+              <DashboardFields fields={query.data.process} />
+            </section>
+            {query.data.traffic && (
+              <section>
+                <h2>业务流量</h2>
+                <DashboardFields fields={query.data.traffic} />
+              </section>
+            )}
+          </div>
+        </>
+      )}
+      {tab === 'downloaders' && (
+        <>
+          {policy.data && (
+            <p className="task-meta">
+              来源策略{' '}
+              {policy.data.source_policy === 'protocol_only'
+                ? '按下载器支持的协议识别'
+                : policy.data.source_policy}
+            </p>
+          )}
+          <ul className="record-list">
+            {query.data?.downloaders.map((item) => (
+              <li key={item.id}>
+                <h2>{engineNames[item.id] ?? item.id}</h2>
+                <p>
+                  {item.available ? '已启用' : '暂不可用'} · 排队 {item.queued} · 已完成 {item.ready} · 失败{' '}
+                  {item.failed}
+                </p>
+                {item.available && <Gauge label="运行任务 / 槽位" value={item.running} max={item.slots} />}
+                {item.last_error && <IssueMessage issue={item.last_error} />}{' '}
+                {item.telemetry && <DashboardFields fields={item.telemetry} />}
+                {item.available && item.configured_slots > 0 && (
+                  <SlotForm
+                    key={`${item.id}-${item.slots}`}
+                    id={item.id}
+                    slots={item.slots}
+                    capacity={Math.min(1024, item.configured_slots)}
+                    session={session}
+                    onSaved={() => void client.invalidateQueries({ queryKey: ['overview'] })}
+                  />
+                )}
+              </li>
+            ))}
+          </ul>
+        </>
+      )}
+      {tab === 'queue' && (
+        <>
+          <div className="filter-bar">
+            <label>
+              任务状态
+              <select
+                value={status}
+                onChange={(e) => {
+                  setStatus(e.target.value);
+                  setCursor('');
+                }}
+              >
+                <option value="">全部</option>
+                <option value="active">运行中（含派发与保存）</option>
+                {Object.entries(stateNames).map(([id, text]) => (
+                  <option value={id} key={id}>
+                    {text}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              下载器
+              <select
+                value={backend}
+                onChange={(e) => {
+                  setBackend(e.target.value);
+                  setCursor('');
+                }}
+              >
+                <option value="">全部</option>
+                {adminEngines.data?.items.map(({ id }) => (
+                  <option value={id} key={id}>
+                    {engineNames[id] ?? id}
+                  </option>
+                ))}
+              </select>
+            </label>
+            <label>
+              提交人
+              <select
+                value={owner}
+                onChange={(e) => {
+                  setOwner(e.target.value);
+                  setCursor('');
+                }}
+              >
+                <option value="">全部用户</option>
+                {owner && !users.data?.items.some((u) => u.id === owner) && (
+                  <option value={owner}>{owner}</option>
+                )}
+                {users.data?.items.map((u) => (
+                  <option key={u.id} value={u.id}>
+                    {u.display_name}
+                  </option>
+                ))}
+              </select>
+            </label>
+          </div>
+          {queue.isError ? (
+            <ErrorMessage error={queue.error} />
+          ) : (
+            <ul className="record-list">
+              {queue.data?.items.map((t) => (
+                <li key={t.id}>
+                  <Link to={`/admin/tasks/${t.id}`}>{t.title || t.id}</Link> · 提交人{' '}
+                  <Link to={`/admin/users/${t.owner_id}`}>{t.owner_name}</Link> · {taskState(t)} ·{' '}
+                  {engineNames[t.downloader_id ?? ''] ?? t.downloader_id ?? '等待分配'}
+                  <TaskMeter task={t} />
+                  {t.error && <IssueMessage issue={t.error} />}
+                </li>
+              ))}
+            </ul>
+          )}
+          {cursor && (
+            <button className="secondary" onClick={() => setCursor('')}>
+              返回第一页
+            </button>
+          )}
+          {queue.data?.next_cursor && (
+            <button className="secondary" onClick={() => setCursor(queue.data?.next_cursor ?? '')}>
+              下一页
+            </button>
+          )}
+        </>
+      )}
+      {tab === 'tasks' && userId && <AdminTaskDetail id={userId} />}
+      {tab === 'storage' && <AdminStorage showFields={(fields) => <DashboardFields fields={fields} />} />}
+      {tab === 'audit' && <AdminAudit />}
+      {tab === 'users' &&
+        (userId ? (
+          adminEngines.isError ? (
+            <ErrorMessage error={adminEngines.error} />
+          ) : adminEngines.data ? (
+            <UserSettings key={userId} session={session} id={userId} engines={adminEngines.data.items} />
+          ) : (
+            <p>正在读取下载器…</p>
+          )
+        ) : users.isError ? (
+          <ErrorMessage error={users.error} />
+        ) : (
+          <ul className="rows">
+            {users.data?.items.map((u) => (
+              <li key={u.id} className="user-row">
+                <div>
+                  <Link className="filename" to={`/admin/users/${u.id}`}>
+                    {u.display_name}
+                  </Link>
+                  <p className="task-meta">
+                    {u.role === 'admin' ? '管理员' : '用户'} · {u.disabled ? '已停用' : '正常'}
+                  </p>
+                </div>
+                <Gauge label="已用空间" value={u.bytes} max={u.policy.quota_bytes} unit="bytes" />
+                <Gauge label="运行任务" value={u.running} max={u.policy.max_running} />
+                <Link to={`/admin/queue?user=${u.id}`}>查看任务</Link>
+              </li>
+            ))}
+          </ul>
+        ))}
+    </section>
+  );
+}
+
+function UserSettings({
+  session,
+  id,
+  engines,
+}: {
+  session: Session;
+  id: string;
+  engines: Overview['downloaders'];
+}) {
+  const client = useQueryClient();
+  const [error, setError] = useState<unknown>();
+  const [token, setToken] = useState<{ id: string; token: string }>();
+  const [busy, setBusy] = useState(false);
+  const [feedback, setFeedback] = useState('');
+  const user = useQuery({
+    queryKey: ['admin-user', id],
+    queryFn: ({ signal }) => api<Profile>(`/api/v1/admin/users/${id}`, { signal }),
+  });
+  const route = `/api/v1/admin/users/${id}/tokens`;
+  const tokens = useQuery({
+    queryKey: ['tokens', id],
+    queryFn: ({ signal }) => api<{ items: Token[] }>(route, { signal }),
+  });
+  async function action(method: string, url: string, body?: unknown) {
+    if (busy) return;
+    setBusy(true);
+    setError(undefined);
+    setFeedback('');
+    try {
+      if (url === route && method === 'POST')
+        setToken(
+          await api<{ id: string; token: string }>(url, {
+            method,
+            headers: { 'X-CSRF-Token': session.csrf },
+            body: JSON.stringify(body),
+          }),
+        );
+      else
+        await api(url, {
+          method,
+          headers: { 'X-CSRF-Token': session.csrf },
+          body: body ? JSON.stringify(body) : undefined,
+        });
+      await Promise.all([
+        client.invalidateQueries({ queryKey: ['admin-user', id] }),
+        client.invalidateQueries({ queryKey: ['admin-users'] }),
+        client.invalidateQueries({ queryKey: ['tokens', id] }),
+      ]);
+      if (method === 'PATCH') setFeedback(url.endsWith('/status') ? '账号状态已更新。' : '策略已保存。');
+      if (url.endsWith('/status') || method === 'DELETE') setToken(undefined);
+    } catch (problem) {
+      setError(problem);
+      if (method === 'PATCH' && problem instanceof ApiError && problem.status === 409) {
+        await client.invalidateQueries({ queryKey: ['admin-user', id] });
+        setFeedback('已重新读取策略，请核对后重试。');
+      }
+    } finally {
+      setBusy(false);
+    }
+  }
+  function exportToken() {
+    if (!token) return;
+    const url = URL.createObjectURL(new Blob([JSON.stringify(token, null, 2)], { type: 'application/json' }));
+    const link = document.createElement('a');
+    link.href = url;
+    link.download = 'fetchlane-token.json';
+    link.click();
+    setTimeout(() => URL.revokeObjectURL(url), 1000);
+  }
+  if (user.isError) return <ErrorMessage error={user.error} />;
+  if (!user.data) return <p>正在读取用户…</p>;
+  const { policy } = user.data;
+  return (
+    <>
+      <Link className="back" to="/admin/users">
+        返回用户列表
+      </Link>
+      <h2>{user.data.display_name}</h2>
+      <p>
+        用量 {formatBytes(user.data.bytes)} · 预留 {formatBytes(user.data.reserved_bytes)} · 运行{' '}
+        {user.data.running}/{policy.max_running} · 已采集下行{' '}
+        {user.data.download_speed_bps == null ? '未提供' : `${formatBytes(user.data.download_speed_bps)}/s`}
+      </p>
+      {error != null && <ErrorMessage error={error} />} {feedback && <p role="status">{feedback}</p>}
+      <form
+        key={policy.version}
+        onSubmit={(e) => {
+          e.preventDefault();
+          const f = new FormData(e.currentTarget);
+          void action('PATCH', `/api/v1/admin/users/${id}/policy`, {
+            quota_bytes: (BigInt(String(f.get('quota'))) * BigInt(String(f.get('unit')))).toString(),
+            max_running: Number(f.get('concurrency')),
+            priority: Number(f.get('priority')),
+            downloaders: f.get('engine_policy') === 'all' ? null : f.getAll('engines'),
+            version: policy.version,
+          });
+        }}
+      >
+        <QuotaInput bytes={policy.quota_bytes} />
+        <label>
+          运行任务上限
+          <input
+            name="concurrency"
+            type="number"
+            min="1"
+            max={user.data.running_limit}
+            defaultValue={policy.max_running}
+            required
+          />
+        </label>
+        <label>
+          优先级
+          <input name="priority" type="number" min="0" max="100" defaultValue={policy.priority} required />
+        </label>
+        <EnginePolicy current={policy.downloaders} engines={engines} />
+        <button disabled={busy}>{busy ? '正在保存…' : '保存策略'}</button>
+      </form>
+      <div className="compose-tools">
+        <Link to={`/admin/queue?user=${id}`}>查看用户任务</Link>
+        {session.user.id !== id && (
+          <button
+            className="secondary"
+            disabled={busy}
+            onClick={() => {
+              if (
+                user.data.disabled ||
+                window.confirm(
+                  `停用「${user.data.display_name}」后，该用户将退出登录，所有 API Token 会被撤销。确认停用？`,
+                )
+              )
+                void action('PATCH', `/api/v1/admin/users/${id}/status`, { disabled: !user.data.disabled });
+            }}
+          >
+            {user.data.disabled ? '重新启用账号' : '停用账号'}
+          </button>
+        )}
+      </div>
+      <h2>API Token</h2>
+      {!user.data.disabled && (
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            const f = new FormData(e.currentTarget);
+            void action('POST', route, {
+              label: f.get('label'),
+              days: Number(f.get('days')),
+              scopes: f.getAll('scope'),
+            });
+          }}
+        >
+          <label>
+            用途
+            <input name="label" required maxLength={100} />
+          </label>
+          <label>
+            有效期（天）
+            <input name="days" type="number" min="1" max="90" defaultValue="30" required />
+          </label>
+          <TokenScopes busy={busy} />
+        </form>
+      )}
+      {token && (
+        <div className="trend-panel" role="region" aria-label="一次性 Token">
+          <p>请在关闭前保存 Token。</p>
+          <input aria-label="Token 明文" readOnly value={token.token} />
+          <button onClick={exportToken}>导出 JSON</button>{' '}
+          <button onClick={() => setToken(undefined)}>关闭</button>
+        </div>
+      )}
+      {tokens.isError && <ErrorMessage error={tokens.error} />}
+      <ul>
+        {tokens.data?.items.map((t) => (
+          <li key={t.id}>
+            {t.label} · {new Date(t.expires_at * 1000).toLocaleDateString()} ·{' '}
+            {t.revoked_at ? (
+              '已撤销'
+            ) : (
+              <button disabled={busy} onClick={() => void action('DELETE', `${route}/${t.id}`)}>
+                撤销
+              </button>
+            )}
+          </li>
+        ))}
+      </ul>
+    </>
+  );
+}
+
+function QuotaInput({ bytes }: { bytes: string }) {
+  const units = [
+    ['TiB', 1024n ** 4n],
+    ['GiB', 1024n ** 3n],
+    ['MiB', 1024n ** 2n],
+    ['字节', 1n],
+  ] as const;
+  const initial = units.find(([, size]) => BigInt(bytes) % size === 0n)?.[1] ?? 1n;
+  return (
+    <div className="actions">
+      <label>
+        存储配额
+        <input
+          name="quota"
+          pattern="[1-9][0-9]*"
+          title="请输入正整数"
+          inputMode="numeric"
+          defaultValue={String(BigInt(bytes) / initial)}
+          required
+        />
+      </label>
+      <label>
+        配额单位
+        <select name="unit" defaultValue={String(initial)}>
+          {units.map(([label, size]) => (
+            <option value={String(size)} key={label}>
+              {label}
+            </option>
+          ))}
+        </select>
+      </label>
+    </div>
+  );
+}
+
+function EnginePolicy({ current, engines }: { current: string[] | null; engines: Overview['downloaders'] }) {
+  const [all, setAll] = useState(current === null);
+  return (
+    <>
+      <label>
+        下载器权限
+        <select
+          name="engine_policy"
+          value={all ? 'all' : 'selected'}
+          onChange={(e) => setAll(e.target.value === 'all')}
+        >
+          <option value="all">允许全部</option>
+          <option value="selected">只允许勾选的下载器</option>
+        </select>
+      </label>
+      {!all && (
+        <fieldset className="token-scopes">
+          <legend>可用下载器</legend>
+          {engines.map(({ id, available }) => (
+            <label key={id}>
+              <input
+                type="checkbox"
+                name="engines"
+                value={id}
+                defaultChecked={current === null || current.includes(id)}
+              />
+              {engineNames[id] ?? id}
+              {!available && '（暂不可用）'}
+            </label>
+          ))}
+        </fieldset>
+      )}
+    </>
+  );
 }

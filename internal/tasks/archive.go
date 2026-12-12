@@ -20,19 +20,30 @@ import (
 	"github.com/MoMoJee/fetchlane/internal/identity"
 )
 
+type archiveInputLabel struct {
+	StoredName string `json:"stored_name,omitempty"`
+	Name       string `json:"name,omitempty"`
+	TaskTitle  string `json:"task_title,omitempty"`
+}
+
 type archiveEntry struct {
-	ID      string          `json:"id"`
-	State   string          `json:"status"`
-	FileID  string          `json:"file_id,omitempty"`
-	Expires string          `json:"expires_at,omitempty"`
-	Error   json.RawMessage `json:"error,omitempty"`
+	Inputs  []archiveInputLabel `json:"inputs,omitempty"`
+	Created string              `json:"created_at"`
+	Count   int                 `json:"file_count"`
+	ID      string              `json:"id"`
+	State   string              `json:"status"`
+	FileID  string              `json:"file_id,omitempty"`
+	Expires string              `json:"expires_at,omitempty"`
+	Error   json.RawMessage     `json:"error,omitempty"`
 }
 
 func scanArchive(row scanner) (archiveEntry, error) {
 	var a archiveEntry
 	var raw []byte
 	var expiry sql.NullInt64
-	err := row.Scan(&a.ID, &a.State, &a.FileID, &raw, &expiry)
+	var created int64
+	err := row.Scan(&a.ID, &a.State, &a.FileID, &raw, &expiry, &created, &a.Count)
+	a.Created = time.Unix(created, 0).UTC().Format(time.RFC3339)
 	if expiry.Valid {
 		a.Expires = time.Unix(expiry.Int64, 0).UTC().Format(time.RFC3339)
 	}
@@ -41,7 +52,7 @@ func scanArchive(row scanner) (archiveEntry, error) {
 }
 
 func (s Service) getArchive(ctx context.Context, owner, id string) (archiveEntry, error) {
-	a, err := scanArchive(s.DB.QueryRowContext(ctx, `SELECT id,state,COALESCE(destination_id,''),error_json,(SELECT last_access+? FROM files WHERE id=destination_id) FROM archives WHERE id=? AND owner_id=?`, s.ZIPTTL, id, owner))
+	a, err := scanArchive(s.DB.QueryRowContext(ctx, `SELECT id,state,COALESCE(destination_id,''),error_json,(SELECT last_access+? FROM files WHERE id=destination_id),created_at,(SELECT count(*) FROM archive_inputs WHERE archive_id=archives.id) FROM archives WHERE id=? AND owner_id=?`, s.ZIPTTL, id, owner))
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, httpapi.NewProblem(404, "archive_not_found", "Archive not found")
 	}
@@ -121,7 +132,7 @@ func (s Service) registerArchives(mux *http.ServeMux) {
 		return nil
 	}))
 	mux.HandleFunc("GET /api/v1/archives", s.authorized(func(w http.ResponseWriter, r *http.Request, p identity.Principal) error {
-		rows, err := s.DB.QueryContext(r.Context(), `SELECT id,state,COALESCE(destination_id,''),error_json,(SELECT last_access+? FROM files WHERE id=destination_id) FROM archives WHERE owner_id=? ORDER BY created_at DESC,id DESC LIMIT 100`, s.ZIPTTL, p.ID)
+		rows, err := s.DB.QueryContext(r.Context(), `SELECT id,state,COALESCE(destination_id,''),error_json,(SELECT last_access+? FROM files WHERE id=destination_id),created_at,(SELECT count(*) FROM archive_inputs WHERE archive_id=archives.id) FROM archives WHERE owner_id=? ORDER BY created_at DESC,id DESC LIMIT 100`, s.ZIPTTL, p.ID)
 		if err != nil {
 			return err
 		}
@@ -144,6 +155,39 @@ func (s Service) registerArchives(mux *http.ServeMux) {
 		a, err := s.getArchive(r.Context(), p.ID, r.PathValue("id"))
 		if err != nil {
 			return err
+		}
+		rows, err := s.DB.QueryContext(r.Context(), `SELECT COALESCE(f.name,''),`+displaySourceSQL+` FROM archive_inputs i LEFT JOIN files f ON i.file_id=f.id AND f.owner_id=? WHERE i.archive_id=? ORDER BY i.position`, p.ID, a.ID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		for rows.Next() {
+			var item archiveInputLabel
+			var source []byte
+			if err := rows.Scan(&item.Name, &source); err != nil {
+				return err
+			}
+			if len(source) > 0 {
+				item.TaskTitle = taskTitle(source)
+			}
+			a.Inputs = append(a.Inputs, item)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		if a.State == "ready" && a.FileID != "" {
+			names := make(map[string]bool)
+			for i, item := range a.Inputs {
+				// Without an earlier input we cannot reconstruct later duplicate suffixes.
+				if item.Name == "" {
+					break
+				}
+				name, err := archiveMemberName(item.Name, names)
+				if err != nil {
+					break
+				}
+				a.Inputs[i].StoredName = name
+			}
 		}
 		httpapi.WriteJSON(w, 200, a)
 		return nil
@@ -239,6 +283,18 @@ func (c contextReader) Read(data []byte) (int, error) {
 	return c.r.Read(data)
 }
 
+func archiveMemberName(name string, names map[string]bool) (string, error) {
+	storedName := filepath.Base(name)
+	if storedName == "." || storedName == ".." || strings.ContainsAny(storedName, "/\\") {
+		return "", httpapi.NewProblem(422, "archive_filename", "Unsupported ZIP filename")
+	}
+	for n := 2; names[strings.ToLower(storedName)]; n++ {
+		storedName = fmt.Sprintf("%d-%s", n, filepath.Base(name))
+	}
+	names[strings.ToLower(storedName)] = true
+	return storedName, nil
+}
+
 func (s Service) buildArchive(ctx context.Context, id, owner string) error {
 	if !opaqueID.MatchString(id) {
 		return errors.New("invalid archive ID")
@@ -284,14 +340,10 @@ func (s Service) buildArchive(ctx context.Context, id, owner string) error {
 	zipper := zip.NewWriter(limited)
 	names := make(map[string]bool)
 	for _, f := range items {
-		storedName := filepath.Base(f.name)
-		if storedName == "." || storedName == ".." || strings.ContainsAny(storedName, "/\\") {
-			return httpapi.NewProblem(422, "archive_filename", "Unsupported ZIP filename")
+		storedName, err := archiveMemberName(f.name, names)
+		if err != nil {
+			return err
 		}
-		for n := 2; names[strings.ToLower(storedName)]; n++ {
-			storedName = fmt.Sprintf("%d-%s", n, filepath.Base(f.name))
-		}
-		names[strings.ToLower(storedName)] = true
 		dest, err := zipper.Create(storedName)
 		if err != nil {
 			return err
