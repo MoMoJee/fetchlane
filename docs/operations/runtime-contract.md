@@ -13,10 +13,15 @@
 | `identity.oidc.issuer`、`client_id`、`client_secret_env` | 已注册的组织 OIDC issuer 与应用标识。客户端需要密码时通过环境引用注入。回调固定为 `server.origin` 拼接 `/auth/oidc/callback`。启用 Authorization Code、S256 PKCE 与 `openid profile`。 |
 | `database.path` | 服务身份可写的持久卷内 SQLite 文件，父目录须存在。SQLite 使用 WAL；运行期间使用应用备份命令取得一致快照。 |
 | `storage.ssd`、`storage.persistent` | 各含 `path`、`mount_point`、`budget_bytes`；可对 SSD 配置 `stop_at_bytes` 与 `resume_at_bytes`。卷目录须预建并可写。Linux 生产设置真实 `mount_point`，启动和就绪检查校验。迅雷/aria2 的下载根须映射到 SSD 受管目录。 |
+| `sources.allowed_hosts` | URL 下载器必须启用的确切主机名白名单，按已批准的公开来源设置。平台在提交和实际派发前检查 DNS 结果，拒绝私网或回环地址。迅雷和 aria2 自行建立连接及跟随重定向，运维须用后端出口策略控制每一跳，禁止访问内网、链路本地和管理入口。 |
 | `metrics.interface`、`interval_seconds` | 由运维指定主机采样接口及间隔（应用缺省 5 秒）。缺失采样须在总览标明。 |
-| `downloaders.xunlei` | `enabled`、`panel_base`、`username_env`、`password_env`、`remote_root`、`slots`。`panel_base` 是固定原版面板的后端入口，自带管理路径；凭据只供适配器，从原版面板取得短期会话。`remote_root` 是同一暂存根在原生面板的视角。 |
-| `downloaders.baidu` | `enabled` 初次发布保持 `false`，Web/API 呈现暂不可用。真实验收后提供管理员目录 OAuth 得到的 `access_token_env`、获授权 `app_root`、符合要求的 `user_agent` 与 `slots`。权限不足时返回百度原始错误。官方 CLI 分享与转存能力只在独立目录验证后启用。 |
+| `downloaders.xunlei` | `enabled`、`panel_base`、`username_env`、`password_env`、`remote_root`、`local_root`、`slots`。`panel_base` 是固定原版面板的后端入口，自带管理路径；凭据只供适配器，从原版面板取得短期会话。`remote_root` 是原版面板能列出的专属下载子目录。`local_root` 是同一目录在 FetchLane 进程视角的绝对路径，省略时使用 `storage.ssd.path`。配置前预建该子目录。适配器遍历后端目录 ID 到严格路径，随后只在其下创建任务目录。已有迅雷任务保留在原目录。 |
+| `downloaders.baidu` | `enabled` 初次发布保持 `false`，Web/API 呈现暂不可用。真实验收后提供管理员目录 OAuth 得到的 `access_token_env`、获授权 `app_root`、符合要求的 `user_agent` 与 `slots`。启用分享时再配置 `share_broker` 与 `share_broker_token_env` 指向已授权的管理员端配套服务。权限不足时返回百度原始错误。官方 CLI 分享与转存能力只在独立目录验证后启用。 |
 | `downloaders.aria2` | 可选 `enabled`、`endpoint`、`secret_env`、`remote_root`、`slots`。RPC 在服务侧配置，管理接口仅限受控入口。 |
+
+## 百度分享配套契约
+
+管理员可经已验证的官方能力提供内部 HTTPS 或回环服务。`POST /transfer` 接收 `share_url`、`extraction_code`、`directory` 与按尝试 ID 稳定的 `Idempotency-Key`，仅可在获授权应用目录转存，返回完成转存的 `path`。`POST /cleanup` 接收同一任务目录并幂等处理。失败 JSON 保持百度 `errno`、`http_status` 和 `raw_message`。配套服务应保存已受理转存的关联并查询，避免重复提交。部署前使用独立目录实测官方接口或 CLI 权益，不自动回避百度拒绝。
 
 ## 初始化顺序
 
@@ -39,3 +44,51 @@ fetchlane serve --config "$FETCHLANE_CONFIG"
 ```
 
 3. 从受控入口验证 `/healthz`、`/readyz` 和 `/api/v1/version`，然后验证本地登录、公司入口回调、后端能力、SSD 暂存和持久卷。应用阶段进度及可用能力以 [执行手册](../plan/first-release/index.md) 为准。
+
+
+## 恢复与验收命令
+
+先停止应用写入并记录在途任务，再创建并验证备份。恢复目标使用新的隔离目录，验证 SQLite 与内容文件后由运维切换。当前备份集合保存已登记成品和任务元数据，断点文件由原暂存卷和下游保留。
+
+```sh
+fetchlane backup create --config "$FETCHLANE_CONFIG" --bundle "$BACKUP_DIR"
+fetchlane backup verify --bundle "$BACKUP_DIR"
+fetchlane backup restore --bundle "$BACKUP_DIR" --target "$RESTORE_DIR"
+```
+
+现场只使用无敏感信息的下载样本。取用已签发的验收 Token，从工作目录准备计划所述 `task-request.json` 和受控环境变量，执行 [应用端联调命令](../plan/first-release/verification.md)。候选运行时执行 `fetchlane version`，把版本、二进制 SHA-256、任务 ID、Range 响应、原始错误和产物校验值记入私有记录。
+
+
+### 候选构建与现场冒烟
+
+从待验收的干净提交构建。原版下载器与运行环境由运维维护。构建机器设置适用的 Go/Node/npm 版本后执行以下命令。
+
+```sh
+npm --prefix web ci
+npm --prefix web run api:generate
+git diff --exit-code -- web/src/api/generated.ts
+npm --prefix web run build
+mkdir -p dist
+commit=$(git rev-parse HEAD)
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+  -ldflags "-X main.version=0.1.0-rc1 -X main.commit=$commit" \
+  -o dist/fetchlane-linux-amd64 ./cmd/fetchlane
+(cd dist && sha256sum fetchlane-linux-amd64 > SHA256SUMS)
+```
+
+启动以后，用受控验收 Token、同窗口测试来源和不同的幂等键提交。在两组已知散列的同名来源上分别运行。后端配置 `local_root` 与 `remote_root` 对应同一目录，再验证原生任务只写到相应尝试子目录。取回文件前从 `/api/v1/files` 根据 `task_id` 找到文件 ID。用受控样本检查下面接口，再进入大文件流程。
+
+```sh
+curl -fsS "$BASE_URL/healthz"
+curl -fsS "$BASE_URL/readyz"
+curl -fsS "$BASE_URL/api/v1/version"
+curl -fsS -H "Authorization: Bearer $FETCHLANE_TOKEN" "$BASE_URL/api/v1/downloaders"
+curl -fsS -H "Authorization: Bearer $FETCHLANE_TOKEN" \
+  -H 'Content-Type: application/json' -H "Idempotency-Key: $CASE_KEY" \
+  --data-binary @task-request.json "$BASE_URL/api/v1/tasks"
+curl -fsS -H "Authorization: Bearer $FETCHLANE_TOKEN" "$BASE_URL/api/v1/tasks/$TASK_ID"
+curl -fsS -D range.headers -H "Authorization: Bearer $FETCHLANE_TOKEN" \
+  -H 'Range: bytes=0-1048575' -o range.part "$BASE_URL/api/v1/files/$FILE_ID/content"
+```
+
+验证取消时应另建受控在途任务，对该任务使用 `POST /api/v1/tasks/$TASK_ID/cancel`，按 E01/E08 在后端和应用分别检查停止和残片。保持至少一个其他作业执行，核对未被误取消。执行超过 4 GiB 的测试、对账、性能比值和恢复时限时，按 [首版验收](../acceptance.md) 独立取证。

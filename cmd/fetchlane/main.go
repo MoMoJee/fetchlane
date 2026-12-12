@@ -17,6 +17,8 @@ import (
 	"time"
 
 	"github.com/MoMoJee/fetchlane/internal/config"
+	"github.com/MoMoJee/fetchlane/internal/downloaders/aria2"
+	"github.com/MoMoJee/fetchlane/internal/downloaders/baidu"
 	"github.com/MoMoJee/fetchlane/internal/downloaders/xunlei"
 	"github.com/MoMoJee/fetchlane/internal/httpapi"
 	"github.com/MoMoJee/fetchlane/internal/identity"
@@ -37,7 +39,7 @@ func main() {
 
 func run(args []string) error {
 	if len(args) == 0 {
-		return fmt.Errorf("usage: fetchlane serve|version|config check|migrate status/apply|user create/disable/reset-password")
+		return fmt.Errorf("usage: fetchlane serve|version|config check|migrate status/apply|user create/disable/reset-password|backup create/verify/restore")
 	}
 	switch args[0] {
 	case "version":
@@ -66,6 +68,8 @@ func run(args []string) error {
 		return serve(settings)
 	case "config", "migrate", "user":
 		return maintenance(args)
+	case "backup":
+		return backup(args[1:])
 	default:
 		return fmt.Errorf("unknown command %q", args[0])
 	}
@@ -106,11 +110,35 @@ func serve(settings config.Settings) error {
 				return err
 			}
 			engines[0].Adapter = xunlei.Adapter{Client: client, RemoteRoot: x.RemoteRoot}
+			engines[0].LocalRoot = x.LocalRoot
 		}
-		if settings.Downloaders.Baidu.Enabled || settings.Downloaders.Aria2.Enabled {
-			return fmt.Errorf("requested downloader has not been wired into this build")
+		if b := settings.Downloaders.Baidu; b.Enabled {
+			var broker baidu.ShareProvider
+			if b.ShareBroker != "" {
+				provider, err := baidu.NewShareBroker(b.ShareBroker, os.Getenv(b.ShareBrokerTokenEnv))
+				if err != nil {
+					return err
+				}
+				broker = provider
+			}
+			client, err := baidu.NewClient(os.Getenv(b.AccessTokenEnv), b.AppRoot, b.UserAgent, broker)
+			if err != nil {
+				return err
+			}
+			engines[1].Adapter = baidu.NewAdapter(client, settings.Storage.SSD.Path)
+			engines[1].Kinds = []string{"baidu_path", "baidu_file_id"}
+			if broker != nil {
+				engines[1].Kinds = append(engines[1].Kinds, "baidu_share")
+			}
 		}
-		worker := tasks.New(tasks.Service{DB: db, Identity: service, Engines: engines, MaxRunning: settings.Scheduler.MaxRunning, UserMaxRunning: settings.Scheduler.UserMaxRunning, SSD: settings.Storage.SSD.Path, Persistent: settings.Storage.Persistent.Path, SSDBytes: settings.Storage.SSD.Budget, PersistentBytes: settings.Storage.Persistent.Budget, QuotaBytes: settings.Storage.QuotaBytes, FileTTL: settings.Storage.FileTTL, ZIPTTL: settings.Storage.ZIPTTL, MetricInterface: settings.Metrics.Interface})
+		if a := settings.Downloaders.Aria2; a.Enabled {
+			adapter, err := aria2.New(a.Endpoint, os.Getenv(a.SecretEnv), a.RemoteRoot)
+			if err != nil {
+				return err
+			}
+			engines = append(engines, tasks.Engine{ID: "aria2", LocalRoot: a.LocalRoot, Kinds: []string{"url"}, Slots: a.Slots, Adapter: adapter})
+		}
+		worker := tasks.New(tasks.Service{DB: db, Identity: service, Engines: engines, MaxRunning: settings.Scheduler.MaxRunning, UserMaxRunning: settings.Scheduler.UserMaxRunning, SSD: settings.Storage.SSD.Path, Persistent: settings.Storage.Persistent.Path, SSDBytes: settings.Storage.SSD.Budget, PersistentBytes: settings.Storage.Persistent.Budget, QuotaBytes: settings.Storage.QuotaBytes, FileTTL: settings.Storage.FileTTL, ZIPTTL: settings.Storage.ZIPTTL, MetricInterface: settings.Metrics.Interface, SourcePolicy: tasks.PublicURLPolicy(settings.Sources.AllowedHosts), StorageCheck: settings.CheckStorage, StopAt: settings.Storage.SSD.StopAt, ResumeAt: settings.Storage.SSD.ResumeAt})
 		taskService = &worker
 		register = func(mux *http.ServeMux) { service.Register(mux, oidc); worker.Register(mux) }
 		ready = func() error {
@@ -216,5 +244,50 @@ func maintenance(args []string) error {
 		return json.NewEncoder(os.Stdout).Encode(created)
 	default:
 		return fmt.Errorf("unknown user action")
+	}
+}
+
+func backup(args []string) error {
+	if len(args) == 0 {
+		return fmt.Errorf("backup action required")
+	}
+	flags := flag.NewFlagSet("backup "+args[0], flag.ContinueOnError)
+	file := flags.String("config", "", "configuration for offline backup creation")
+	bundle := flags.String("bundle", "", "backup directory")
+	target := flags.String("target", "", "new restore directory")
+	if err := flags.Parse(args[1:]); err != nil {
+		return err
+	}
+	if flags.NArg() != 0 || *bundle == "" {
+		return fmt.Errorf("provide --bundle")
+	}
+	switch args[0] {
+	case "create":
+		s, err := config.Load(*file)
+		if err != nil {
+			return err
+		}
+		if err := s.CheckStorage(); err != nil {
+			return err
+		}
+		ctx := context.Background()
+		db, err := store.Open(ctx, s.Database.Path)
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		if err := store.RequireCurrent(ctx, db); err != nil {
+			return err
+		}
+		return store.BackupCreate(ctx, db, s.Storage.Persistent.Path, *bundle)
+	case "verify":
+		return store.BackupVerify(*bundle)
+	case "restore":
+		if *target == "" {
+			return fmt.Errorf("restore requires --target")
+		}
+		return store.BackupRestore(*bundle, *target)
+	default:
+		return fmt.Errorf("unknown backup action")
 	}
 }

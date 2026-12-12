@@ -40,6 +40,9 @@ type Settings struct {
 		Baidu  Baidu  `json:"baidu"`
 		Aria2  Aria2  `json:"aria2"`
 	} `json:"downloaders"`
+	Sources struct {
+		AllowedHosts []string `json:"allowed_hosts"`
+	} `json:"sources"`
 	Metrics struct {
 		Interface       string `json:"interface"`
 		IntervalSeconds int    `json:"interval_seconds"`
@@ -50,6 +53,7 @@ type Settings struct {
 }
 
 type Xunlei struct {
+	LocalRoot   string `json:"local_root"`
 	Enabled     bool   `json:"enabled"`
 	PanelBase   string `json:"panel_base"`
 	UsernameEnv string `json:"username_env"`
@@ -59,14 +63,17 @@ type Xunlei struct {
 }
 
 type Baidu struct {
-	Enabled        bool   `json:"enabled"`
-	AccessTokenEnv string `json:"access_token_env"`
-	AppRoot        string `json:"app_root"`
-	UserAgent      string `json:"user_agent"`
-	Slots          int    `json:"slots"`
+	ShareBroker         string `json:"share_broker"`
+	ShareBrokerTokenEnv string `json:"share_broker_token_env"`
+	Enabled             bool   `json:"enabled"`
+	AccessTokenEnv      string `json:"access_token_env"`
+	AppRoot             string `json:"app_root"`
+	UserAgent           string `json:"user_agent"`
+	Slots               int    `json:"slots"`
 }
 
 type Aria2 struct {
+	LocalRoot  string `json:"local_root"`
 	Enabled    bool   `json:"enabled"`
 	Endpoint   string `json:"endpoint"`
 	SecretEnv  string `json:"secret_env"`
@@ -174,6 +181,16 @@ func (s Settings) validate() error {
 		return fmt.Errorf("enabled aria2 requires RPC endpoint, remote root, slots and credential reference")
 	}
 	oidc := s.Identity.OIDC
+	if s.Downloaders.Xunlei.Enabled || s.Downloaders.Aria2.Enabled {
+		if len(s.Sources.AllowedHosts) == 0 {
+			return fmt.Errorf("URL downloaders require an explicit sources.allowed_hosts list")
+		}
+	}
+	for _, host := range s.Sources.AllowedHosts {
+		if host == "" || host != strings.TrimSpace(host) || strings.ContainsAny(host, "/:?*\\ ") {
+			return fmt.Errorf("source allowlist entries must be exact host names")
+		}
+	}
 	if oidc.Issuer != "" || oidc.ClientID != "" || oidc.ClientSecretEnv != "" {
 		u, err := url.Parse(oidc.Issuer)
 		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || oidc.ClientID == "" || s.Server.Origin == "" || !strings.HasPrefix(s.Server.Origin, "https://") {
@@ -220,6 +237,24 @@ func (s Settings) CheckStorage() error {
 		}
 		if err := writable(v.Path); err != nil {
 			return fmt.Errorf("storage.%s: %w", name, err)
+		}
+	}
+	for name, item := range map[string]struct {
+		enabled bool
+		root    string
+	}{"xunlei": {s.Downloaders.Xunlei.Enabled, s.Downloaders.Xunlei.LocalRoot}, "aria2": {s.Downloaders.Aria2.Enabled, s.Downloaders.Aria2.LocalRoot}} {
+		if !item.enabled || item.root == "" {
+			continue
+		}
+		root, err := filepath.EvalSymlinks(item.root)
+		if err != nil {
+			return fmt.Errorf("%s local root: %w", name, err)
+		}
+		if filepath.Base(root) == "." || filepath.Dir(root) == root {
+			return fmt.Errorf("%s root must be a dedicated staging directory", name)
+		}
+		if err := writable(root); err != nil {
+			return fmt.Errorf("%s local root: %w", name, err)
 		}
 	}
 	return nil

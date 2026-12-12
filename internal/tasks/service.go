@@ -13,6 +13,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
@@ -21,10 +22,11 @@ import (
 )
 
 type Engine struct {
-	ID      string
-	Kinds   []string
-	Slots   int
-	Adapter downloaders.Adapter
+	LocalRoot string
+	ID        string
+	Kinds     []string
+	Slots     int
+	Adapter   downloaders.Adapter
 }
 type Service struct {
 	DB                                    *sql.DB
@@ -34,6 +36,10 @@ type Service struct {
 	SSD, Persistent                       string
 	QuotaBytes, SSDBytes, PersistentBytes int64
 	FileTTL, ZIPTTL                       int64
+	SourcePolicy                          func(context.Context, downloaders.Source) error
+	StorageCheck                          func() error
+	StopAt, ResumeAt                      int64
+	watermark                             *atomic.Bool
 	MetricInterface                       string
 	publishMu                             *sync.Mutex
 	fileMu                                *sync.RWMutex
@@ -42,6 +48,7 @@ type Service struct {
 func New(s Service) Service {
 	s.publishMu = new(sync.Mutex)
 	s.fileMu = new(sync.RWMutex)
+	s.watermark = new(atomic.Bool)
 	return s
 }
 
@@ -107,6 +114,11 @@ func (s Service) create(ctx context.Context, owner, key string, input createInpu
 	}
 	if !validateSource(input.Source) {
 		return Task{}, httpapi.NewProblem(400, "invalid_source", "Source is invalid")
+	}
+	if s.SourcePolicy != nil {
+		if err := s.SourcePolicy(ctx, input.Source); err != nil {
+			return Task{}, err
+		}
 	}
 	if len(input.Options) > 0 {
 		return Task{}, httpapi.NewProblem(422, "unsupported_options", "No explicit options are enabled for this backend")
@@ -348,4 +360,13 @@ func (s Service) authorized(handler func(http.ResponseWriter, *http.Request, ide
 			httpapi.WriteError(w, err)
 		}
 	}
+}
+
+func (s Service) scratch(backend string) string {
+	for _, engine := range s.Engines {
+		if engine.ID == backend && engine.LocalRoot != "" {
+			return engine.LocalRoot
+		}
+	}
+	return s.SSD
 }

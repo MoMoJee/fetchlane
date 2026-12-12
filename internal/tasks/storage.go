@@ -33,11 +33,11 @@ type fileEntry struct {
 	accessed int64
 }
 
-func (s Service) cleanAttempt(attempt string) error {
+func (s Service) cleanAttempt(backend, attempt string) error {
 	if !opaqueID.MatchString(attempt) {
 		return errors.New("invalid attempt reference")
 	}
-	root, err := os.OpenRoot(s.SSD)
+	root, err := os.OpenRoot(s.scratch(backend))
 	if err != nil {
 		return err
 	}
@@ -51,7 +51,7 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 	}
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
-	source, err := os.OpenRoot(s.SSD)
+	source, err := os.OpenRoot(s.scratch(w.backend))
 	if err != nil {
 		return err
 	}
@@ -136,7 +136,7 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 	if err := tx.Commit(); err != nil {
 		return err
 	}
-	return s.cleanAttempt(w.attempt)
+	return s.cleanAttempt(w.backend, w.attempt)
 }
 
 func publishFile(source, target *os.Root, rel string, expected int64) (string, error) {

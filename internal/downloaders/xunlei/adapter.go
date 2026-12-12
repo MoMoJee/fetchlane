@@ -18,52 +18,86 @@ type Adapter struct {
 	RemoteRoot string
 }
 
-func (a Adapter) folder(ctx context.Context, name string, create bool) (NativeFile, error) {
-	roots, err := a.Client.Files(ctx, "", "drive#folder")
-	if err != nil {
-		return NativeFile{}, err
+func (a Adapter) rootFolder(ctx context.Context) (NativeFile, error) {
+	desired := path.Clean(a.RemoteRoot)
+	if !path.IsAbs(desired) || desired == "/" {
+		return NativeFile{}, httpapi.NewProblem(502, "xunlei_output_root", "Invalid configured Xunlei output root")
 	}
-	for _, root := range roots {
-		if root.ID == "" || path.Clean(root.Params.RealPath) != path.Clean(a.RemoteRoot) {
-			continue
-		}
-		children, err := a.Client.Files(ctx, root.ID, "drive#folder")
+	var parent NativeFile
+	seen := map[string]bool{}
+	for range 32 {
+		entries, err := a.Client.Files(ctx, parent.ID, "drive#folder")
 		if err != nil {
 			return NativeFile{}, err
 		}
-		var match NativeFile
-		for _, child := range children {
-			if child.Name != name || path.Clean(child.Params.RealPath) != path.Join(a.RemoteRoot, name) {
+		var best NativeFile
+		var bestPath string
+		for _, entry := range entries {
+			real := path.Clean(entry.Params.RealPath)
+			if entry.ID == "" || seen[entry.ID] || (!path.IsAbs(real)) {
 				continue
 			}
-			if match.ID != "" {
-				return NativeFile{}, httpapi.NewProblem(502, "xunlei_ambiguous_folder", "Multiple matching attempt folders")
+			if real == desired || strings.HasPrefix(desired, real+"/") {
+				if real == bestPath && entry.ID != best.ID {
+					return NativeFile{}, httpapi.NewProblem(502, "xunlei_ambiguous_root", "Configured Xunlei directory is ambiguous")
+				}
+				if len(real) > len(bestPath) {
+					best, bestPath = entry, real
+				}
 			}
-			match = child
 		}
-		if match.ID != "" {
-			return match, nil
+		if best.ID == "" {
+			break
 		}
-		if create {
-			return a.Client.CreateFolder(ctx, root.ID, name)
+		if bestPath == desired {
+			return best, nil
 		}
-		return NativeFile{}, downloaders.ErrJobMissing
+		seen[best.ID] = true
+		parent = best
 	}
 	return NativeFile{}, httpapi.NewProblem(502, "xunlei_output_root", "Configured output root was not found")
+}
+
+func (a Adapter) folder(ctx context.Context, name string, create bool) (NativeFile, error) {
+	root, err := a.rootFolder(ctx)
+	if err != nil {
+		return NativeFile{}, err
+	}
+	children, err := a.Client.Files(ctx, root.ID, "drive#folder")
+	if err != nil {
+		return NativeFile{}, err
+	}
+	var match NativeFile
+	for _, child := range children {
+		if child.Name != name || path.Clean(child.Params.RealPath) != path.Join(a.RemoteRoot, name) {
+			continue
+		}
+		if match.ID != "" {
+			return NativeFile{}, httpapi.NewProblem(502, "xunlei_ambiguous_folder", "Multiple matching attempt folders")
+		}
+		match = child
+	}
+	if match.ID != "" {
+		return match, nil
+	}
+	if create {
+		return a.Client.CreateFolder(ctx, root.ID, name)
+	}
+	return NativeFile{}, downloaders.ErrJobMissing
 }
 
 func (a Adapter) Submit(ctx context.Context, attempt downloaders.Attempt) (downloaders.Observation, error) {
 	raw, err := a.Client.Resolve(ctx, attempt.Source.URL)
 	if err != nil {
-		return downloaders.Observation{}, err
+		return downloaders.Observation{}, &downloaders.Unsubmitted{Err: err}
 	}
 	resource, err := readResource(raw)
 	if err != nil {
-		return downloaders.Observation{}, err
+		return downloaders.Observation{}, &downloaders.Unsubmitted{Err: err}
 	}
 	folder, err := a.folder(ctx, attempt.Folder, true)
 	if err != nil {
-		return downloaders.Observation{}, err
+		return downloaders.Observation{}, &downloaders.Unsubmitted{Err: err}
 	}
 	native, err := a.Client.SubmitURL(ctx, folder.ID, attempt.Source.URL, resource)
 	if err != nil {
@@ -77,9 +111,12 @@ func readResource(raw []byte) (Resource, error) {
 		Resources []Resource `json:"resources"`
 		Items     []Resource `json:"items"`
 		Files     []Resource `json:"files"`
+		List      struct {
+			Resources []Resource `json:"resources"`
+		} `json:"list"`
 	}
 	if json.Unmarshal(raw, &reply) == nil {
-		for _, list := range [][]Resource{reply.Resources, reply.Items, reply.Files} {
+		for _, list := range [][]Resource{reply.List.Resources, reply.Resources, reply.Items, reply.Files} {
 			if len(list) == 1 {
 				r := list[0]
 				if r.FileName == "" {
@@ -95,10 +132,13 @@ func readResource(raw []byte) (Resource, error) {
 					r.FileSize = json.RawMessage(`"0"`)
 				}
 				if len(r.TotalFileCount) == 0 {
-					r.TotalFileCount = json.RawMessage(`1`)
+					r.TotalFileCount = r.FileCount
+					if len(r.TotalFileCount) == 0 {
+						r.TotalFileCount = json.RawMessage(`"1"`)
+					}
 				}
 				if len(r.SubFileIndex) == 0 {
-					r.SubFileIndex = json.RawMessage(`0`)
+					r.SubFileIndex = json.RawMessage(`"0"`)
 				}
 				return r, nil
 			}

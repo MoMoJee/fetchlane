@@ -35,6 +35,7 @@ type Resource struct {
 	Name           string          `json:"name"`
 	FileName       string          `json:"file_name"`
 	FileSize       json.RawMessage `json:"file_size"`
+	FileCount      json.RawMessage `json:"file_count"`
 	FileID         string          `json:"file_id"`
 	MIMEType       string          `json:"mime_type"`
 	TotalFileCount json.RawMessage `json:"total_file_count"`
@@ -105,8 +106,8 @@ func (c *Client) SubmitURL(ctx context.Context, folder, source string, r Resourc
 	if folder == "" || source == "" || r.Name == "" || r.FileName == "" {
 		return Task{}, errors.New("incomplete Xunlei resource or destination")
 	}
-	params := map[string]any{"target": space, "url": source, "parent_folder_id": folder, "mime_type": r.MIMEType, "file_id": r.FileID, "total_file_count": r.TotalFileCount, "sub_file_index": r.SubFileIndex}
-	data := map[string]any{"type": "user#download-url", "name": r.Name, "file_name": r.FileName, "file_size": r.FileSize, "space": space, "params": params}
+	params := map[string]any{"target": space, "url": source, "parent_folder_id": folder, "mime_type": r.MIMEType, "file_id": r.FileID, "total_file_count": nativeDecimal(r.TotalFileCount, "1"), "sub_file_index": nativeDecimal(r.SubFileIndex, "0")}
+	data := map[string]any{"type": "user#download-url", "name": r.Name, "file_name": r.FileName, "file_size": nativeDecimal(r.FileSize, "0"), "space": space, "params": params}
 	var out struct {
 		Task Task `json:"task"`
 	}
@@ -168,4 +169,12 @@ func (c *Client) RequestCancel(ctx context.Context, id string) error {
 	}
 	data := map[string]any{"space": space, "type": "user#download-url", "id": id, "set_params": map[string]string{"spec": `{"phase":"delete"}`}}
 	return c.invoke(ctx, http.MethodPost, "/method/patch/drive/v1/task", nil, data, nil, true)
+}
+
+func nativeDecimal(value json.RawMessage, fallback string) string {
+	text := strings.Trim(string(value), `"`)
+	if text == "" || text == "null" {
+		return fallback
+	}
+	return text
 }

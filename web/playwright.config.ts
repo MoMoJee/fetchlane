@@ -8,9 +8,8 @@ export default defineConfig({
     { name: 'firefox', use: devices['Desktop Firefox'] },
   ],
   webServer: {
-    command: 'go run ./cmd/fetchlane serve --listen 127.0.0.1:8091',
-    cwd: '..',
+    command: 'node e2e/serve.mjs',
     url: 'http://127.0.0.1:8091/healthz',
-    timeout: 60_000,
+    timeout: 120_000,
   },
 });

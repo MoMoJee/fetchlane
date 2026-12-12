@@ -6,11 +6,11 @@
 |---|---|---|
 | [需求](requirements.md) | 首版范围与验收条件 | 规划 |
 | [首版验收](acceptance.md) | 现场执行口径、通过标准和证据 | 规划 |
-| [默认配置](../config/defaults.json) | 计划使用的应用默认值 | 已登记，待应用接入 |
+| [默认配置](../config/defaults.json) | 应用默认值 | 已接入 |
 | [架构](architecture.md) | 数据流、适配器和调度设计 | 规划 |
 | [下载器能力表](downloader-capabilities.md) | 首版后端、声明能力与实测证据 | 待实测 |
 | [迅雷适配器最小契约](xunlei-adapter-contract.md) | 平台接口、降级条件与现场验证 | 独立部署已验证，协议映射待确认 |
-| [开发](development.md) | 研发、验证和 Git 流程 | 初始化阶段可用 |
+| [开发](development.md) | 研发、验证和 Git 流程 | 实施中 |
 | [文档规范](documentation.md) | 文档定位、命名和维护 | 当前规范 |
 | [运维](operations/index.md) | 部署与私有运维登记入口 | 规划 |
 | [首版执行手册](plan/first-release/index.md) | 工程基线、React 页面、实施任务与测试运行 | in-progress |

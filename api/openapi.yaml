@@ -49,10 +49,14 @@ paths:
             application/json:
               schema:
                 type: object
-                required: [oidc, local]
+                required:
+                - oidc
+                - local
                 properties:
-                  oidc: { type: boolean }
-                  local: { type: boolean }
+                  oidc:
+                    type: boolean
+                  local:
+                    type: boolean
   /api/v1/session:
     get:
       operationId: session
@@ -61,14 +65,21 @@ paths:
           description: Session
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Session' }
-        '401': { description: Sign-in required }
+              schema:
+                $ref: '#/components/schemas/Session'
+        '401':
+          description: Sign-in required
     delete:
       operationId: logout
       parameters:
-        - { in: header, name: X-CSRF-Token, required: true, schema: { type: string } }
+      - in: header
+        name: X-CSRF-Token
+        required: true
+        schema:
+          type: string
       responses:
-        '204': { description: Session ended }
+        '204':
+          description: Session ended
   /api/v1/session/local:
     post:
       operationId: localLogin
@@ -78,30 +89,749 @@ paths:
           application/json:
             schema:
               type: object
-              required: [username, password]
+              required:
+              - username
+              - password
               properties:
-                username: { type: string }
-                password: { type: string, format: password }
+                username:
+                  type: string
+                password:
+                  type: string
+                  format: password
       responses:
         '200':
           description: Established session
           content:
             application/json:
-              schema: { $ref: '#/components/schemas/Session' }
-        '401': { description: Sign-in denied }
-        '429': { description: Too many attempts }
+              schema:
+                $ref: '#/components/schemas/Session'
+        '401':
+          description: Sign-in denied
+        '429':
+          description: Too many attempts
+  /api/v1/downloaders:
+    get:
+      operationId: downloaders
+      security:
+      - session: []
+      - token: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Downloader'
+                  next_cursor:
+                    type: string
+                required:
+                - items
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/tasks:
+    post:
+      operationId: submitTask
+      security:
+      - session: []
+      - token: []
+      responses:
+        '202':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      parameters:
+      - in: header
+        name: Idempotency-Key
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TaskInput'
+    get:
+      operationId: listTasks
+      security:
+      - session: []
+      - token: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Task'
+                  next_cursor:
+                    type: string
+                required:
+                - items
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      parameters:
+      - in: query
+        name: cursor
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: status
+        required: false
+        schema:
+          type: string
+      - in: query
+        name: downloader_id
+        required: false
+        schema:
+          type: string
+  /api/v1/tasks/{id}:
+    get:
+      operationId: task
+      security:
+      - session: []
+      - token: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+  /api/v1/tasks/{id}/cancel:
+    post:
+      operationId: cancelTask
+      security:
+      - session: []
+      - token: []
+      responses:
+        '202':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+  /api/v1/tasks/{id}/retry:
+    post:
+      operationId: retryTask
+      security:
+      - session: []
+      - token: []
+      responses:
+        '202':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Task'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      - in: header
+        name: Idempotency-Key
+        required: true
+        schema:
+          type: string
+  /api/v1/files:
+    get:
+      operationId: files
+      security:
+      - session: []
+      - token: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/File'
+                  next_cursor:
+                    type: string
+                required:
+                - items
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/files/{id}:
+    get:
+      operationId: fileMetadata
+      security:
+      - session: []
+      - token: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/File'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+  /api/v1/files/{id}/content:
+    get:
+      operationId: getContent
+      security:
+      - session: []
+      - token: []
+      responses:
+        '200':
+          description: File content
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '206':
+          description: File content
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '416':
+          description: Range not satisfiable
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      - in: header
+        name: Range
+        required: false
+        schema:
+          type: string
+      - in: header
+        name: If-Range
+        required: false
+        schema:
+          type: string
+    head:
+      operationId: headContent
+      security:
+      - session: []
+      - token: []
+      responses:
+        '200':
+          description: File content
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+        '206':
+          description: File content
+          content:
+            application/octet-stream:
+              schema:
+                type: string
+                format: binary
+        '416':
+          description: Range not satisfiable
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      - in: header
+        name: Range
+        required: false
+        schema:
+          type: string
+      - in: header
+        name: If-Range
+        required: false
+        schema:
+          type: string
+  /api/v1/archives:
+    post:
+      operationId: createArchive
+      security:
+      - session: []
+      - token: []
+      responses:
+        '202':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Archive'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      parameters:
+      - in: header
+        name: Idempotency-Key
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                file_ids:
+                  type: array
+                  items:
+                    type: string
+              required:
+              - file_ids
+    get:
+      operationId: listArchives
+      security:
+      - session: []
+      - token: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Archive'
+                  next_cursor:
+                    type: string
+                required:
+                - items
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/archives/{id}:
+    get:
+      operationId: archive
+      security:
+      - session: []
+      - token: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Archive'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+  /api/v1/archives/{id}/cancel:
+    post:
+      operationId: cancelArchive
+      security:
+      - session: []
+      - token: []
+      responses:
+        '202':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Archive'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+  /api/v1/admin/overview:
+    get:
+      operationId: adminOverview
+      security:
+      - session: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/admin/downloaders:
+    get:
+      operationId: adminDownloaders
+      security:
+      - session: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                additionalProperties: true
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/admin/queue:
+    get:
+      operationId: adminQueue
+      security:
+      - session: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Task'
+                  next_cursor:
+                    type: string
+                required:
+                - items
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/admin/users:
+    get:
+      operationId: adminUsers
+      security:
+      - session: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/Profile'
+                  next_cursor:
+                    type: string
+                required:
+                - items
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+  /api/v1/admin/users/{id}:
+    get:
+      operationId: adminUsersbyid
+      security:
+      - session: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Profile'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+  /api/v1/admin/users/{id}/policy:
+    patch:
+      operationId: updatePolicy
+      security:
+      - session: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Policy'
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/Policy'
+  /api/v1/admin/users/{id}/tokens:
+    get:
+      operationId: listTokens
+      security:
+      - session: []
+      responses:
+        '200':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/TokenMetadata'
+                  next_cursor:
+                    type: string
+                required:
+                - items
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+    post:
+      operationId: issueToken
+      security:
+      - session: []
+      responses:
+        '201':
+          description: Success
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  id:
+                    type: string
+                  token:
+                    type: string
+                required:
+                - id
+                - token
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                label:
+                  type: string
+                days:
+                  type: integer
+              required:
+              - label
+  /api/v1/admin/users/{id}/tokens/{tokenId}:
+    delete:
+      operationId: revokeToken
+      security:
+      - session: []
+      responses:
+        '204':
+          description: Success
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema:
+          type: string
+      - in: path
+        name: tokenId
+        required: true
+        schema:
+          type: string
+  /auth/oidc/start:
+    get:
+      operationId: oidcStart
+      responses:
+        '302':
+          description: Redirect to company provider
+  /auth/oidc/callback:
+    get:
+      operationId: oidcCallback
+      responses:
+        '303':
+          description: Redirect to authenticated workspace
+        default:
+          description: Error
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Problem'
 components:
   schemas:
     Probe:
       type: object
-      required: [status]
+      required:
+      - status
       properties:
         status:
           type: string
-          enum: [ok, ready, unavailable]
+          enum:
+          - ok
+          - ready
+          - unavailable
     Build:
       type: object
-      required: [version, commit]
+      required:
+      - version
+      - commit
       properties:
         version:
           type: string
@@ -109,29 +839,251 @@ components:
           type: string
     Session:
       type: object
-      required: [user, csrf, oidc]
+      required:
+      - user
+      - csrf
+      - oidc
       properties:
-        user: { $ref: '#/components/schemas/User' }
-        csrf: { type: string }
-        oidc: { type: boolean }
+        user:
+          $ref: '#/components/schemas/User'
+        csrf:
+          type: string
+        oidc:
+          type: boolean
     User:
       type: object
-      required: [id, display_name, role]
+      required:
+      - id
+      - display_name
+      - role
       properties:
-        id: { type: string }
-        display_name: { type: string }
-        role: { type: string, enum: [user, admin] }
+        id:
+          type: string
+        display_name:
+          type: string
+        role:
+          type: string
+          enum:
+          - user
+          - admin
     Problem:
       type: object
-      required: [code, source, retryable]
+      required:
+      - code
+      - source
+      - retryable
       properties:
         code:
-          oneOf: [{ type: string }, { type: integer, format: int64 }]
+          oneOf:
+          - type: string
+          - type: integer
+            format: int64
         errno:
-          oneOf: [{ type: string }, { type: integer, format: int64 }]
-        raw_message: { type: string }
-        source: { type: string }
-        http_status: { type: integer }
-        task_id: { type: string }
-        request_id: { type: string }
-        retryable: { type: boolean }
+          oneOf:
+          - type: string
+          - type: integer
+            format: int64
+        raw_message:
+          type: string
+        source:
+          type: string
+        http_status:
+          type: integer
+        task_id:
+          type: string
+        request_id:
+          type: string
+        retryable:
+          type: boolean
+    Task:
+      type: object
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+        downloader_id:
+          type: string
+        progress:
+          type: number
+        created_at:
+          type: string
+          format: date-time
+        revision:
+          type: integer
+        error:
+          $ref: '#/components/schemas/Problem'
+      required:
+      - id
+      - status
+      - progress
+      - created_at
+      - revision
+    Source:
+      type: object
+      properties:
+        kind:
+          type: string
+          enum:
+          - url
+          - baidu_path
+          - baidu_file_id
+          - baidu_share
+        url:
+          type: string
+        path:
+          type: string
+        file_id:
+          type: string
+        extraction_code:
+          type: string
+      required:
+      - kind
+    TaskInput:
+      type: object
+      properties:
+        source:
+          $ref: '#/components/schemas/Source'
+        selection:
+          type: object
+          properties:
+            mode:
+              type: string
+              enum:
+              - smart
+              - manual
+            downloader_id:
+              type: string
+          required:
+          - mode
+        options:
+          type: object
+          additionalProperties: true
+      required:
+      - source
+      - selection
+    Downloader:
+      type: object
+      properties:
+        id:
+          type: string
+        source_kinds:
+          type: array
+          items:
+            type: string
+        slots:
+          type: integer
+        available:
+          type: boolean
+        parameters:
+          type: array
+          items:
+            type: string
+      required:
+      - id
+      - source_kinds
+      - available
+    File:
+      type: object
+      properties:
+        id:
+          type: string
+        task_id:
+          type: string
+        name:
+          type: string
+        bytes:
+          type: string
+        sha256:
+          type: string
+      required:
+      - id
+      - task_id
+      - name
+      - bytes
+      - sha256
+    Archive:
+      type: object
+      properties:
+        id:
+          type: string
+        status:
+          type: string
+        file_id:
+          type: string
+        error:
+          $ref: '#/components/schemas/Problem'
+      required:
+      - id
+      - status
+    Policy:
+      type: object
+      properties:
+        quota_bytes:
+          type: string
+        max_running:
+          type: integer
+        priority:
+          type: integer
+        downloaders:
+          type: array
+          items:
+            type: string
+          nullable: true
+        version:
+          type: integer
+      required:
+      - quota_bytes
+      - max_running
+      - priority
+      - version
+    Profile:
+      type: object
+      properties:
+        id:
+          type: string
+        display_name:
+          type: string
+        role:
+          type: string
+        disabled:
+          type: boolean
+        bytes:
+          type: string
+        policy:
+          $ref: '#/components/schemas/Policy'
+      required:
+      - id
+      - display_name
+      - role
+      - disabled
+      - bytes
+      - policy
+    TokenMetadata:
+      type: object
+      properties:
+        id:
+          type: string
+        label:
+          type: string
+        created_at:
+          type: integer
+        expires_at:
+          type: integer
+        revoked_at:
+          type: integer
+          nullable: true
+      required:
+      - id
+      - label
+      - created_at
+      - expires_at
+      - revoked_at
+  securitySchemes:
+    session:
+      type: apiKey
+      in: cookie
+      name: fetchlane_session
+    token:
+      type: http
+      scheme: bearer

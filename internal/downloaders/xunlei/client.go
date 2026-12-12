@@ -156,6 +156,7 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 		Description string          `json:"error_description"`
 		Message     string          `json:"message"`
 		Detail      string          `json:"error"`
+		RawText     string          `json:"error_message"`
 	}
 	_ = json.Unmarshal(raw, &body)
 	if res.StatusCode < 200 || res.StatusCode >= 300 || (len(body.Code) > 0 && string(body.Code) != "0" && string(body.Code) != `"0"` && string(body.Code) != "null") {
@@ -169,6 +170,9 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 		}
 		if message == "" {
 			message = body.Detail
+			if message == "" {
+				message = body.RawText
+			}
 		}
 		if message == "" {
 			message = http.StatusText(res.StatusCode)

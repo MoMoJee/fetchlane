@@ -43,3 +43,9 @@ type Adapter interface {
 	Reconcile(context.Context, Attempt) (Observation, error)
 	Outputs(context.Context, Attempt, string) ([]Output, error)
 }
+
+// Unsubmitted reports a failure before the backend could receive a task mutation.
+type Unsubmitted struct{ Err error }
+
+func (e *Unsubmitted) Error() string { return e.Err.Error() }
+func (e *Unsubmitted) Unwrap() error { return e.Err }

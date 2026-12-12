@@ -98,6 +98,32 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	if err := json.Unmarshal(w.source, &source); err != nil {
 		return false, err
 	}
+	if s.StorageCheck != nil {
+		if err := s.StorageCheck(); err != nil {
+			return false, err
+		}
+	}
+	used, err := s.scratchUsage()
+	if err != nil {
+		return false, err
+	}
+	stopAt := s.StopAt
+	if stopAt == 0 {
+		stopAt = s.SSDBytes
+	}
+	if stopAt > 0 && used >= stopAt {
+		s.watermark.Store(true)
+	}
+	if s.watermark.Load() {
+		resume := s.ResumeAt
+		if s.StopAt == 0 {
+			resume = stopAt - 1
+		}
+		if used > resume {
+			return false, nil
+		}
+		s.watermark.Store(false)
+	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -167,6 +193,11 @@ func (s Service) process(ctx context.Context, w work) error {
 	}
 	attempt := downloaders.Attempt{ID: w.attempt, TaskID: w.id, Folder: w.attempt, Source: source}
 	if w.state == "queued" {
+		if s.SourcePolicy != nil {
+			if err := s.SourcePolicy(ctx, source); err != nil {
+				return s.recordSubmitError(ctx, w, &downloaders.Unsubmitted{Err: err})
+			}
+		}
 		o, err := adapter.Submit(ctx, attempt)
 		if err != nil {
 			return s.recordSubmitError(ctx, w, err)
@@ -190,7 +221,7 @@ func (s Service) process(ctx context.Context, w work) error {
 	if w.state == "cancel_requested" {
 		status, err := adapter.Query(ctx, w.job)
 		if (errors.Is(err, downloaders.ErrJobMissing) && w.ack) || (err == nil && status.Phase == "cancelled") {
-			if err := s.cleanAttempt(w.attempt); err != nil {
+			if err := s.cleanAttempt(w.backend, w.attempt); err != nil {
 				return s.recordDiagnostic(ctx, w, err)
 			}
 			_, err := s.DB.ExecContext(ctx, `UPDATE tasks SET state='cancelled',updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=? AND state='cancel_requested'`, time.Now().Unix(), w.id, w.attempt)
@@ -206,6 +237,9 @@ func (s Service) process(ctx context.Context, w work) error {
 		return err
 	}
 	o, err := adapter.Query(ctx, w.job)
+	if errors.Is(err, downloaders.ErrJobMissing) {
+		o, err = adapter.Reconcile(ctx, attempt)
+	}
 	if err != nil && o.Phase != "failed" {
 		return s.recordDiagnostic(ctx, w, err)
 	}
@@ -232,14 +266,9 @@ func (s Service) observe(ctx context.Context, w work, o downloaders.Observation,
 	return err
 }
 
-type Unsubmitted struct{ Err error }
-
-func (e *Unsubmitted) Error() string { return e.Err.Error() }
-func (e *Unsubmitted) Unwrap() error { return e.Err }
-
 func (s Service) recordSubmitError(ctx context.Context, w work, err error) error {
 	next := "reconciling"
-	var notSent *Unsubmitted
+	var notSent *downloaders.Unsubmitted
 	if errors.As(err, &notSent) {
 		next = "failed"
 	}
