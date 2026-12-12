@@ -86,3 +86,28 @@ func TestCLIPendingTransferIsNeverResubmitted(t *testing.T) {
 		}
 	}
 }
+
+func TestCLIIntegrityWithProviderIdentifier(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	if err := root.WriteFile("sample", []byte("hello"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	cases := []struct {
+		file cliFile
+		want bool
+	}{
+		{cliFile{Size: 5, MD5: "5D41402ABC4B2A76B9719D911017C592"}, true},
+		{cliFile{Size: 5, MD5: "6d41402abc4b2a76b9719d911017c592"}, false},
+		{cliFile{Size: 5, MD5: "5d41402abv4b2a76b9719d911017c592"}, true},
+		{cliFile{Size: 6, MD5: "5d41402abv4b2a76b9719d911017c592"}, false},
+	}
+	for _, c := range cases {
+		if got := matchesCLIFile(t.Context(), root, "sample", c.file); got != c.want {
+			t.Errorf("file metadata %+v: got %t, want %t", c.file, got, c.want)
+		}
+	}
+}

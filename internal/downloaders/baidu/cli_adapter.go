@@ -415,7 +415,10 @@ func matchesCLIFile(ctx context.Context, folder *os.Root, name string, f cliFile
 	if err != nil || !info.Mode().IsRegular() || info.Size() != f.Size {
 		return false
 	}
-	if f.MD5 == "" {
+	// Some list responses contain a provider identifier in the MD5 field.
+	// Only a digest in canonical hexadecimal form can verify file contents.
+	expected, err := hex.DecodeString(f.MD5)
+	if err != nil || len(expected) != md5.Size {
 		return true
 	}
 	file, err := folder.Open(name)
