@@ -174,3 +174,19 @@ func TestE17NativeError(t *testing.T) {
 		t.Fatal(problem, err, posts)
 	}
 }
+
+func TestE08MagnetAndPausedEd2kNativeFields(t *testing.T) {
+	native := Task{ID: "job", Phase: "PHASE_TYPE_PAUSED", Size: 123, Params: map[string]json.RawMessage{"speed": json.RawMessage(`"0"`)}}
+	state := observation(native)
+	if state.NativeState != "PHASE_TYPE_PAUSED" || state.Phase != "running" || state.Progress != 0 || state.Speed == nil || *state.Speed != 0 {
+		t.Fatal(state)
+	}
+	native.Params["speed"] = json.RawMessage(`""`)
+	if observation(native).Speed != nil {
+		t.Fatal("missing telemetry must not be replaced by zero")
+	}
+	r, err := readResource([]byte(`{"list":{"resources":[{"id":"native-resource","name":"payload","file_count":3,"meta":{"file_size":"345"}}]}}`))
+	if err != nil || r.FileID != "native-resource" || nativeDecimal(r.SubFileIndex, "") != "0-2" || nativeDecimal(r.FileSize, "") != "345" {
+		t.Fatal(r, err)
+	}
+}

@@ -215,16 +215,6 @@ func (s Settings) validate() error {
 		}
 	}
 	oidc := s.Identity.OIDC
-	if s.Downloaders.Xunlei.Enabled || s.Downloaders.Aria2.Enabled {
-		if len(s.Sources.AllowedHosts) == 0 {
-			return fmt.Errorf("URL downloaders require an explicit sources.allowed_hosts list")
-		}
-	}
-	for _, host := range s.Sources.AllowedHosts {
-		if host == "" || host != strings.TrimSpace(host) || strings.ContainsAny(host, "/:?*\\ ") {
-			return fmt.Errorf("source allowlist entries must be exact host names")
-		}
-	}
 	if oidc.Issuer != "" || oidc.ClientID != "" || oidc.ClientSecretEnv != "" {
 		u, err := url.Parse(oidc.Issuer)
 		if err != nil || u.Scheme != "https" || u.Host == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || oidc.ClientID == "" || s.Server.Origin == "" || !strings.HasPrefix(s.Server.Origin, "https://") {

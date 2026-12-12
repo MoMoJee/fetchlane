@@ -13,6 +13,7 @@ import (
 )
 
 type Task struct {
+	Message  string                     `json:"message"`
 	ID       string                     `json:"id"`
 	Phase    string                     `json:"phase"`
 	Progress json.RawMessage            `json:"progress"`
@@ -21,6 +22,7 @@ type Task struct {
 }
 
 type NativeFile struct {
+	Kind   string      `json:"kind"`
 	ID     string      `json:"id"`
 	Name   string      `json:"name"`
 	Size   flexibleInt `json:"size"`
@@ -32,6 +34,11 @@ type NativeFile struct {
 }
 
 type Resource struct {
+	ID   string `json:"id"`
+	Meta struct {
+		FileSize json.RawMessage `json:"file_size"`
+		MIMEType string          `json:"mime_type"`
+	} `json:"meta"`
 	Name           string          `json:"name"`
 	FileName       string          `json:"file_name"`
 	FileSize       json.RawMessage `json:"file_size"`

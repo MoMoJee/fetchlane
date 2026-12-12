@@ -277,7 +277,7 @@ func TestE08E09CapabilitiesAndHotPolicy(t *testing.T) {
 	if _, status := create("invalid-type", strings.Replace(smart, `"resume":false`, `"resume":"false"`, 1), a, csrf); status != 422 {
 		t.Fatal(status)
 	}
-	if _, status := create("invalid-proto", strings.Replace(smart, "https:", "ftp:", 1), a, csrf); status != 400 {
+	if _, status := create("invalid-proto", strings.Replace(smart, "https:", "telnet:", 1), a, csrf); status != 400 {
 		t.Fatal(status)
 	}
 	a1, status := create("first", smart, a, csrf)
@@ -341,7 +341,7 @@ func TestE08E09CapabilitiesAndHotPolicy(t *testing.T) {
 	if task, _ := svc.get(ctx, alice.ID, a1.ID); task.State != "dispatching" {
 		t.Fatal("running attempt was preempted", task)
 	}
-	if w := request(mux, "GET", "/api/v1/downloaders", "", a, nil); w.Code != 200 || !strings.Contains(w.Body.String(), `"parameter_mode":"configurable"`) || !strings.Contains(w.Body.String(), `"protocols":["http","https"]`) {
+	if w := request(mux, "GET", "/api/v1/downloaders", "", a, nil); w.Code != 200 || !strings.Contains(w.Body.String(), `"parameter_mode":"configurable"`) || !strings.Contains(w.Body.String(), `"protocols":["http","https"`) {
 		t.Fatal(w.Code, w.Body.String())
 	}
 	if _, status := create("disallowed", smart, a, csrf); status != 422 {

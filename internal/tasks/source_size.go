@@ -3,53 +3,26 @@ package tasks
 import (
 	"context"
 	"encoding/json"
-	"errors"
-	"net"
 	"net/http"
+	"net/url"
 	"time"
 
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
 )
 
-// PublicSourceSize makes no request for a source the dispatch policy would reject.
-// The transport verifies DNS again and connects directly to a checked address.
-func PublicSourceSize(allowed []string) func(context.Context, downloaders.Source) int64 {
-	policy := PublicURLPolicy(allowed)
-	dialer := &net.Dialer{}
-	transport := &http.Transport{
-		DisableCompression:     true,
-		DisableKeepAlives:      true,
-		MaxResponseHeaderBytes: 32 << 10,
-		DialContext: func(ctx context.Context, network, addr string) (net.Conn, error) {
-			host, port, err := net.SplitHostPort(addr)
-			if err != nil {
-				return nil, err
-			}
-			ips, err := net.DefaultResolver.LookupNetIP(ctx, "ip", host)
-			if err != nil {
-				return nil, err
-			}
-			for _, ip := range ips {
-				if !isPublic(ip) {
-					return nil, errors.New("download source resolved to a non-public address")
-				}
-			}
-			for _, ip := range ips {
-				if conn, err := dialer.DialContext(ctx, network, net.JoinHostPort(ip.String(), port)); err == nil {
-					return conn, nil
-				}
-			}
-			return nil, errors.New("could not reach an approved download address")
-		},
-	}
+// HTTPSourceSize obtains an optional allocation hint without app credentials.
+func HTTPSourceSize() func(context.Context, downloaders.Source) int64 {
+	transport := &http.Transport{DisableCompression: true, DisableKeepAlives: true, MaxResponseHeaderBytes: 32 << 10}
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return func(ctx context.Context, source downloaders.Source) int64 {
-		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
-		defer cancel()
-		if source.Kind != "url" || policy(ctx, source) != nil {
+		parsed, err := url.Parse(source.URL)
+		if source.Kind != "url" || err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") {
 			return 0
 		}
-		return headSourceSize(ctx, client, source.URL)
+		ctx, cancel := context.WithTimeout(ctx, 3*time.Second)
+		defer cancel()
+		parsed.User = nil
+		return headSourceSize(ctx, client, parsed.String())
 	}
 }
 

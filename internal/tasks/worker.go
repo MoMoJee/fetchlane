@@ -385,13 +385,16 @@ func (s Service) process(ctx context.Context, w work) error {
 		if err != nil {
 			return s.recordDiagnostic(ctx, w, err)
 		}
-		return s.deliver(ctx, w, outputs)
+		if err := s.deliver(ctx, w, outputs); err != nil {
+			return s.recordDiagnostic(ctx, w, err)
+		}
+		return nil
 	}
 	if w.state == "cancel_requested" {
 		status, err := adapter.Query(ctx, w.job)
 		stoppedForBudget := budgetStop(w.reason)
-		terminalBudgetJob := stoppedForBudget && (status.Phase == "complete" && err == nil || status.Phase == "failed")
-		if (errors.Is(err, downloaders.ErrJobMissing) && (w.ack || stoppedForBudget)) || (err == nil && status.Phase == "cancelled") || terminalBudgetJob {
+		terminalJob := status.Phase == "complete" && err == nil || status.Phase == "failed"
+		if (errors.Is(err, downloaders.ErrJobMissing) && (w.ack || stoppedForBudget)) || (err == nil && status.Phase == "cancelled") || terminalJob {
 			if err := s.checkAttemptStorage(w.volume); err != nil {
 				return err
 			}
@@ -400,14 +403,14 @@ func (s Service) process(ctx context.Context, w work) error {
 			}
 			next := "cancelled"
 			var diagnostic []byte
+			if err := s.cleanUnpublishedAttempt(w.attempt); err != nil {
+				return s.recordDiagnostic(ctx, w, err)
+			}
 			if stoppedForBudget {
-				if err := s.cleanUnpublishedAttempt(w.attempt); err != nil {
-					return s.recordDiagnostic(ctx, w, err)
-				}
 				next = "failed"
-				if status.Phase == "failed" {
-					diagnostic = encodeDiagnostic(err, w.id)
-				}
+			}
+			if status.Phase == "failed" {
+				diagnostic = encodeDiagnostic(err, w.id)
 			}
 			_, err := s.DB.ExecContext(ctx, `UPDATE tasks SET state=?,reserved_bytes=0,error_json=COALESCE(?,error_json),updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=? AND state='cancel_requested'`, next, diagnostic, time.Now().Unix(), w.id, w.attempt)
 			return err
@@ -461,6 +464,19 @@ func (s Service) observe(ctx context.Context, w work, o downloaders.Observation,
 		if !accepted {
 			return tx.Commit()
 		}
+	}
+	var received, total any
+	if o.Total > 0 {
+		total = o.Total
+	}
+	if o.Bytes > 0 || (o.Total > 0 && w.backend != "xunlei") {
+		received = o.Bytes
+	}
+	if w.backend == "xunlei" && o.Total > 0 {
+		received = int64(float64(o.Total) * o.Progress / 100)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET received_bytes=COALESCE(?,received_bytes),byte_total=COALESCE(?,byte_total),speed_bps=?,speed_source=?,sample_at=?,native_state=? WHERE id=? AND attempt_id=?`, received, total, o.Speed, o.SpeedSource, time.Now().Unix(), o.NativeState, w.id, w.attempt); err != nil {
+		return err
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE tasks SET job_id=?,state=CASE WHEN state='cancel_requested' THEN state ELSE ? END,progress=?,finished_at=CASE WHEN ?='finalizing' THEN COALESCE(finished_at,?) ELSE finished_at END,reserved_bytes=CASE WHEN state='cancel_requested' THEN reserved_bytes WHEN ? IN ('failed','cancelled') THEN 0 ELSE reserved_bytes END,error_json=CASE WHEN state='cancel_requested' THEN error_json ELSE ? END,updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=? AND state IN ('dispatching','running','reconciling','cancel_requested')`, o.JobID, next, o.Progress, next, time.Now().Unix(), next, diagnostic, time.Now().Unix(), w.id, w.attempt)
 	if err != nil {

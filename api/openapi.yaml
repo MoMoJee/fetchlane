@@ -922,6 +922,23 @@ components:
           format: date-time
         revision:
           type: integer
+        title:
+          type: string
+        received_bytes:
+          type: string
+        total_bytes:
+          type: string
+        speed_bps:
+          type: integer
+        speed_source:
+          type: string
+        native_state:
+          type: string
+        average_bps:
+          type: integer
+        sampled_at:
+          type: string
+          format: date-time
         queue_reason:
           type: string
         error:
@@ -939,6 +956,8 @@ components:
           type: string
           enum:
           - url
+          - torrent_url
+          - torrent_file
           - baidu_path
           - baidu_file_id
           - baidu_share
@@ -947,6 +966,12 @@ components:
         path:
           type: string
         file_id:
+          type: string
+        torrent:
+          type: string
+          format: byte
+          description: Base64 of a torrent file, at most 2 MiB decoded.
+        name:
           type: string
         extraction_code:
           type: string

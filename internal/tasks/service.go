@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -73,14 +75,22 @@ func New(s Service) Service {
 }
 
 type Task struct {
-	ID       string          `json:"id"`
-	State    string          `json:"status"`
-	Backend  string          `json:"downloader_id,omitempty"`
-	Progress float64         `json:"progress"`
-	Time     string          `json:"created_at"`
-	Revision int             `json:"revision"`
-	Error    json.RawMessage `json:"error,omitempty"`
-	Reason   string          `json:"queue_reason,omitempty"`
+	NativeState string          `json:"native_state,omitempty"`
+	Title       string          `json:"title"`
+	Received    string          `json:"received_bytes,omitempty"`
+	Total       string          `json:"total_bytes,omitempty"`
+	Speed       *int64          `json:"speed_bps,omitempty"`
+	SpeedSource string          `json:"speed_source,omitempty"`
+	Sample      string          `json:"sampled_at,omitempty"`
+	Average     *int64          `json:"average_bps,omitempty"`
+	ID          string          `json:"id"`
+	State       string          `json:"status"`
+	Backend     string          `json:"downloader_id,omitempty"`
+	Progress    float64         `json:"progress"`
+	Time        string          `json:"created_at"`
+	Revision    int             `json:"revision"`
+	Error       json.RawMessage `json:"error,omitempty"`
+	Reason      string          `json:"queue_reason,omitempty"`
 }
 
 type createInput struct {
@@ -96,16 +106,17 @@ var validKey = regexp.MustCompile(`^[!-~]{1,128}$`)
 var digits = regexp.MustCompile(`^[1-9][0-9]{0,29}$`)
 
 func validateSource(s downloaders.Source) bool {
+	if s.Kind == "torrent_file" {
+		return s.URL == "" && s.Path == "" && s.FileID == "" && s.ExtractionCode == "" && len(s.Name) <= 255 && !strings.ContainsAny(s.Name, "/\\\r\n") && len(s.Torrent) > 0 && len(s.Torrent) <= base64.StdEncoding.EncodedLen(downloaders.MaxTorrentBytes)
+	}
+	if s.Torrent != "" || s.Name != "" {
+		return false
+	}
 	switch s.Kind {
-	case "url", "baidu_share":
-		u, err := url.Parse(s.URL)
-		if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || len(s.URL) > 8192 || s.Path != "" || s.FileID != "" {
-			return false
-		}
-		if s.Kind == "baidu_share" {
-			return u.Scheme == "https" && strings.EqualFold(u.Host, "pan.baidu.com") && (s.ExtractionCode == "" || len(s.ExtractionCode) <= 32)
-		}
-		return s.ExtractionCode == ""
+	case "url", "torrent_url":
+		return s.Path == "" && s.FileID == "" && s.ExtractionCode == "" && linkValid(s.URL, s.Kind == "torrent_url")
+	case "baidu_share":
+		return linkValid(s.URL, true) && s.Path == "" && s.FileID == "" && len(s.ExtractionCode) <= 32
 	case "baidu_path":
 		return strings.HasPrefix(s.Path, "/") && len(s.Path) <= 4096 && s.URL == "" && s.FileID == "" && s.ExtractionCode == ""
 	case "baidu_file_id":
@@ -165,6 +176,7 @@ func (s Service) create(ctx context.Context, owner, key string, input createInpu
 	if !validKey.MatchString(key) {
 		return Task{}, httpapi.NewProblem(400, "idempotency_key", "A valid Idempotency-Key is required")
 	}
+	input.Source = normalizeSource(input.Source)
 	if !validateSource(input.Source) {
 		return Task{}, httpapi.NewProblem(400, "invalid_source", "Source is invalid")
 	}
@@ -223,15 +235,44 @@ func (s Service) create(ctx context.Context, owner, key string, input createInpu
 	return s.get(ctx, owner, taskID)
 }
 
-const taskFields = `id,state,backend,progress,created_at,revision,error_json,reason`
+const taskFields = `id,state,backend,progress,created_at,revision,error_json,reason,source_json,received_bytes,byte_total,speed_bps,speed_source,sample_at,result_bytes,started_at,finished_at,native_state`
 
 type scanner interface{ Scan(...any) error }
 
 func scanTask(row scanner) (Task, error) {
 	var t Task
 	var timestamp int64
-	var errorJSON []byte
-	err := row.Scan(&t.ID, &t.State, &t.Backend, &t.Progress, &timestamp, &t.Revision, &errorJSON, &t.Reason)
+	var errorJSON, sourceJSON []byte
+	var received, total, speed, sampled, started, finished sql.NullInt64
+	var result int64
+	err := row.Scan(&t.ID, &t.State, &t.Backend, &t.Progress, &timestamp, &t.Revision, &errorJSON, &t.Reason, &sourceJSON, &received, &total, &speed, &t.SpeedSource, &sampled, &result, &started, &finished, &t.NativeState)
+	if err != nil {
+		return t, err
+	}
+	t.Title = taskTitle(sourceJSON)
+	if received.Valid {
+		t.Received = strconv.FormatInt(received.Int64, 10)
+	}
+	if total.Valid {
+		t.Total = strconv.FormatInt(total.Int64, 10)
+	}
+	if sampled.Valid {
+		t.Sample = time.Unix(sampled.Int64, 0).UTC().Format(time.RFC3339)
+	}
+	if t.State != "ready" && (t.Backend == "xunlei" || t.Received == "") && !received.Valid && (t.State == "failed" || t.State == "queued") {
+		t.Received = "0"
+	}
+	if t.State == "running" && speed.Valid && sampled.Valid && time.Since(time.Unix(sampled.Int64, 0)) <= 15*time.Second {
+		t.Speed = &speed.Int64
+	}
+	if t.State == "ready" {
+		t.Received = strconv.FormatInt(result, 10)
+		t.Total = t.Received
+		if started.Valid && finished.Valid && finished.Int64 > started.Int64 {
+			average := result / (finished.Int64 - started.Int64)
+			t.Average = &average
+		}
+	}
 	t.Time = time.Unix(timestamp, 0).UTC().Format(time.RFC3339)
 	t.Error = errorJSON
 	return t, err
@@ -326,7 +367,7 @@ func (s Service) retry(ctx context.Context, owner, id, key string) (Task, error)
 		if state != "failed" && state != "cancelled" {
 			return Task{}, httpapi.NewProblem(409, "retry_state", "Only stopped tasks can be retried")
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,source_bytes=-1,staging_volume='ssd',staging_map='',state='queued',backend='',job_id='',progress=0,error_json=NULL,cancel_ack=0,submit_started=0,reserved_bytes=0,reason='',started_at=NULL,finished_at=NULL,result_bytes=0,revision=revision+1,updated_at=? WHERE id=? AND owner_id=?`, httpapi.RequestID(), time.Now().Unix(), id, owner); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,received_bytes=NULL,byte_total=NULL,speed_bps=NULL,speed_source='',sample_at=NULL,native_state='',source_bytes=-1,staging_volume='ssd',staging_map='',state='queued',backend='',job_id='',progress=0,error_json=NULL,cancel_ack=0,submit_started=0,reserved_bytes=0,reason='',started_at=NULL,finished_at=NULL,result_bytes=0,revision=revision+1,updated_at=? WHERE id=? AND owner_id=?`, httpapi.RequestID(), time.Now().Unix(), id, owner); err != nil {
 			return Task{}, err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO task_idempotency VALUES(?,'retry',?,?,?)`, owner, key, id, id); err != nil {
@@ -359,7 +400,7 @@ func (s Service) Register(mux *http.ServeMux) {
 	}))
 	mux.HandleFunc("POST /api/v1/tasks", s.authorized(func(w http.ResponseWriter, r *http.Request, user identity.Principal) error {
 		var input createInput
-		if err := httpapi.ReadJSON(w, r, &input); err != nil {
+		if err := httpapi.ReadJSONLimit(w, r, &input, 3<<20); err != nil {
 			return err
 		}
 		t, err := s.create(r.Context(), user.ID, r.Header.Get("Idempotency-Key"), input)

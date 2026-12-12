@@ -54,7 +54,7 @@ function Login() {
   }
   return (
     <section className="panel" aria-labelledby="title">
-      <h1 id="title">登录 FetchLane</h1>
+      <h1 id="title">登录荟下载</h1>
       {methods.data?.oidc && <a className="button company" href={`/auth/oidc/start?return=${encodeURIComponent(target)}`}>使用公司账号登录</a>}
       {methods.data?.local && <form onSubmit={submit}>
         <label>本地账号<input name="username" autoComplete="username" required /></label>
@@ -106,7 +106,7 @@ export function App() {
     return () => window.removeEventListener(sessionExpiredEvent, returnToLogin);
   }, [client, navigate, pathname, search]);
   return <>
-    <header><Link to="/">FetchLane <span>荟下载</span></Link></header>
+    <header><Link to="/"><i className="brand-mark" aria-hidden="true">↓</i>荟下载 <span>FetchLane</span></Link></header>
     <main><Routes>
       <Route path="/" element={<Navigate to="/tasks" replace />} />
       <Route path="/login" element={<Login />} />

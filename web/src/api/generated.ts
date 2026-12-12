@@ -477,15 +477,30 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             revision: number;
+            title?: string;
+            received_bytes?: string;
+            total_bytes?: string;
+            speed_bps?: number;
+            speed_source?: string;
+            native_state?: string;
+            average_bps?: number;
+            /** Format: date-time */
+            sampled_at?: string;
             queue_reason?: string;
             error?: components["schemas"]["Problem"];
         };
         Source: {
             /** @enum {string} */
-            kind: "url" | "baidu_path" | "baidu_file_id" | "baidu_share";
+            kind: "url" | "torrent_url" | "torrent_file" | "baidu_path" | "baidu_file_id" | "baidu_share";
             url?: string;
             path?: string;
             file_id?: string;
+            /**
+             * Format: byte
+             * @description Base64 of a torrent file, at most 2 MiB decoded.
+             */
+            torrent?: string;
+            name?: string;
             extraction_code?: string;
         };
         TaskInput: {

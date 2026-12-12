@@ -3,12 +3,13 @@ import { useRef, useState, type FormEvent } from 'react';
 import { Link, useLocation, useNavigate, useSearchParams } from 'react-router';
 import type { components } from '../api/generated';
 import { ApiError, api, type Issue, type Session } from '../api/client';
+import { identifyLink, encodeTorrent, formatBytes } from './transfers';
 import { ErrorMessage, IssueMessage } from '../app/App';
 
 type Engine = components['schemas']['Downloader'];
 type Parameter = components['schemas']['DownloaderParameter'];
 const parameterNames: Record<string,string> = {split:'分片并发数',connections_per_server:'单服务器连接数',min_split_bytes:'最小分片字节数',max_download_bytes_per_second:'下载限速（0 为不限速）',connect_timeout_seconds:'连接超时（秒）',transfer_timeout_seconds:'传输超时（秒）',max_tries:'最大尝试次数',resume:'断点续传'};
-type Task = { id: string; status: string; progress: number; created_at: string; downloader_id?: string; queue_reason?: string; error?: Issue };
+type Task = Omit<components['schemas']['Task'], 'error'> & { error?: Issue };
 type FileItem = components['schemas']['File'];
 const stateNames: Record<string,string> = { queued:'排队',dispatching:'派发中',running:'下载中',reconciling:'待对账',finalizing:'移交中',ready:'已完成',failed:'失败',cancel_requested:'取消中',cancelled:'已取消' };
 const waitingNames: Record<string,string> = {user_quota:'用户配额不足',platform_concurrency:'平台并发已满',user_concurrency:'用户并发已满',ssd_watermark:'SSD 到达水位',ssd_budget:'SSD 暂存预算不足',raid_budget:'RAID 暂存预算不足',raid_unavailable:'下载器未接入 RAID 暂存',persistent_budget:'持久卷预算不足',downloader_capacity:'下载器槽位已满',no_eligible_downloader:'没有可用后端',storage_unavailable:'存储卷不可用'};
@@ -21,25 +22,37 @@ export function Workspace({session}: {session:Session}) {
    <Link to="/tasks">任务</Link><Link to="/files">成品</Link><Link to="/archives">归档</Link>
    {session.user.role==='admin' && <Link to="/admin">管理</Link>}
  </nav>
- {pathname==='/tasks/new' ? <NewTask session={session}/> : pathname.startsWith('/tasks/') ? <TaskDetail key={pathname} session={session} id={pathname.slice(7)}/> : pathname==='/files' ? <Files session={session}/> : pathname.startsWith('/archives') ? <Archives session={session}/> : pathname.startsWith('/admin') ? <Admin session={session}/> : <TaskList/>}
+ {pathname==='/tasks/new' ? <NewTask session={session}/> : pathname.startsWith('/tasks/') ? <TaskDetail key={pathname} session={session} id={pathname.slice(7)}/> : pathname==='/files' ? <Files session={session}/> : pathname.startsWith('/archives') ? <Archives session={session}/> : pathname.startsWith('/admin') ? <Admin session={session}/> : <TaskList session={session}/>}
  </div>;
 }
 
-function NewTask({session}: {session:Session}) {
+function NewTask({session,quick=false}: {session:Session;quick?:boolean}) {
  const navigate=useNavigate();
  const capabilities=useQuery({queryKey:['downloaders'],queryFn:({signal})=>api<{items:Engine[]}>('/api/v1/downloaders',{signal})});
  const [kind,setKind]=useState('url');
  const [engine,setEngine]=useState('');
  const [source,setSource]=useState('');
+ const [torrent,setTorrent]=useState<File>();
+ const [extraction,setExtraction]=useState('');
+ const [created,setCreated]=useState<Task>();
+ const busy=useRef(false);
+ const client=useQueryClient();
  const [settings,setSettings]=useState<Record<string,string>>({});
  const [pending,setPending]=useState(false);
  const [error,setError]=useState<unknown>();
  const previous=useRef({encoded:'',key:''});
  const engines=capabilities.data?.items??[];
- const protocol = kind === 'url' ? /^(https?):/i.exec(source)?.[1].toLowerCase() : kind;
- const validURL = kind !== 'url' || !source || (protocol !== undefined && URL.canParse(source));
- const active = engines.filter(item => item.available && item.source_kinds.includes(kind) && (!protocol || item.protocols.includes(protocol)));
- const selected = engine ? active.filter(item => item.id === engine) : active;
+ function sourceType(value: string, file?:File) {
+   if (file) return {kind:'torrent_file',scheme:'torrent_file'};
+   return kind === 'url' ? identifyLink(value) : {kind,scheme:kind};
+ }
+ function available(type: {kind:string;scheme:string}) {
+   return engines.filter(item => item.available && item.source_kinds.includes(type.kind) && (!type.scheme || item.protocols.includes(type.scheme)));
+ }
+ const type=sourceType(source.trim(),torrent);
+ const validFile = !torrent || (torrent.name.toLowerCase().endsWith('.torrent') && torrent.size>0 && torrent.size<=2*1024*1024);
+ const active = available(type);
+ const selected = engine ? active.filter(item=>item.id===engine) : active;
  const parameters = Array.from(new Map(selected.flatMap(item => item.parameters.map(p => [p.name, p] as const))).values());
  const explicit=Object.entries(settings).filter(([,value])=>value!=='');
  function fits(parameter: Parameter, value: string) {
@@ -51,50 +64,76 @@ function NewTask({session}: {session:Session}) {
   const param=item.parameters.find(p=>p.name===name);
   return param!==undefined&&fits(param,value);
  }));
- async function submit(event:FormEvent<HTMLFormElement>) {
-  event.preventDefault();
-  if (pending || !validURL || eligible.length === 0) return;
-  const values=new FormData(event.currentTarget);
-  const value=values.get('source');
-  const extraction=values.get('code');
-  const field=kind==='baidu_path'?'path':kind==='baidu_file_id'?'file_id':'url';
-  const options=Object.fromEntries(explicit.map(([name,value])=>[name,parameters.find(p=>p.name===name)?.type==='boolean'?value==='true':Number(value)]));
-  const encoded=JSON.stringify({...(explicit.length?{options}:{}),source:{kind,[field]:value,...(kind==='baidu_share'&&extraction?{extraction_code:extraction}:{})},selection:engine?{mode:'manual',downloader_id:engine}:{mode:'smart'}});
-  if(previous.current.encoded!==encoded) previous.current={encoded,key:crypto.randomUUID()};
-  setPending(true);setError(undefined);
-  try {const task=await api<Task>('/api/v1/tasks',{method:'POST',headers:{'X-CSRF-Token':session.csrf,'Idempotency-Key':previous.current.key},body:encoded});navigate(`/tasks/${task.id}`);}
-  catch(problem){setError(problem);}
-  finally{setPending(false);}
+ async function submitValue(value:string, file?:File) {
+  if (busy.current || !validFile || (!value && !file)) return;
+  const link=sourceType(value,file);
+  if(!link.scheme || (quick ? !available(link).length : !eligible.length)) return;
+  const field=link.kind==='baidu_path'?'path':link.kind==='baidu_file_id'?'file_id':'url';
+  const options=Object.fromEntries(explicit.map(([name,text])=>[name,parameters.find(p=>p.name===name)?.type==='boolean'?text==='true':Number(text)]));
+  busy.current=true;setPending(true);setError(undefined);
+  try {
+    const taskSource=file?{kind:'torrent_file',name:file.name,torrent:await encodeTorrent(file)}:{kind:link.kind,[field]:value,...(link.kind==='baidu_share'&&extraction?{extraction_code:extraction}:{})};
+    const encoded=JSON.stringify({...(explicit.length?{options}:{}),source:taskSource,selection:engine?{mode:'manual',downloader_id:engine}:{mode:'smart'}});
+    if(previous.current.encoded!==encoded || created) previous.current={encoded,key:crypto.randomUUID()};
+    const task=await api<Task>('/api/v1/tasks',{method:'POST',headers:{'X-CSRF-Token':session.csrf,'Idempotency-Key':previous.current.key},body:encoded});
+    void client.invalidateQueries({queryKey:['tasks']});
+    if (quick) { setCreated(task);setSource('');setTorrent(undefined); }
+    else navigate(`/tasks/${task.id}`);
+  } catch(problem){setError(problem);}
+  finally{busy.current=false;setPending(false);}
  }
- return <section className="panel"><h1>提交下载</h1>
- <ul aria-label="下载器状态">{engines.map(item=><li key={item.id}>{engineNames[item.id]??item.id} · {item.available?'可用':'暂不可用'}{item.available && item.parameter_mode==='engine_managed'?' · 参数由引擎管理':''}</li>)}</ul>
- {capabilities.isError&&<ErrorMessage error={capabilities.error}/>}
+ function submit(event:FormEvent<HTMLFormElement>) { event.preventDefault();void submitValue(source.trim(),torrent); }
+ return <section className={quick?'composer':'panel wide composer-full'} aria-label="提交下载">{!quick&&<h1>提交下载</h1>}
  <form onSubmit={submit}>
- <label>来源类型<select value={kind} onChange={e=>{setKind(e.target.value);setEngine('');setSource('');setSettings({})}}>{Object.entries(sourceNames).map(([id,label])=><option key={id} value={id}>{label}</option>)}</select></label>
- <label>{sourceNames[kind]}<input name="source" required autoComplete="off" value={source} onChange={e=>setSource(e.target.value)}/></label>
- {kind==='baidu_share'&&<label>提取码<input name="code" autoComplete="off"/></label>}
- <label>下载器<select value={engine} onChange={e=>{setEngine(e.target.value);setSettings({});}}><option value="">智能选择</option>{active.map(item=><option value={item.id} key={item.id}>{engineNames[item.id]??item.id}</option>)}</select></label>
- {!capabilities.isPending && active.length===0 && <p>此类来源暂无可用下载器。</p>}
- {parameters.length>0&&<fieldset><legend>可选下载参数</legend>{parameters.map(p=><label key={p.name}>{parameterNames[p.name]??p.label}
+ {!quick&&<label>来源类型<select value={kind} onChange={e=>{setKind(e.target.value);setEngine('');setSource('');setTorrent(undefined);setSettings({})}}>{Object.entries(sourceNames).map(([id,label])=><option key={id} value={id}>{id==='url'?'自动识别链接':label}</option>)}</select></label>}
+ <div className="compose-row"><label>{quick?'下载链接':sourceNames[kind]}<input name="source" autoComplete="off" placeholder="粘贴下载链接" value={source} disabled={!!torrent} onChange={e=>setSource(e.target.value)} onPaste={e=>{
+  const value=e.clipboardData.getData('text').trim();
+  if(!quick||!value||!sourceType(value).scheme||!available(sourceType(value)).length) return;
+  e.preventDefault();setSource(value);void submitValue(value);
+ }}/></label>
+ <button disabled={pending||!validFile||(!source.trim()&&!torrent)||!type.scheme||eligible.length===0}>{pending?'正在提交…':quick?'开始下载':'提交'}</button></div>
+ <div className="compose-tools"><label>选择 .torrent<input type="file" key={torrent?.name ?? 'input'} accept=".torrent,application/x-bittorrent" onChange={e=>{setTorrent(e.target.files?.[0]);setSource('');setEngine('');setSettings({});}}/></label>{torrent&&<button type="button" className="secondary" onClick={()=>setTorrent(undefined)}>移除种子</button>}{quick&&<Link to="/tasks/new">手选下载器</Link>}</div>
+ {!validFile&&<p role="alert">请选择不超过 2 MiB 的 .torrent 文件。</p>}
+ {kind==='baidu_share'&&<label>提取码<input name="code" autoComplete="off" value={extraction} onChange={e=>setExtraction(e.target.value)}/></label>}
+ {!quick&& <label>下载器<select value={engine} onChange={e=>{setEngine(e.target.value);setSettings({});}}><option value="">智能选择</option>{active.map(item=><option value={item.id} key={item.id}>{engineNames[item.id]??item.id}</option>)}</select></label>}
+ {!capabilities.isPending && active.length===0 && (source || torrent || kind!=='url') && <p>此类来源暂无可用下载器。</p>}
+ {!quick&&parameters.length>0&&<fieldset><legend>可选下载参数</legend>{parameters.map(p=><label key={p.name}>{parameterNames[p.name]??p.label}
    {p.type==='boolean'?<select value={settings[p.name]??''} onChange={e=>setSettings({...settings,[p.name]:e.target.value})}><option value="">使用引擎默认</option><option value="true">启用</option><option value="false">关闭</option></select>:<input type="number" step="1" min={p.minimum} max={p.maximum} value={settings[p.name]??''} placeholder="使用引擎默认" onChange={e=>setSettings({...settings,[p.name]:e.target.value})}/>}
  </label>)}</fieldset>}
  {explicit.length>0&&eligible.length===0&&<p role="alert">当前协议与参数组合没有可用下载器。</p>}
  {!engine&&explicit.length>0&&eligible.length>0&&<p>符合参数的下载器：{eligible.map(item=>engineNames[item.id]??item.id).join('、')}</p>}
- {!validURL&&<p role="alert">请输入 HTTP 或 HTTPS 下载地址。</p>}
- <button disabled={pending||!validURL||eligible.length===0}>提交</button>
- </form>{error!=null&&<ErrorMessage error={error}/>}</section>;
+ </form>
+ <ul className="engine-strip" aria-label="下载器状态">{engines.map(item=><li key={item.id}>{engineNames[item.id]??item.id} · {item.available?'可用':'暂不可用'}</li>)}</ul>
+ {capabilities.isError&&<ErrorMessage error={capabilities.error}/>} {error!=null&&<ErrorMessage error={error}/>}
+ {created&&<p role="status">任务已建立 · <Link to={`/tasks/${created.id}`}>查看进度</Link></p>}</section>;
 }
 
-function TaskList(){
+function TaskMeter({task}: {task:Task}) {
+ return <div className="task-meter"><div className="meter-line"><progress aria-label="下载进度" value={task.progress} max="100"/><strong>{Number(task.progress.toFixed(1))}%</strong></div>
+ <div className="task-facts"><span>{formatBytes(task.received_bytes)}{task.total_bytes&&` / ${formatBytes(task.total_bytes)}`}{task.downloader_id==='xunlei'&&task.status!=='ready'&&task.total_bytes&&task.received_bytes&&'（估算）'}</span>
+ {task.status==='running'&&<span>实时速率 {task.speed_bps!=null?`${formatBytes(task.speed_bps)}/s`:'未提供'}</span>}
+ {task.status==='ready'&&<span>平均速率 {task.average_bps!=null?`${formatBytes(task.average_bps)}/s`:'未提供'}</span>}</div></div>;
+}
+
+function taskState(t:Task) {
+ return t.status==='running' && ['PHASE_TYPE_PAUSED','paused'].includes(t.native_state??'')?'已暂停':stateNames[t.status]??t.status;
+}
+
+function TaskList({session}: {session:Session}){
  const [cursor,setCursor]=useState('');
  const [status,setStatus]=useState('');
- const query=useQuery({queryKey:['tasks',cursor,status],queryFn:({signal})=>api<{items:Task[];next_cursor:string}>(`/api/v1/tasks?${new URLSearchParams({cursor,status})}`,{signal}),refetchInterval:5000});
- return <section className="panel wide"><h1>下载任务</h1><Link className="button" to="/tasks/new">提交下载</Link>
- <label>状态<select value={status} onChange={e=>{setStatus(e.target.value);setCursor('')}}><option value="">全部</option>{Object.entries(stateNames).map(([id,label])=><option key={id} value={id}>{label}</option>)}</select></label>
+ const query=useQuery({queryKey:['tasks',cursor,status],queryFn:({signal})=>api<{items:Task[];next_cursor:string}>(`/api/v1/tasks?${new URLSearchParams({cursor,status})}`,{signal}),refetchInterval:2000});
+ return <><section className="download-hero"><div className="list-heading"><h1>下载任务</h1><Link className="button secondary" to="/tasks/new">提交下载</Link></div><NewTask session={session} quick/></section>
+ <section className="panel wide"><div className="list-heading"><h2>任务列表</h2>
+ <label>状态<select value={status} onChange={e=>{setStatus(e.target.value);setCursor('')}}><option value="">全部</option>{Object.entries(stateNames).map(([id,label])=><option key={id} value={id}>{label}</option>)}</select></label></div>
  {query.isPending&&<p>正在读取任务…</p>}{query.isError&&<ErrorMessage error={query.error}/>}
  {query.data?.items.length===0&&<p>暂无任务。</p>}
- <ul>{query.data?.items.map(t=><li key={t.id}><Link to={`/tasks/${t.id}`}>{t.id.slice(0,8)}</Link> · {stateNames[t.status]??t.status} · {t.progress}% {t.queue_reason&&`· ${waitingNames[t.queue_reason]??t.queue_reason}`} · {new Date(t.created_at).toLocaleString()}</li>)}</ul>
- {cursor&&<button onClick={()=>setCursor('')}>返回第一页</button>}{query.data?.next_cursor&&<button onClick={()=>setCursor(query.data.next_cursor)}>下一页</button>}</section>;
+ <ul className="task-cards">{query.data?.items.map(t=><li key={t.id}>
+ <div className="task-top"><Link to={`/tasks/${t.id}`}>{t.title||t.id.slice(0,8)}</Link><span className={`task-state state-${t.status}`}>{taskState(t)}</span></div>
+ <p className="task-meta">{t.downloader_id?(engineNames[t.downloader_id]??t.downloader_id):'待派发'} · {new Date(t.created_at).toLocaleString()}</p>
+ <TaskMeter task={t}/>{t.queue_reason&&<p className="task-meta">{waitingNames[t.queue_reason]??t.queue_reason}</p>}{t.error&&<IssueMessage issue={t.error}/>}
+ </li>)}</ul>
+ {cursor&&<button className="secondary" onClick={()=>setCursor('')}>返回第一页</button>}{query.data?.next_cursor&&<button className="secondary" onClick={()=>setCursor(query.data.next_cursor)}>下一页</button>}</section></>;
 }
 
 function TaskDetail({session,id}:{session:Session;id:string}){
@@ -113,7 +152,8 @@ function TaskDetail({session,id}:{session:Session;id:string}){
  }
  const t=task.data;
  return <section className="panel"><h1>任务详情</h1>{task.isPending&&<p>正在读取任务…</p>}{task.isError&&<ErrorMessage error={task.error}/>}
- {t&&<><p>{stateNames[t.status]??t.status} · {engineNames[t.downloader_id??'']??t.downloader_id}</p><progress aria-label="下载进度" value={t.progress} max="100"/>
+ {t&&<><h2 className="file-title">{t.title||t.id}</h2><p>{taskState(t)} · {engineNames[t.downloader_id??'']??t.downloader_id}</p><TaskMeter task={t}/>
+ {t.native_state&&<p className="task-meta">原生状态 {t.native_state}</p>}
  {t.queue_reason&&<p>{waitingNames[t.queue_reason]??t.queue_reason}</p>}
  {t.error&&<IssueMessage issue={t.error}/>}
  {t.status==='ready'?<p><Link to={`/files?task_id=${encodeURIComponent(id)}`}>查看成品</Link></p>:['cancelled','failed'].includes(t.status)?<button disabled={busy} onClick={()=>void mutate('retry')}>重试</button>:<button disabled={busy||t.status==='cancel_requested'} onClick={()=>void mutate('cancel')}>取消</button>}</>}

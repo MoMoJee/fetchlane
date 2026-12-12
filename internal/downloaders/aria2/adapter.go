@@ -42,6 +42,7 @@ func Capability() downloaders.Capability {
 	}
 	capability := downloaders.URLCapability()
 	capability.ParameterMode = "configurable"
+	capability.Protocols = append(capability.Protocols, "ftp", "sftp", "magnet", "torrent_url", "torrent_file")
 	capability.Parameters = []downloaders.Parameter{
 		integer("split", "Concurrent splits", "connections", "split", 1, 16),
 		integer("connections_per_server", "Connections per server", "connections", "max-connection-per-server", 1, 16),
@@ -56,14 +57,17 @@ func Capability() downloaders.Capability {
 }
 
 type item struct {
-	GID       string          `json:"gid"`
-	Status    string          `json:"status"`
-	Completed string          `json:"completedLength"`
-	Total     string          `json:"totalLength"`
-	ErrorCode json.RawMessage `json:"errorCode"`
-	ErrorText string          `json:"errorMessage"`
-	Directory string          `json:"dir"`
-	Files     []struct {
+	Speed      string          `json:"downloadSpeed"`
+	FollowedBy []string        `json:"followedBy"`
+	Following  string          `json:"following"`
+	GID        string          `json:"gid"`
+	Status     string          `json:"status"`
+	Completed  string          `json:"completedLength"`
+	Total      string          `json:"totalLength"`
+	ErrorCode  json.RawMessage `json:"errorCode"`
+	ErrorText  string          `json:"errorMessage"`
+	Directory  string          `json:"dir"`
+	Files      []struct {
 		Path     string `json:"path"`
 		Length   string `json:"length"`
 		Selected string `json:"selected"`
@@ -118,13 +122,35 @@ func (a Adapter) Submit(ctx context.Context, attempt downloaders.Attempt) (downl
 	}
 	opts["gid"], opts["dir"] = gid, path.Join(a.root, attempt.Folder)
 	opts["allow-overwrite"], opts["auto-file-renaming"] = "false", "false"
+	opts["seed-time"], opts["follow-torrent"], opts["follow-metalink"] = "0", "false", "false"
+	method, args := "addUri", []any{[]string{attempt.Source.URL}, opts}
+	if attempt.Source.Kind == "torrent_file" || attempt.Source.Kind == "torrent_url" {
+		data, err := torrentData(ctx, attempt.Source)
+		if err != nil {
+			return downloaders.Observation{}, &downloaders.Unsubmitted{Err: err}
+		}
+		method, args = "addTorrent", []any{data, []string{}, opts}
+	}
 	if attempt.BeforeSubmit != nil {
 		if err := attempt.BeforeSubmit(ctx); err != nil {
 			return downloaders.Observation{}, &downloaders.Unsubmitted{Err: err}
 		}
 	}
-	err = a.call(ctx, "addUri", []any{[]string{attempt.Source.URL}, opts}, &actual)
+	err = a.call(ctx, method, args, &actual)
 	if err != nil {
+		var rejection *httpapi.Problem
+		var nativeCode json.RawMessage
+		if errors.As(err, &rejection) {
+			nativeCode, _ = rejection.Code.(json.RawMessage)
+		}
+		if len(nativeCode) > 0 {
+			// A native rejection plus an explicit missing GID establishes that
+			// this attempt was not accepted, while transport errors remain ambiguous.
+			_, statusErr := a.status(ctx, gid)
+			if errors.Is(statusErr, downloaders.ErrJobMissing) {
+				return downloaders.Observation{}, &downloaders.Unsubmitted{Err: err, Cleanup: true}
+			}
+		}
 		return downloaders.Observation{}, err
 	}
 	if actual != gid {
@@ -133,14 +159,48 @@ func (a Adapter) Submit(ctx context.Context, attempt downloaders.Attempt) (downl
 	return downloaders.Observation{JobID: gid, Phase: "running"}, nil
 }
 
+// A magnet metadata job can point at the payload GID. Keep the original job ID in
+// FetchLane and accept only a uniquely linked child reported by the same daemon.
+func (a Adapter) status(ctx context.Context, id string) (item, error) {
+	var parent item
+	if err := a.call(ctx, "tellStatus", []any{id}, &parent); err != nil {
+		var problem *httpapi.Problem
+		if errors.As(err, &problem) && problem.Source == "aria2" && strings.Contains(problem.RawMessage, "GID "+id+" is not found") {
+			return item{}, errors.Join(downloaders.ErrJobMissing, err)
+		}
+		return item{}, err
+	}
+	if parent.GID != id {
+		return item{}, httpapi.NewProblem(502, "aria2_job_identity", "aria2 returned a different job")
+	}
+	if len(parent.FollowedBy) == 0 {
+		return parent, nil
+	}
+	if len(parent.FollowedBy) != 1 || parent.FollowedBy[0] == id {
+		return item{}, httpapi.NewProblem(502, "aria2_job_identity", "aria2 reported an ambiguous child job")
+	}
+	var payload item
+	if err := a.call(ctx, "tellStatus", []any{parent.FollowedBy[0]}, &payload); err != nil {
+		return item{}, err
+	}
+	if payload.GID != parent.FollowedBy[0] || payload.Following != id {
+		return item{}, httpapi.NewProblem(502, "aria2_job_identity", "aria2 child job does not match the parent")
+	}
+	return payload, nil
+}
+
 func (a Adapter) Query(ctx context.Context, id string) (downloaders.Observation, error) {
-	var n item
-	if err := a.call(ctx, "tellStatus", []any{id}, &n); err != nil {
+	n, err := a.status(ctx, id)
+	if err != nil {
 		return downloaders.Observation{}, err
 	}
 	done, _ := strconv.ParseInt(n.Completed, 10, 64)
 	total, _ := strconv.ParseInt(n.Total, 10, 64)
-	out := downloaders.Observation{JobID: n.GID, Bytes: done, Total: total, Phase: "running"}
+	out := downloaders.Observation{JobID: id, Bytes: done, Total: total, Phase: "running", NativeState: n.Status}
+	if speed, err := strconv.ParseInt(n.Speed, 10, 64); err == nil && speed >= 0 {
+		out.Speed = &speed
+		out.SpeedSource = "aria2_rpc"
+	}
 	if total > 0 {
 		out.Progress = min(100, 100*float64(done)/float64(total))
 	}
@@ -161,7 +221,11 @@ func (a Adapter) Query(ctx context.Context, id string) (downloaders.Observation,
 }
 
 func (a Adapter) Cancel(ctx context.Context, id string) error {
-	return a.call(ctx, "remove", []any{id}, nil)
+	status, err := a.status(ctx, id)
+	if err != nil {
+		return err
+	}
+	return a.call(ctx, "remove", []any{status.GID}, nil)
 }
 func (a Adapter) Reconcile(ctx context.Context, attempt downloaders.Attempt) (downloaders.Observation, error) {
 	if len(attempt.ID) != 32 {
@@ -171,12 +235,12 @@ func (a Adapter) Reconcile(ctx context.Context, attempt downloaders.Attempt) (do
 }
 
 func (a Adapter) Outputs(ctx context.Context, attempt downloaders.Attempt, id string) ([]downloaders.Output, error) {
-	var row item
-	if err := a.call(ctx, "tellStatus", []any{id}, &row); err != nil {
+	row, err := a.status(ctx, id)
+	if err != nil {
 		return nil, err
 	}
 	prefix := path.Join(a.root, attempt.Folder) + "/"
-	if row.Status != "complete" || row.GID != id {
+	if row.Status != "complete" {
 		return nil, errors.New("aria2 job not complete")
 	}
 	var out []downloaders.Output
@@ -185,7 +249,7 @@ func (a Adapter) Outputs(ctx context.Context, attempt downloaders.Attempt, id st
 			continue
 		}
 		name, ok := strings.CutPrefix(path.Clean(f.Path), prefix)
-		if !ok || name == "" || strings.ContainsAny(name, "/\\") {
+		if !ok || name == "" || strings.Contains(name, "\\") {
 			return nil, fmt.Errorf("aria2 output outside attempt directory")
 		}
 		size, err := strconv.ParseInt(f.Length, 10, 64)

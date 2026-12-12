@@ -56,10 +56,14 @@ func RequestID() string {
 }
 
 func ReadJSON(w http.ResponseWriter, r *http.Request, value any) error {
+	return ReadJSONLimit(w, r, value, 1<<20)
+}
+
+func ReadJSONLimit(w http.ResponseWriter, r *http.Request, value any, limit int64) error {
 	if mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type")); err != nil || mediaType != "application/json" {
 		return NewProblem(415, "content_type", "Expected JSON body")
 	}
-	body := http.MaxBytesReader(w, r.Body, 1<<20)
+	body := http.MaxBytesReader(w, r.Body, limit)
 	dec := json.NewDecoder(body)
 	dec.DisallowUnknownFields()
 	if err := dec.Decode(value); err != nil {

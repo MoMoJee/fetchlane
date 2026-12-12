@@ -34,3 +34,13 @@
 - 百度官方 Go SDK 提供目录级 OAuth、文件列举、元信息与下载调用。FAQ 的 `dir` 用来限定查询路径，最终访问范围仍须验证授权结果及应用侧约束。实施时验证授权回调、凭据有效期及失效后的重新授权，在受控环境检查授权目录、转存、容量和权益。 [百度网盘 Go SDK](https://github.com/baidu-netdisk/baidu-drive-sdk-go) · [开放平台指定目录说明](https://help.baidu.com/question?class=0&id=1002139&prod_id=257)
 - 开放平台 FAQ 将分享接口限定在开放平台创建与获授权的链接，并注明企业开发者限制。百度官方工具文档给出无码分享、内嵌提取码或单独提供提取码、指定转存目录、等待异步转存再下载的流程。FetchLane 尝试处理两类分享，验收按真实账号权限记录每类结果。 [开放平台分享限制](https://help.baidu.com/question?class=0&id=1002133&prod_id=257) · [百度 CLI 下载与转存文档](https://github.com/baidu-netdisk/bdpan-storage/blob/main/skills/baidu-drive/reference/bdpan-commands.md#download---下载文件)
 - 开放平台支持 HTTP Range，客户端负责组装。百度对超过 50 MiB 的下载有 User-Agent 要求，验收使用符合要求的原生客户端标识。百度 FAQ 说明超级会员不受该下载限速策略约束，实际速度仍按账号和链路采样。 [Range 说明](https://help.baidu.com/question?class=0&id=1002150&prod_id=257) · [User-Agent 说明](https://help.baidu.com/question?class=0&id=1002117&prod_id=257) · [会员限速说明](https://help.baidu.com/question?class=0&id=1002116&prod_id=257)
+
+## RC9 多协议接入
+
+| 后端 | 应用声明及传输 |
+|---|---|
+| 原版迅雷 | HTTP、HTTPS、FTP、迅雷链接、电驴和磁力走同一面板资源解析及原生任务提交。按返回的文件数量提交选择范围，保留原生任务状态和 `speed`。原版实机已验证上述资源解析和磁力开传。逐协议正式交付与多文件首次复验继续登记。 |
+| aria2 | HTTP、HTTPS、FTP、SFTP 和磁力调用 `addUri`。上传的 `.torrent` 与 HTTP(S) 种子链接读取为有界元数据，再用 `addTorrent` 提交，磁力以原生父子 GID 关联跟踪。具体部署要求 aria2 编译启用相应协议。 |
+| 百度网盘 | 正式入口继续暂不可用。 |
+
+链接依据协议、语法、用户授权和已声明的引擎能力选择。旧 `sources.allowed_hosts` 字段仍可读取。Metalink 和迅雷云盘由单独的任务生命周期验证后再声明。aria2 参数见 [官方 RPC 手册](https://aria2.github.io/manual/en/html/aria2c.html#rpc-interface)。

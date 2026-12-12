@@ -255,8 +255,8 @@ func TestE10SourceSizeRequiresDirectIdentityHEAD(t *testing.T) {
 	if followed {
 		t.Fatal("followed a HEAD redirect")
 	}
-	probe := PublicSourceSize([]string{"127.0.0.1"})
-	if got := probe(context.Background(), downloaders.Source{Kind: "url", URL: server.URL + "/plain"}); got != 0 {
-		t.Fatal("public probe accepted a loopback origin", got)
+	probe := HTTPSourceSize()
+	if got := probe(context.Background(), downloaders.Source{Kind: "url", URL: server.URL + "/plain"}); got != 1234 {
+		t.Fatal("size probe rejected the source", got)
 	}
 }

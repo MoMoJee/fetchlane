@@ -132,3 +132,25 @@ test('E17 renders the full native errno and raw text as text', async ({ page }) 
   await expect(issue).toContainText('<b>native error</b>');
   await expect(issue.locator('b')).toHaveCount(0);
 });
+
+test('E05 desktop and mobile paste creates a task without a second action', async ({ page }) => {
+  await loginFromFixtureIP(page, '192.0.2.13');
+  await page.setViewportSize({ width: 360, height: 800 });
+  await page.goto('/login');
+  await page.getByLabel('本地账号').fill('fixture-user');
+  await page.getByLabel('密码').fill('fixture-user-password');
+  await page.getByRole('button', { name: '使用本地账号登录' }).click();
+  await expect(page.getByText('测试下载器 · 可用')).toBeVisible();
+  await page.getByLabel('下载链接', {exact:true}).evaluate((input, browser) => {
+    const event = new Event('paste', {bubbles:true,cancelable:true});
+    Object.defineProperty(event, 'clipboardData', {value:{getData:() => `https://fetchlane-fixture.invalid/${browser}/paste.bin`}});
+    input.dispatchEvent(event);
+  }, test.info().project.name);
+  await expect(page.getByRole('link', {name:'查看进度'})).toBeVisible();
+  await expect(page.getByRole('link', {name:'paste.bin'}).first()).toBeVisible();
+  for (const width of [360, 1280]) {
+    await page.setViewportSize({width, height:800});
+    expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
+    await expect(page.getByRole('heading', {name:'下载任务'})).toBeVisible();
+  }
+});

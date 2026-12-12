@@ -3,7 +3,6 @@ package downloaders
 import (
 	"encoding/json"
 	"fmt"
-	"net/url"
 	"slices"
 	"strconv"
 	"strings"
@@ -32,11 +31,8 @@ func URLCapability() Capability {
 func (c Capability) Accepts(source Source) bool {
 	protocol := source.Kind
 	if source.Kind == "url" {
-		parsed, err := url.Parse(source.URL)
-		if err != nil {
-			return false
-		}
-		protocol = strings.ToLower(parsed.Scheme)
+		scheme, _, _ := strings.Cut(source.URL, ":")
+		protocol = strings.ToLower(scheme)
 	}
 	return slices.Contains(c.Protocols, protocol)
 }

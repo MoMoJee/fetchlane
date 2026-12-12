@@ -6,6 +6,8 @@ import (
 	"errors"
 )
 
+const MaxTorrentBytes = 2 << 20
+
 var ErrJobMissing = errors.New("backend job missing")
 
 type Source struct {
@@ -14,6 +16,8 @@ type Source struct {
 	Path           string `json:"path,omitempty"`
 	FileID         string `json:"file_id,omitempty"`
 	ExtractionCode string `json:"extraction_code,omitempty"`
+	Torrent        string `json:"torrent,omitempty"`
+	Name           string `json:"name,omitempty"`
 }
 
 type Attempt struct {
@@ -28,11 +32,14 @@ type Attempt struct {
 }
 
 type Observation struct {
-	JobID    string
-	Phase    string
-	Progress float64
-	Bytes    int64
-	Total    int64
+	JobID       string
+	Phase       string
+	Progress    float64
+	Bytes       int64
+	Total       int64
+	Speed       *int64
+	SpeedSource string
+	NativeState string
 }
 
 type Output struct {

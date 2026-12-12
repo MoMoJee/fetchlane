@@ -9,6 +9,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"path"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -80,6 +81,18 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 		return err
 	}
 	defer source.Close()
+	base, err := source.Lstat(w.attempt)
+	if err != nil || !base.IsDir() {
+		if err != nil {
+			return err
+		}
+		return errors.New("attempt directory is not a regular directory")
+	}
+	attemptRoot, err := source.OpenRoot(w.attempt)
+	if err != nil {
+		return err
+	}
+	defer attemptRoot.Close()
 	target, err := os.OpenRoot(s.Persistent)
 	if err != nil {
 		return err
@@ -96,16 +109,16 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 	}
 	ready := make([]readyFile, 0, len(outputs))
 	for _, out := range outputs {
-		rel, err := filepath.Localize(out.RelativePath)
-		if err != nil || filepath.Dir(rel) != w.attempt {
+		name, inside := strings.CutPrefix(out.RelativePath, w.attempt+"/")
+		localName, err := filepath.Localize(name)
+		if !inside || err != nil || name == "." || path.Clean(name) != name || strings.Contains(name, "\\") {
 			return errors.New("output outside the attempt directory")
 		}
-		name := filepath.Base(rel)
 		if seen[name] || strings.HasSuffix(name, ".fetchlane-part") {
 			return errors.New("duplicate or reserved output name")
 		}
 		seen[name] = true
-		info, err := source.Lstat(rel)
+		info, err := attemptRoot.Lstat(localName)
 		if err != nil {
 			return err
 		}
@@ -113,7 +126,7 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 			return errors.New("output is incomplete or unsupported")
 		}
 		total += info.Size()
-		ready = append(ready, readyFile{name: name, rel: rel, size: info.Size()})
+		ready = append(ready, readyFile{name: name, rel: filepath.Join(w.attempt, localName), size: info.Size()})
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -132,7 +145,11 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 			return err
 		}
 		f := &ready[i]
-		digest, err := publishFile(source, target, f.rel, f.size)
+		if err := target.MkdirAll(filepath.Dir(f.rel), 0700); err != nil {
+			return s.recordDiagnostic(ctx, w, err)
+		}
+		localName, _ := filepath.Localize(f.name)
+		digest, err := copyPublishedFile(attemptRoot, target, localName, f.rel, f.size)
 		if err != nil {
 			return s.recordDiagnostic(ctx, w, err)
 		}
@@ -167,7 +184,11 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 }
 
 func publishFile(source, target *os.Root, rel string, expected int64) (string, error) {
-	in, err := source.Open(rel)
+	return copyPublishedFile(source, target, rel, rel, expected)
+}
+
+func copyPublishedFile(source, target *os.Root, sourcePath, rel string, expected int64) (string, error) {
+	in, err := source.Open(sourcePath)
 	if err != nil {
 		return "", err
 	}

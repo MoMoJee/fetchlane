@@ -15,7 +15,7 @@ function renderPage(path: string) {
 test('E02 displays the server build on the login route', async () => {
   vi.stubGlobal('fetch', vi.fn(async () => new Response(JSON.stringify({ version: 'fixture', commit: 'test' }))));
   renderPage('/login');
-  expect(screen.getByRole('heading', { name: '登录 FetchLane' })).toBeTruthy();
+  expect(screen.getByRole('heading', { name: '登录荟下载' })).toBeTruthy();
   expect(await screen.findByText('版本 fixture')).toBeTruthy();
 });
 

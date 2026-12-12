@@ -170,7 +170,16 @@ func readResource(raw []byte) (Resource, error) {
 					break
 				}
 				if len(r.FileSize) == 0 {
+					r.FileSize = r.Meta.FileSize
+				}
+				if len(r.FileSize) == 0 {
 					r.FileSize = json.RawMessage(`"0"`)
+				}
+				if r.FileID == "" {
+					r.FileID = r.ID
+				}
+				if r.MIMEType == "" {
+					r.MIMEType = r.Meta.MIMEType
 				}
 				if len(r.TotalFileCount) == 0 {
 					r.TotalFileCount = r.FileCount
@@ -179,7 +188,12 @@ func readResource(raw []byte) (Resource, error) {
 					}
 				}
 				if len(r.SubFileIndex) == 0 {
-					r.SubFileIndex = json.RawMessage(`"--1,"`)
+					count, _ := strconv.Atoi(nativeDecimal(r.TotalFileCount, "1"))
+					if count <= 1 {
+						r.SubFileIndex = json.RawMessage(`"--1,"`)
+					} else {
+						r.SubFileIndex, _ = json.Marshal("0-" + strconv.Itoa(count-1))
+					}
 				}
 				return r, nil
 			}
@@ -189,9 +203,9 @@ func readResource(raw []byte) (Resource, error) {
 }
 
 func observation(task Task) downloaders.Observation {
-	o := downloaders.Observation{JobID: task.ID, Phase: "unknown", Total: int64(task.Size)}
+	o := downloaders.Observation{JobID: task.ID, Phase: "unknown", NativeState: task.Phase, Total: int64(task.Size)}
 	switch task.Phase {
-	case "PHASE_TYPE_PENDING", "PHASE_TYPE_RUNNING", "PHASE_TYPE_DOWNLOADING":
+	case "PHASE_TYPE_PENDING", "PHASE_TYPE_RUNNING", "PHASE_TYPE_DOWNLOADING", "PHASE_TYPE_PAUSED":
 		o.Phase = "running"
 	case "PHASE_TYPE_COMPLETE", "PHASE_TYPE_COMPLETED":
 		o.Phase = "complete"
@@ -203,6 +217,10 @@ func observation(task Task) downloaders.Observation {
 	text := strings.Trim(string(task.Progress), `"%`)
 	if progress, err := strconv.ParseFloat(text, 64); err == nil && !math.IsNaN(progress) && progress >= 0 && progress <= 100 {
 		o.Progress = progress
+	}
+	if speed, err := strconv.ParseInt(nativeDecimal(task.Params["speed"], ""), 10, 64); err == nil && speed >= 0 {
+		o.Speed = &speed
+		o.SpeedSource = "xunlei_native"
 	}
 	if o.Phase == "complete" {
 		o.Progress = 100
@@ -232,6 +250,9 @@ func (a Adapter) jobObservation(native Task) (downloaders.Observation, error) {
 		if json.Unmarshal(native.Params[field], &message) == nil && message != "" {
 			break
 		}
+	}
+	if message == "" {
+		message = native.Message
 	}
 	a.Client.mu.Lock()
 	token := a.Client.auth
@@ -292,21 +313,46 @@ func (a Adapter) Outputs(ctx context.Context, attempt downloaders.Attempt, id st
 	if err != nil {
 		return nil, err
 	}
-	entries, err := a.Client.Files(ctx, folder.ID, "")
-	if err != nil {
-		return nil, err
-	}
 	var outputs []downloaders.Output
 	prefix := path.Join(a.RemoteRoot, attempt.Folder) + "/"
-	for _, e := range entries {
-		if e.Params.TaskID != id {
-			continue
+	type directory struct {
+		id    string
+		owned bool
+	}
+	queue := []directory{{id: folder.ID}}
+	visited := map[string]bool{}
+	for len(queue) > 0 {
+		current := queue[0]
+		queue = queue[1:]
+		if visited[current.id] || len(visited) >= 4096 {
+			return nil, httpapi.NewProblem(502, "xunlei_output_tree", "Unexpected Xunlei output directory tree")
 		}
-		name, ok := strings.CutPrefix(path.Clean(e.Params.RealPath), prefix)
-		if !ok || name == "" || strings.ContainsAny(name, "/\\") {
-			return nil, httpapi.NewProblem(502, "xunlei_output_boundary", "Output is outside the attempt folder")
+		visited[current.id] = true
+		entries, err := a.Client.Files(ctx, current.id, "")
+		if err != nil {
+			return nil, err
 		}
-		outputs = append(outputs, downloaders.Output{RelativePath: path.Join(attempt.Folder, name), Size: int64(e.Size)})
+		for _, e := range entries {
+			if e.Params.TaskID != "" && e.Params.TaskID != id {
+				continue
+			}
+			owned := current.owned || e.Params.TaskID == id
+			if !owned && e.Kind != "drive#folder" {
+				continue
+			}
+			name, ok := strings.CutPrefix(path.Clean(e.Params.RealPath), prefix)
+			if !ok || name == "" || strings.Contains(name, "\\") {
+				return nil, httpapi.NewProblem(502, "xunlei_output_boundary", "Output is outside the attempt folder")
+			}
+			if e.Kind == "drive#folder" {
+				if e.ID == "" {
+					return nil, httpapi.NewProblem(502, "xunlei_output_tree", "Output directory has no ID")
+				}
+				queue = append(queue, directory{e.ID, owned})
+				continue
+			}
+			outputs = append(outputs, downloaders.Output{RelativePath: path.Join(attempt.Folder, name), Size: int64(e.Size)})
+		}
 	}
 	if len(outputs) == 0 {
 		return nil, httpapi.NewProblem(502, "xunlei_output_missing", "No output identified for the completed task")
