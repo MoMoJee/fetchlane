@@ -65,3 +65,5 @@ E14 同步修正整机线程和 FetchLane 进程线程的来源与页面位置�
 通过 E09/E10/E12 定向测试、Windows Go 集成测试与 vet、Linux Go 竞态测试、本地 React 构建与单测、Chromium 和 Firefox 10 个端到端用例。正式 SSD 映射、物理配额、真实调度复跑、组织 OIDC、正式 DNS 与完整恢复签收待现场执行。独立 RAID 自动回退待实现，百度真实授权按批准延后。
 
 跨检出升级复现旧迁移 SQL 因 LF 与 CRLF 产生的校验差异。固定迁移源文件为 LF，兼容旧库已有的 CRLF 校验值，保留内容完整性检查。
+
+冻结应用提交 `981bbe330621a9fe97d058c74309b14c40e14eb2`。以 RC4 独立构建建库并备份，用 RC5 应用 `0009` 两次且沿用原账号，再以 RC4 通过迁移前的隔离恢复库验证旧版本回退路径。产物校验值与现场项记录于 [候选验收清单](../plan/first-release/candidate-acceptance.md)。
