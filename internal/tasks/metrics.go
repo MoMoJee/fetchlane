@@ -102,13 +102,38 @@ func (s Service) readMetrics() (time.Time, map[string]any, map[string]map[string
 	if interval <= 0 {
 		interval = 5 * time.Second
 	}
-	if host == nil {
-		host = map[string]any{"status": "missing"}
-	} else if time.Since(s.metrics.time) > interval*3 {
-		host["status"] = "stale"
-		for _, value := range engines {
-			value["status"] = "stale"
-		}
+	expired := !s.metrics.time.IsZero() && time.Since(s.metrics.time) > interval*3
+	host = metricView(host, s.metrics.time, expired, []string{"cpu_percent", "process_count", "process_threads", "MemTotal_kib", "MemAvailable_kib", "receive_bytes_per_second", "send_bytes_per_second"})
+	for _, engine := range s.Engines {
+		engines[engine.ID] = metricView(engines[engine.ID], s.metrics.time, expired, []string{"cpu_cores", "memory_bytes", "pids", "receive_bytes_per_second", "send_bytes_per_second"})
 	}
 	return s.metrics.time, host, engines
+}
+
+func metricView(data map[string]any, sampled time.Time, stale bool, fields []string) map[string]any {
+	if data == nil {
+		data = map[string]any{}
+	}
+	status := "missing"
+	fieldStatus := map[string]string{}
+	for _, field := range fields {
+		value, present := data[field]
+		state := "missing"
+		if present && value != nil {
+			state = "available"
+			if stale {
+				state = "stale"
+			}
+			status = state
+		} else {
+			data[field] = nil
+		}
+		fieldStatus[field] = state
+	}
+	data["status"] = status
+	data["field_status"] = fieldStatus
+	if !sampled.IsZero() {
+		data["sampled_at"] = sampled
+	}
+	return data
 }

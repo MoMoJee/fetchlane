@@ -1,12 +1,15 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRef, useState, type FormEvent } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router';
+import type { components } from '../api/generated';
 import { api, type Session } from '../api/client';
 import { ErrorMessage } from '../app/App';
 
-type Engine = { id: string; available: boolean; slots: number; source_kinds: string[] };
+type Engine = components['schemas']['Downloader'];
+type Parameter = components['schemas']['DownloaderParameter'];
+const parameterNames: Record<string,string> = {split:'分片并发数',connections_per_server:'单服务器连接数',min_split_bytes:'最小分片字节数',max_download_bytes_per_second:'下载限速（0 为不限速）',connect_timeout_seconds:'连接超时（秒）',transfer_timeout_seconds:'传输超时（秒）',max_tries:'最大尝试次数',resume:'断点续传'};
 type Task = { id: string; status: string; progress: number; created_at: string; downloader_id?: string; queue_reason?: string; error?: { code?: unknown; raw_message?: string; http_status?: unknown; errno?: unknown } };
-type FileItem = { id: string; task_id: string; name: string; bytes: string; sha256: string };
+type FileItem = components['schemas']['File'];
 const stateNames: Record<string,string> = { queued:'排队',dispatching:'派发中',running:'下载中',reconciling:'待对账',finalizing:'移交中',ready:'已完成',failed:'失败',cancel_requested:'取消中',cancelled:'已取消' };
 const waitingNames: Record<string,string> = {user_quota:'用户配额不足',platform_concurrency:'平台并发已满',user_concurrency:'用户并发已满',ssd_watermark:'SSD 到达水位',ssd_budget:'暂存预算不足',persistent_budget:'持久卷预算不足',downloader_capacity:'下载器槽位已满',no_eligible_downloader:'没有可用后端',storage_unavailable:'存储卷不可用'};
 const sourceNames: Record<string,string> = { url:'URL',baidu_path:'百度网盘路径',baidu_file_id:'百度网盘文件 ID',baidu_share:'百度分享链接' };
@@ -27,19 +30,36 @@ function NewTask({session}: {session:Session}) {
  const capabilities=useQuery({queryKey:['downloaders'],queryFn:({signal})=>api<{items:Engine[]}>('/api/v1/downloaders',{signal})});
  const [kind,setKind]=useState('url');
  const [engine,setEngine]=useState('');
+ const [source,setSource]=useState('');
+ const [settings,setSettings]=useState<Record<string,string>>({});
  const [pending,setPending]=useState(false);
  const [error,setError]=useState<unknown>();
  const previous=useRef({encoded:'',key:''});
  const engines=capabilities.data?.items??[];
- const active=engines.filter(item=>item.available && item.source_kinds.includes(kind));
+ const protocol = kind === 'url' ? /^(https?):/i.exec(source)?.[1].toLowerCase() : kind;
+ const validURL = kind !== 'url' || !source || (protocol !== undefined && URL.canParse(source));
+ const active = engines.filter(item => item.available && item.source_kinds.includes(kind) && (!protocol || item.protocols.includes(protocol)));
+ const selected = engine ? active.filter(item => item.id === engine) : active;
+ const parameters = Array.from(new Map(selected.flatMap(item => item.parameters.map(p => [p.name, p] as const))).values());
+ const explicit=Object.entries(settings).filter(([,value])=>value!=='');
+ function fits(parameter: Parameter, value: string) {
+  if (parameter.type === 'boolean') return value === 'true' || value === 'false';
+  const number = Number(value);
+  return /^-?\d+$/.test(value) && Number.isSafeInteger(number) && number >= (parameter.minimum ?? -Infinity) && number <= (parameter.maximum ?? Infinity);
+ }
+ const eligible=selected.filter(item=>explicit.every(([name,value])=>{
+  const param=item.parameters.find(p=>p.name===name);
+  return param!==undefined&&fits(param,value);
+ }));
  async function submit(event:FormEvent<HTMLFormElement>) {
   event.preventDefault();
-  if (pending) return;
+  if (pending || !validURL || eligible.length === 0) return;
   const values=new FormData(event.currentTarget);
   const value=values.get('source');
   const extraction=values.get('code');
   const field=kind==='baidu_path'?'path':kind==='baidu_file_id'?'file_id':'url';
-  const encoded=JSON.stringify({source:{kind,[field]:value,...(kind==='baidu_share'&&extraction?{extraction_code:extraction}:{})},selection:engine?{mode:'manual',downloader_id:engine}:{mode:'smart'}});
+  const options=Object.fromEntries(explicit.map(([name,value])=>[name,parameters.find(p=>p.name===name)?.type==='boolean'?value==='true':Number(value)]));
+  const encoded=JSON.stringify({...(explicit.length?{options}:{}),source:{kind,[field]:value,...(kind==='baidu_share'&&extraction?{extraction_code:extraction}:{})},selection:engine?{mode:'manual',downloader_id:engine}:{mode:'smart'}});
   if(previous.current.encoded!==encoded) previous.current={encoded,key:crypto.randomUUID()};
   setPending(true);setError(undefined);
   try {const task=await api<Task>('/api/v1/tasks',{method:'POST',headers:{'X-CSRF-Token':session.csrf,'Idempotency-Key':previous.current.key},body:encoded});navigate(`/tasks/${task.id}`);}
@@ -47,15 +67,21 @@ function NewTask({session}: {session:Session}) {
   finally{setPending(false);}
  }
  return <section className="panel"><h1>提交下载</h1>
- <ul aria-label="下载器状态">{engines.map(item=><li key={item.id}>{engineNames[item.id]??item.id} · {item.available?'可用':'暂不可用'}</li>)}</ul>
+ <ul aria-label="下载器状态">{engines.map(item=><li key={item.id}>{engineNames[item.id]??item.id} · {item.available?'可用':'暂不可用'}{item.available && item.parameter_mode==='engine_managed'?' · 参数由引擎管理':''}</li>)}</ul>
  {capabilities.isError&&<ErrorMessage error={capabilities.error}/>}
  <form onSubmit={submit}>
- <label>来源类型<select value={kind} onChange={e=>{setKind(e.target.value);setEngine('')}}>{Object.entries(sourceNames).map(([id,label])=><option key={id} value={id}>{label}</option>)}</select></label>
- <label>{sourceNames[kind]}<input name="source" required autoComplete="off"/></label>
+ <label>来源类型<select value={kind} onChange={e=>{setKind(e.target.value);setEngine('');setSource('');setSettings({})}}>{Object.entries(sourceNames).map(([id,label])=><option key={id} value={id}>{label}</option>)}</select></label>
+ <label>{sourceNames[kind]}<input name="source" required autoComplete="off" value={source} onChange={e=>setSource(e.target.value)}/></label>
  {kind==='baidu_share'&&<label>提取码<input name="code" autoComplete="off"/></label>}
- <label>下载器<select value={engine} onChange={e=>setEngine(e.target.value)}><option value="">智能选择</option>{active.map(item=><option value={item.id} key={item.id}>{engineNames[item.id]??item.id}</option>)}</select></label>
+ <label>下载器<select value={engine} onChange={e=>{setEngine(e.target.value);setSettings({});}}><option value="">智能选择</option>{active.map(item=><option value={item.id} key={item.id}>{engineNames[item.id]??item.id}</option>)}</select></label>
  {!capabilities.isPending && active.length===0 && <p>此类来源暂无可用下载器。</p>}
- <button disabled={pending||active.length===0}>提交</button>
+ {parameters.length>0&&<fieldset><legend>可选下载参数</legend>{parameters.map(p=><label key={p.name}>{parameterNames[p.name]??p.label}
+   {p.type==='boolean'?<select value={settings[p.name]??''} onChange={e=>setSettings({...settings,[p.name]:e.target.value})}><option value="">使用引擎默认</option><option value="true">启用</option><option value="false">关闭</option></select>:<input type="number" step="1" min={p.minimum} max={p.maximum} value={settings[p.name]??''} placeholder="使用引擎默认" onChange={e=>setSettings({...settings,[p.name]:e.target.value})}/>}
+ </label>)}</fieldset>}
+ {explicit.length>0&&eligible.length===0&&<p role="alert">当前协议与参数组合没有可用下载器。</p>}
+ {!engine&&explicit.length>0&&eligible.length>0&&<p>符合参数的下载器：{eligible.map(item=>engineNames[item.id]??item.id).join('、')}</p>}
+ {!validURL&&<p role="alert">请输入 HTTP 或 HTTPS 下载地址。</p>}
+ <button disabled={pending||!validURL||eligible.length===0}>提交</button>
  </form>{error!=null&&<ErrorMessage error={error}/>}</section>;
 }
 
@@ -102,18 +128,18 @@ function Files({session}: {session:Session}){
  async function archive(){try{const a=await api<{id:string}>('/api/v1/archives',{method:'POST',headers:{'X-CSRF-Token':session.csrf,'Idempotency-Key':crypto.randomUUID()},body:JSON.stringify({file_ids:ids})});navigate(`/archives/${a.id}`);}catch(problem){setError(problem);}}
  return <section className="panel wide"><h1>成品</h1>{files.isError&&<ErrorMessage error={files.error}/>}{files.isPending&&<p>正在读取成品…</p>}
  {files.data?.items.length===0&&<p>暂无成品。</p>}{error!=null&&<ErrorMessage error={error}/>}
- <ul>{files.data?.items.map(f=><li key={f.id}><input aria-label={`选择 ${f.name}`} type="checkbox" checked={ids.includes(f.id)} onChange={e=>setIDs(e.target.checked?[...ids,f.id]:ids.filter(id=>id!==f.id))}/><a href={`/api/v1/files/${f.id}/content`}>{f.name}</a> · {f.bytes} B</li>)}</ul>
+ <ul>{files.data?.items.map(f=><li key={f.id}><input aria-label={`选择 ${f.name}`} type="checkbox" checked={ids.includes(f.id)} onChange={e=>setIDs(e.target.checked?[...ids,f.id]:ids.filter(id=>id!==f.id))}/><a href={`/api/v1/files/${f.id}/content`}>{f.name}</a> · {f.bytes} B · 到期 {new Date(f.expires_at).toLocaleString()}</li>)}</ul>
  <button disabled={!ids.length} onClick={()=>void archive()}>创建 ZIP</button></section>;
 }
 
-type Archive={id:string;status:string;file_id?:string;error?:{code?:unknown;raw_message?:string}};
+type Archive={id:string;status:string;file_id?:string;expires_at?:string;error?:{code?:unknown;raw_message?:string}};
 function Archives({session}: {session:Session}){
  const id=useLocation().pathname.split('/')[2];
  const client=useQueryClient();
  const query=useQuery({queryKey:['archives',id],queryFn:async({signal})=>id?{items:[await api<Archive>(`/api/v1/archives/${id}`,{signal})]}:api<{items:Archive[]}>('/api/v1/archives',{signal}),refetchInterval:4000});
  const [error,setError]=useState<unknown>();
  async function cancel(id:string){try{await api(`/api/v1/archives/${id}/cancel`,{method:'POST',headers:{'X-CSRF-Token':session.csrf}});void client.invalidateQueries({queryKey:['archives']});}catch(problem){setError(problem);}}
- return <section className="panel wide"><h1>归档</h1>{query.isError&&<ErrorMessage error={query.error}/>}{error!=null&&<ErrorMessage error={error}/>}<ul>{query.data?.items.map(a=><li key={a.id}><Link to={`/archives/${a.id}`}>{a.id.slice(0,8)}</Link> · {stateNames[a.status]??a.status} {a.file_id&&<a href={`/api/v1/files/${a.file_id}/content`}>取回 ZIP</a>} {['queued','running'].includes(a.status)&&<button onClick={()=>void cancel(a.id)}>取消</button>}{a.error?.code!=null&&<p role="alert">{String(a.error.code)} {a.error.raw_message}</p>}</li>)}</ul>{query.data?.items.length===0&&<p>暂无归档。</p>}</section>;
+ return <section className="panel wide"><h1>归档</h1>{query.isError&&<ErrorMessage error={query.error}/>}{error!=null&&<ErrorMessage error={error}/>}<ul>{query.data?.items.map(a=><li key={a.id}><Link to={`/archives/${a.id}`}>{a.id.slice(0,8)}</Link> · {stateNames[a.status]??a.status} {a.file_id&&<a href={`/api/v1/files/${a.file_id}/content`}>取回 ZIP</a>} {a.expires_at&&`· 到期 ${new Date(a.expires_at).toLocaleString()}`} {['queued','running'].includes(a.status)&&<button onClick={()=>void cancel(a.id)}>取消</button>}{a.error?.code!=null&&<p role="alert">{String(a.error.code)} {a.error.raw_message}</p>}</li>)}</ul>{query.data?.items.length===0&&<p>暂无归档。</p>}</section>;
 }
 
 type Policy = { quota_bytes:string; max_running:number; priority:number; downloaders:string[]|null; version:number };
@@ -121,7 +147,13 @@ type Profile = {id:string;display_name:string;role:string;disabled:boolean;bytes
 type Token = {id:string;label:string;created_at:number;expires_at:number;revoked_at:number|null};
 type Overview = { sampled_at:string;queue:Record<string,number>;storage:Record<string,string>;host:Record<string,unknown>;process:Record<string,unknown>;downloaders:{id:string;available:boolean;slots:number;running:number;telemetry_status:string;telemetry?:Record<string,unknown>}[] };
 const indicators:Record<string,string>={queued:'排队',running:'运行',failed:'失败',persistent_used_bytes:'持久卷占用 B',persistent_budget_bytes:'持久卷预算 B',ssd_budget_bytes:'SSD 预算 B',reserved_bytes:'容量预留 B',staging_used_bytes:'暂存占用 B',pid:'进程 ID',go_goroutines:'Go 协程',go_heap_bytes:'Go 堆 B',process_threads:'进程线程',MemTotal_kib:'总内存 KiB',MemAvailable_kib:'可用内存 KiB',receive_bytes:'接收字节数',send_bytes:'发送字节数',cpu_status:'CPU 采集',memory_status:'内存采集',threads_status:'线程采集',network_status:'网络采集',cpu_ticks:'CPU 累计时钟计数',cpu_percent:'CPU 利用率 %',cpu_cores:'CPU 使用核数',memory_bytes:'运行内存 B',pids:'cgroup 进程及线程',process_count:'进程数',receive_bytes_per_second:'下行 B/s',send_bytes_per_second:'上行 B/s',status:'状态',source:'来源',reason:'原因'};
-function DashboardFields({fields}: {fields:Record<string,unknown>}){return <dl>{Object.entries(fields).map(([key,value])=><div key={key}><dt>{indicators[key]??key}</dt><dd>{value==null||value==='missing'?'未采集':value==='available'?'可用':value==='stale'?'过期':Array.isArray(value)?value.join(' / '):String(value)}</dd></div>)}</dl>}
+function DashboardFields({fields}: {fields:Record<string,unknown>}) {
+ const status=fields.field_status as Record<string,string>|undefined;
+ return <dl>{Object.entries(fields).filter(([key])=>key!=='field_status').map(([key,value])=>{
+ const text=value==null||value==='missing'?'未采集':value==='available'?'可用':value==='stale'?'过期':Array.isArray(value)?value.join(' / '):String(value);
+ return <div key={key}><dt>{indicators[key]??key}</dt><dd>{text}{status?.[key]==='stale'?'（已过期）':''}</dd></div>;
+ })}</dl>;
+}
 
 function Admin({session}: {session:Session}){
  const location=useLocation();

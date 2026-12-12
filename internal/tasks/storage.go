@@ -28,6 +28,7 @@ type fileEntry struct {
 	Name     string `json:"name"`
 	Bytes    string `json:"bytes"`
 	Hash     string `json:"sha256"`
+	Expires  string `json:"expires_at"`
 	rel      string
 	created  int64
 	accessed int64
@@ -116,7 +117,7 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE tasks SET state='ready',progress=100,result_bytes=?,reserved_bytes=0,reason='',finished_at=?,error_json=NULL,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND state='finalizing'`, total, time.Now().Unix(), time.Now().Unix(), w.id, w.attempt)
+	result, err := tx.ExecContext(ctx, `UPDATE tasks SET state='ready',progress=100,result_bytes=?,reserved_bytes=0,reason='',finished_at=COALESCE(finished_at,?),error_json=NULL,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND state='finalizing'`, total, time.Now().Unix(), time.Now().Unix(), w.id, w.attempt)
 	if err != nil {
 		return err
 	}
@@ -176,9 +177,10 @@ func publishFile(source, target *os.Root, rel string, expected int64) (string, e
 
 func (s Service) file(ctx context.Context, owner, id string) (fileEntry, error) {
 	var f fileEntry
-	var size int64
-	err := s.DB.QueryRowContext(ctx, `SELECT id,task_id,name,bytes,sha256,relative_path,created_at,last_access FROM files WHERE owner_id=? AND id=?`, owner, id).Scan(&f.ID, &f.TaskID, &f.Name, &size, &f.Hash, &f.rel, &f.created, &f.accessed)
+	var size, expires int64
+	err := s.DB.QueryRowContext(ctx, `SELECT id,task_id,name,bytes,sha256,relative_path,created_at,last_access,last_access+CASE WHEN archive_id IS NULL THEN ? ELSE ? END FROM files WHERE owner_id=? AND id=?`, s.FileTTL, s.ZIPTTL, owner, id).Scan(&f.ID, &f.TaskID, &f.Name, &size, &f.Hash, &f.rel, &f.created, &f.accessed, &expires)
 	f.Bytes = strconv.FormatInt(size, 10)
+	f.Expires = time.Unix(expires, 0).UTC().Format(time.RFC3339)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fileEntry{}, httpapi.NewProblem(404, "file_not_found", "File not found")
 	}
@@ -187,7 +189,7 @@ func (s Service) file(ctx context.Context, owner, id string) (fileEntry, error) 
 
 func (s Service) registerFiles(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/files", s.authorized(func(w http.ResponseWriter, r *http.Request, p identity.Principal) error {
-		rows, err := s.DB.QueryContext(r.Context(), `SELECT id,task_id,name,bytes,sha256 FROM files WHERE owner_id=? ORDER BY created_at DESC,id DESC LIMIT 100`, p.ID)
+		rows, err := s.DB.QueryContext(r.Context(), `SELECT id,task_id,name,bytes,sha256,last_access+CASE WHEN archive_id IS NULL THEN ? ELSE ? END FROM files WHERE owner_id=? ORDER BY created_at DESC,id DESC LIMIT 100`, s.FileTTL, s.ZIPTTL, p.ID)
 		if err != nil {
 			return err
 		}
@@ -195,11 +197,12 @@ func (s Service) registerFiles(mux *http.ServeMux) {
 		result := make([]fileEntry, 0)
 		for rows.Next() {
 			var f fileEntry
-			var bytes int64
-			if err := rows.Scan(&f.ID, &f.TaskID, &f.Name, &bytes, &f.Hash); err != nil {
+			var bytes, expires int64
+			if err := rows.Scan(&f.ID, &f.TaskID, &f.Name, &bytes, &f.Hash, &expires); err != nil {
 				return err
 			}
 			f.Bytes = strconv.FormatInt(bytes, 10)
+			f.Expires = time.Unix(expires, 0).UTC().Format(time.RFC3339)
 			result = append(result, f)
 		}
 		if err := rows.Err(); err != nil {

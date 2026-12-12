@@ -495,28 +495,45 @@ export interface components {
                 mode: "smart" | "manual";
                 downloader_id?: string;
             };
+            /** @description Explicit settings from the selected or eligible downloader's current parameters. Omitted values use backend defaults. */
             options?: {
-                [key: string]: unknown;
+                [key: string]: number | boolean;
             };
         };
         Downloader: {
             id: string;
             source_kinds: string[];
-            slots?: number;
+            protocols: string[];
+            slots: number;
             available: boolean;
-            parameters?: string[];
+            parameters: components["schemas"]["DownloaderParameter"][];
+            /** @enum {string} */
+            parameter_mode: "engine_managed" | "configurable";
+        };
+        DownloaderParameter: {
+            name: string;
+            /** @enum {string} */
+            type: "integer" | "boolean";
+            label: string;
+            unit?: string;
+            minimum?: number;
+            maximum?: number;
         };
         File: {
             id: string;
             task_id: string;
             name: string;
             bytes: string;
+            /** Format: date-time */
+            expires_at: string;
             sha256: string;
         };
         Archive: {
             id: string;
             status: string;
             file_id?: string;
+            /** Format: date-time */
+            expires_at?: string;
             error?: components["schemas"]["Problem"];
         };
         Policy: {

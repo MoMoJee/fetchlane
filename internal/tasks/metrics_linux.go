@@ -34,7 +34,9 @@ func hostMetrics(network string) map[string]any {
 			key, val, ok := strings.Cut(line, ":")
 			if ok && key == "Threads" {
 				out["threads_status"] = "available"
-				out["process_threads"], _ = strconv.Atoi(strings.TrimSpace(val))
+				if count, err := strconv.Atoi(strings.TrimSpace(val)); err == nil {
+					out["process_threads"] = count
+				}
 			}
 		}
 	}

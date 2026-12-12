@@ -35,6 +35,26 @@ func New(endpoint, secret, root string) (Adapter, error) {
 	return Adapter{endpoint, secret, path.Clean(root), &http.Client{Timeout: 12 * time.Second, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}}, nil
 }
 
+// Capability exposes application bounds on the supported per-download RPC options.
+func Capability() downloaders.Capability {
+	integer := func(name, label, unit, rpc string, min, max int64) downloaders.Parameter {
+		return downloaders.Parameter{Name: name, Label: label, Unit: unit, RPC: rpc, Type: "integer", Min: &min, Max: &max}
+	}
+	capability := downloaders.URLCapability()
+	capability.ParameterMode = "configurable"
+	capability.Parameters = []downloaders.Parameter{
+		integer("split", "Concurrent splits", "connections", "split", 1, 16),
+		integer("connections_per_server", "Connections per server", "connections", "max-connection-per-server", 1, 16),
+		integer("min_split_bytes", "Minimum split size", "bytes", "min-split-size", 1<<20, 1<<30),
+		integer("max_download_bytes_per_second", "Download limit (0 = unlimited)", "bytes/s", "max-download-limit", 0, 1<<30),
+		integer("connect_timeout_seconds", "Connect timeout", "seconds", "connect-timeout", 1, 600),
+		integer("transfer_timeout_seconds", "Transfer timeout", "seconds", "timeout", 1, 600),
+		integer("max_tries", "Maximum attempts", "attempts", "max-tries", 1, 20),
+		{Name: "resume", Label: "Resume partial downloads", RPC: "continue", Type: "boolean"},
+	}
+	return capability
+}
+
 type item struct {
 	GID       string `json:"gid"`
 	Status    string `json:"status"`
@@ -92,7 +112,13 @@ func (a Adapter) Submit(ctx context.Context, attempt downloaders.Attempt) (downl
 	}
 	gid := attempt.ID[:16]
 	var actual string
-	err := a.call(ctx, "addUri", []any{[]string{attempt.Source.URL}, map[string]string{"gid": gid, "dir": path.Join(a.root, attempt.Folder), "allow-overwrite": "false", "auto-file-renaming": "false"}}, &actual)
+	opts, err := Capability().RPCOptions(attempt.Options)
+	if err != nil {
+		return downloaders.Observation{}, &downloaders.Unsubmitted{Err: err}
+	}
+	opts["gid"], opts["dir"] = gid, path.Join(a.root, attempt.Folder)
+	opts["allow-overwrite"], opts["auto-file-renaming"] = "false", "false"
+	err = a.call(ctx, "addUri", []any{[]string{attempt.Source.URL}, opts}, &actual)
 	if err != nil {
 		return downloaders.Observation{}, err
 	}

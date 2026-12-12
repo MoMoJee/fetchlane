@@ -2,6 +2,7 @@ package downloaders
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 )
 
@@ -16,9 +17,12 @@ type Source struct {
 }
 
 type Attempt struct {
-	ID     string
-	TaskID string
-	Source Source
+	ID      string
+	TaskID  string
+	Source  Source
+	Options map[string]json.RawMessage
+	// BeforeSubmit commits a fence before the first native task mutation.
+	BeforeSubmit func(context.Context) error
 	// Folder is the attempt-owned relative folder under the adapter's storage root.
 	Folder string
 }
@@ -45,7 +49,10 @@ type Adapter interface {
 }
 
 // Unsubmitted reports a failure before the backend could receive a task mutation.
-type Unsubmitted struct{ Err error }
+type Unsubmitted struct {
+	Err     error
+	Cleanup bool
+}
 
 func (e *Unsubmitted) Error() string { return e.Err.Error() }
 func (e *Unsubmitted) Unwrap() error { return e.Err }

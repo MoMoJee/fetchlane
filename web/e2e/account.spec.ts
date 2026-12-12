@@ -63,3 +63,32 @@ test('E05/E07/E13 browser download, native Range, and archive', async ({ page })
   await page.goto(`/archives/${id}`);
   await expect(page.getByRole('link', { name: '取回 ZIP' })).toBeVisible({ timeout: 15_000 });
 });
+
+
+test('E08 downloader schema drives selectable options and submits typed values', async ({ page }) => {
+  await page.route('**/api/v1/downloaders', route => route.fulfill({ json: { items: [
+    { id: 'xunlei', source_kinds: ['url'], protocols: ['http','https'], available: true, slots: 8, parameter_mode: 'engine_managed', parameters: [] },
+    { id: 'aria2', source_kinds: ['url'], protocols: ['https'], available: true, slots: 2, parameter_mode: 'configurable', parameters: [
+      { name: 'split', type: 'integer', label: 'Splits', minimum: 1, maximum: 16 },
+      { name: 'resume', type: 'boolean', label: 'Resume' },
+    ] },
+  ] } }));
+  await page.goto('/login');
+  await page.getByLabel('本地账号').fill('fixture-user');
+  await page.getByLabel('密码').fill('fixture-user-password');
+  await page.getByRole('button', { name: '使用本地账号登录' }).click();
+  await page.getByRole('link', { name: '提交下载' }).click();
+  await page.getByLabel('URL', { exact: true }).fill('https://fetchlane-fixture.invalid/options');
+  await page.getByRole('combobox', { name: '下载器' }).selectOption('xunlei');
+  await expect(page.getByLabel('分片并发数')).toHaveCount(0);
+  await page.getByRole('combobox', { name: '下载器' }).selectOption('');
+  await page.getByLabel('分片并发数').fill('17');
+  await expect(page.getByRole('button', { name: '提交', exact: true })).toBeDisabled();
+  await page.getByLabel('分片并发数').fill('4');
+  await page.getByLabel('断点续传').selectOption('false');
+  await expect(page.getByText('符合参数的下载器：aria2')).toBeVisible();
+  await page.route('**/api/v1/tasks', route => route.fulfill({ status: 422, json: { code: 'fixture', raw_message: 'fixture', source: 'fixture' } }));
+  const posted = page.waitForRequest(req => req.method() === 'POST' && req.url().endsWith('/api/v1/tasks'));
+  await page.getByRole('button', { name: '提交', exact: true }).click();
+  expect((await posted).postDataJSON().options).toEqual({ split: 4, resume: false });
+});

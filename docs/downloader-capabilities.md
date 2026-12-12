@@ -8,6 +8,23 @@
 | 百度网盘 | 必需 | 使用百度网盘专用协议，接收获授权网盘路径、文件标识、无提取码或带提取码分享。声明 OAuth 目录及账号权益、转存与状态查询、下载地址、Range、错误透传及临时转存清理。 | E18。由真实账号测准入与能力，记录路径与文件标识下载、两类分享尝试、授权内转存链路和实际错误。 |
 | aria2 | 可选 | 可作为普通 HTTP(S) 后端及基线候选。所支持的其他协议、并发、限速、断点、取消与原始错误按实测登记。 | 启用时按 E08、E09、E17 记录真实结果。原始错误契约始终覆盖 aria2 的消息结构。 |
 
+## 运行时注册表
+
+`GET /api/v1/downloaders` 按调用用户返回下载器可用状态、来源类型、协议和可选参数对象，React 和提交服务使用同一契约。每个参数声明名称、类型、显示名、单位与范围。未提交的参数由引擎使用现有默认值。手选与智能都要求同一个候选支持全部显式参数，派发前按最新用户策略再核对。参数不符返回 422。
+
+| 平台键 | aria2 RPC | 平台允许范围 |
+|---|---|---|
+| `split` | `split` | 1–16 |
+| `connections_per_server` | `max-connection-per-server` | 1–16 |
+| `min_split_bytes` | `min-split-size` | 1 MiB–1 GiB，整数 B |
+| `max_download_bytes_per_second` | `max-download-limit` | 0–1 GiB/s，0 为不限速 |
+| `connect_timeout_seconds` | `connect-timeout` | 1–600 秒 |
+| `transfer_timeout_seconds` | `timeout` | 1–600 秒 |
+| `max_tries` | `max-tries` | 1–20 次 |
+| `resume` | `continue` | 布尔值 |
+
+当前迅雷和 aria2 应用入口只接收 HTTP、HTTPS，BT 独立测试仍为原生引擎证据。迅雷和百度不开放用户可编辑的引擎参数，页面按注册表显示。百度私有路径和文件 ID 需启用获授权实例，分享还需配套能力。 [aria2 官方手册](https://aria2.github.io/manual/en/html/aria2c.html)
+
 ## 迅雷当前证据
 
 运维回传固定原版镜像已独立运行。HTTP 3.8 GiB 样本已验证重启续传及散列；公开 BT 已验证创建、暂停、继续、取消，取消保留残片。该证据支持继续联调，平台调用的双层会话、任务方法与 ID、错误回传、同名产物隔离及平台对账仍待复验。会员账号已激活，平台现场容量、并发、超过 4 GiB 的双指标对照按原验收口径执行。 [迅雷接口契约与回填](xunlei-adapter-contract.md)

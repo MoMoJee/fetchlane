@@ -6,6 +6,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"github.com/MoMoJee/fetchlane/internal/downloaders/aria2"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -13,6 +14,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
 	"github.com/MoMoJee/fetchlane/internal/httpapi"
@@ -242,5 +244,305 @@ func TestE17RawJSONCode(t *testing.T) {
 	httpapi.WriteError(w, &httpapi.Problem{Status: 502, Source: "xunlei", Code: json.RawMessage(`9007199254740993`), HTTPStatus: 402, RawMessage: "original"})
 	if !strings.Contains(w.Body.String(), `"code":9007199254740993`) || !strings.Contains(w.Body.String(), `"http_status":402`) {
 		t.Fatal(w.Body.String())
+	}
+}
+
+func TestE08E09CapabilitiesAndHotPolicy(t *testing.T) {
+	ctx := context.Background()
+	svc, backend, mux := setup(t)
+	alice, a, csrf := login(t, svc, mux, "alice", "user")
+	_, admin, adminCSRF := login(t, svc, mux, "admin", "admin")
+	svc = New(Service{DB: svc.DB, Identity: svc.Identity, Engines: []Engine{
+		{ID: "xunlei", Kinds: []string{"url"}, Slots: 1, Adapter: backend},
+		{ID: "aria2", Kinds: []string{"url"}, Slots: 1, Adapter: backend, Capability: aria2.Capability()},
+	}, MaxRunning: 2, UserMaxRunning: 1, SSD: svc.SSD, Persistent: svc.Persistent, QuotaBytes: 1 << 20, SSDBytes: 1 << 20, PersistentBytes: 3 << 20})
+	mux = http.NewServeMux()
+	svc.Identity.Register(mux, nil)
+	svc.Register(mux)
+	create := func(key, input string, c *http.Cookie, csrf string) (Task, int) {
+		w := request(mux, "POST", "/api/v1/tasks", input, c, map[string]string{"Idempotency-Key": key, "X-CSRF-Token": csrf})
+		var task Task
+		_ = json.Unmarshal(w.Body.Bytes(), &task)
+		return task, w.Code
+	}
+	smart := `{"source":{"kind":"url","url":"https://example.invalid/test"},"selection":{"mode":"smart"},"options":{"split":4,"resume":false}}`
+	manual := strings.Replace(smart, `"mode":"smart"`, `"mode":"manual","downloader_id":"xunlei"`, 1)
+	if _, status := create("invalid-backend", manual, a, csrf); status != 422 {
+		t.Fatal(status)
+	}
+	if _, status := create("invalid-range", strings.Replace(smart, `"split":4`, `"split":17`, 1), a, csrf); status != 422 {
+		t.Fatal(status)
+	}
+	if _, status := create("invalid-type", strings.Replace(smart, `"resume":false`, `"resume":"false"`, 1), a, csrf); status != 422 {
+		t.Fatal(status)
+	}
+	if _, status := create("invalid-proto", strings.Replace(smart, "https:", "ftp:", 1), a, csrf); status != 400 {
+		t.Fatal(status)
+	}
+	a1, status := create("first", smart, a, csrf)
+	if status != 202 {
+		t.Fatal(status)
+	}
+	a2, status := create("second", smart, a, csrf)
+	if status != 202 {
+		t.Fatal(status)
+	}
+	pick := func(id string) work {
+		t.Helper()
+		items, err := svc.pending(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, item := range items {
+			if item.id == id {
+				return item
+			}
+		}
+		t.Fatal("missing work", id)
+		return work{}
+	}
+	start := func(id string, want bool) work {
+		t.Helper()
+		w := pick(id)
+		ok, err := svc.reserve(ctx, &w)
+		if err != nil || ok != want {
+			t.Fatal(ok, err)
+		}
+		return w
+	}
+	first := start(a1.ID, true)
+	if first.backend != "aria2" {
+		t.Fatal("smart selected a backend without all explicit options", first.backend)
+	}
+	start(a2.ID, false)
+	if tsk, _ := svc.get(ctx, alice.ID, a2.ID); tsk.Reason != "user_concurrency" {
+		t.Fatal(tsk)
+	}
+	route := "/api/v1/admin/users/" + alice.ID + "/policy"
+	change := func(body string, want int) {
+		t.Helper()
+		r := request(mux, "PATCH", route, body, admin, map[string]string{"X-CSRF-Token": adminCSRF})
+		if r.Code != want {
+			t.Fatal(r.Code, r.Body.String())
+		}
+	}
+	change(`{"quota_bytes":"1048576","max_running":2,"priority":10,"downloaders":["aria2"],"version":0}`, 200)
+	change(`{"quota_bytes":"1048576","max_running":2,"priority":10,"version":0}`, 409)
+	start(a2.ID, false)
+	if task, _ := svc.get(ctx, alice.ID, a2.ID); task.Reason != "downloader_capacity" {
+		t.Fatal(task)
+	}
+	change(`{"quota_bytes":"1048576","max_running":2,"priority":10,"downloaders":["xunlei"],"version":1}`, 200)
+	start(a2.ID, false)
+	if task, _ := svc.get(ctx, alice.ID, a2.ID); task.Reason != "no_eligible_downloader" {
+		t.Fatal(task)
+	}
+	if task, _ := svc.get(ctx, alice.ID, a1.ID); task.State != "dispatching" {
+		t.Fatal("running attempt was preempted", task)
+	}
+	if w := request(mux, "GET", "/api/v1/downloaders", "", a, nil); w.Code != 200 || !strings.Contains(w.Body.String(), `"parameter_mode":"configurable"`) || !strings.Contains(w.Body.String(), `"protocols":["http","https"]`) {
+		t.Fatal(w.Code, w.Body.String())
+	}
+	if _, status := create("disallowed", smart, a, csrf); status != 422 {
+		t.Fatal(status)
+	}
+	if _, status := create("second", smart, a, csrf); status != 202 {
+		t.Fatal("replay changed after policy update", status)
+	}
+	plain := strings.Split(smart, `,"options":`)[0] + "}"
+	a3, status := create("third", plain, a, csrf)
+	if status != 202 {
+		t.Fatal(status)
+	}
+	if start(a3.ID, true).backend != "xunlei" {
+		t.Fatal("policy did not take effect")
+	}
+	a4, status := create("fourth", plain, a, csrf)
+	if status != 202 {
+		t.Fatal(status)
+	}
+	start(a4.ID, false)
+	if task, _ := svc.get(ctx, alice.ID, a4.ID); task.Reason != "platform_concurrency" {
+		t.Fatal(task)
+	}
+}
+
+func TestE09ColdStartAndRecordedRate(t *testing.T) {
+	ctx := context.Background()
+	svc, backend, _ := setup(t)
+	user, err := svc.Identity.CreateLocal(ctx, "cold-user", "fixture-password", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	svc.Engines = []Engine{{ID: "a", Kinds: []string{"url"}, Slots: 4, Adapter: backend, Capability: downloaders.URLCapability()}, {ID: "b", Kinds: []string{"url"}, Slots: 4, Adapter: backend, Capability: downloaders.URLCapability()}}
+	now := time.Now().Unix()
+	for _, row := range []struct {
+		id, attempt string
+		size        int
+	}{{"a-history", "a-attempt", 10000}} {
+		if _, err := svc.DB.Exec(`INSERT INTO tasks(id,owner_id,source_json,attempt_id,state,backend,created_at,updated_at,started_at,finished_at,source_host,result_bytes) VALUES(?,?, '{}',?,'ready','a',?,?,?,?,?,?)`, row.id, user.ID, row.attempt, now-20, now-10, now-20, now-10, "example.invalid", row.size); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var input createInput
+	_ = json.Unmarshal([]byte(`{"source":{"kind":"url","url":"https://example.invalid/test"},"selection":{"mode":"smart"}}`), &input)
+	for n, want := range []string{"b", "a"} {
+		task, err := svc.create(ctx, user.ID, fmt.Sprintf("new-%d", n), input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		jobs, err := svc.pending(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range jobs {
+			if w.id == task.ID {
+				ok, err := svc.reserve(ctx, &w)
+				if err != nil || !ok || w.backend != want {
+					t.Fatal(w.backend, want, err)
+				}
+			}
+		}
+	}
+}
+
+func TestE12ZipExpiryRefreshAndReadProtection(t *testing.T) {
+	s, _, mux := setup(t)
+	user, c, _ := login(t, s, mux, "alice", "user")
+	ctx := context.Background()
+	past := time.Now().Add(-48 * time.Hour).Unix()
+	if _, err := s.DB.Exec(`INSERT INTO tasks(id,owner_id,source_json,attempt_id,state,created_at,updated_at) VALUES ('task',?,'{}','attempt','ready',?,?)`, user.ID, past, past); err != nil {
+		t.Fatal(err)
+	}
+	rel := filepath.Join("zip-test", "f.zip")
+	full := filepath.Join(s.Persistent, rel)
+	if err := os.MkdirAll(filepath.Dir(full), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(full, []byte("fixture"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.Exec(`INSERT INTO files(id,owner_id,task_id,name,relative_path,bytes,sha256,created_at,last_access,archive_id) VALUES ('file',?,'task','f.zip',?,7,'hash',?,?, 'archive')`, user.ID, rel, past, past); err != nil {
+		t.Fatal(err)
+	}
+	route := "/api/v1/files/file/content"
+	if r := request(mux, "HEAD", route, "", c, nil); r.Code != 200 {
+		t.Fatal(r.Code)
+	}
+	if r := request(mux, "GET", route, "", c, map[string]string{"Range": "bytes=999-1000"}); r.Code != 416 {
+		t.Fatal(r.Code)
+	}
+	old, err := s.file(ctx, user.ID, "file")
+	if err != nil || old.accessed != past {
+		t.Fatal(old.accessed, err)
+	}
+	s.fileMu.RLock()
+	if err := s.cleanExpired(ctx); err != nil {
+		t.Fatal(err)
+	}
+	s.fileMu.RUnlock()
+	if _, err := os.Stat(full); err != nil {
+		t.Fatal("read protection failed", err)
+	}
+	if r := request(mux, "GET", route, "", c, map[string]string{"Range": "bytes=0-2"}); r.Code != 206 {
+		t.Fatal(r.Code)
+	}
+	fresh, err := s.file(ctx, user.ID, "file")
+	if err != nil || fresh.accessed <= past || fresh.Expires == old.Expires {
+		t.Fatal(fresh, err)
+	}
+	if err := s.cleanExpired(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(full); err != nil {
+		t.Fatal("refreshed archive removed", err)
+	}
+	if _, err := s.DB.Exec(`UPDATE files SET last_access=? WHERE id='file'`, past); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.cleanExpired(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(full); !os.IsNotExist(err) {
+		t.Fatal("expired ZIP remains", err)
+	}
+}
+
+func TestE14MissingStaleAndMeasuredZero(t *testing.T) {
+	s, _, _ := setup(t)
+	_, missing, _ := s.readMetrics()
+	if missing["status"] != "missing" || missing["cpu_percent"] != nil {
+		t.Fatal(missing)
+	}
+	s.metrics.time = time.Now()
+	s.metrics.host = map[string]any{"receive_bytes_per_second": float64(0)}
+	_, live, _ := s.readMetrics()
+	fields := live["field_status"].(map[string]string)
+	if fields["receive_bytes_per_second"] != "available" || fields["send_bytes_per_second"] != "missing" || live["receive_bytes_per_second"] != float64(0) {
+		t.Fatal(live)
+	}
+	s.metrics.time = time.Now().Add(-time.Hour)
+	_, stale, engines := s.readMetrics()
+	if stale["field_status"].(map[string]string)["receive_bytes_per_second"] != "stale" || engines["fixture"]["status"] != "missing" {
+		t.Fatal(stale, engines)
+	}
+}
+
+func TestE11XunleiDispatchFenceAndFailedPreparationCleanup(t *testing.T) {
+	ctx := context.Background()
+	s, backend, _ := setup(t)
+	s.Engines = []Engine{{ID: "xunlei", Kinds: []string{"url"}, Slots: 4, Adapter: backend, Capability: downloaders.URLCapability()}}
+	user, err := s.Identity.CreateLocal(ctx, "alice", "fixture-password", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var in createInput
+	_ = json.Unmarshal([]byte(`{"source":{"kind":"url","url":"https://example.invalid/file"},"selection":{"mode":"manual","downloader_id":"xunlei"}}`), &in)
+	item, err := s.create(ctx, user.ID, "create", in)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pending, err := s.pending(ctx)
+	if err != nil || len(pending) != 1 {
+		t.Fatal(pending, err)
+	}
+	w := pending[0]
+	if ok, err := s.reserve(ctx, &w); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	folder := filepath.Join(s.SSD, w.attempt)
+	if err := os.Mkdir(folder, 0700); err != nil {
+		t.Fatal(err)
+	}
+	w.state = "dispatching"
+	if err := s.process(ctx, w); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(folder); !os.IsNotExist(err) {
+		t.Fatal("pre-submission folder was not cleaned", err)
+	}
+	observed, _ := s.get(ctx, user.ID, item.ID)
+	if observed.State != "queued" || backend.submitted != 0 {
+		t.Fatal(observed, backend.submitted)
+	}
+	w.state = "queued"
+	if ok, err := s.reserve(ctx, &w); !ok || err != nil {
+		t.Fatal(ok, err)
+	}
+	if err := os.Mkdir(folder, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.recordSubmitError(ctx, w, &downloaders.Unsubmitted{Err: fmt.Errorf("folder was not visible"), Cleanup: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.cleanupStaleAttempts(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(folder); !os.IsNotExist(err) {
+		t.Fatal("failed preparation folder was not cleaned", err)
+	}
+	observed, _ = s.get(ctx, user.ID, item.ID)
+	if observed.State != "failed" {
+		t.Fatal(observed)
 	}
 }

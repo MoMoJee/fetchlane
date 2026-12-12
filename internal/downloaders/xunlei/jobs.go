@@ -74,24 +74,6 @@ func (c *Client) Files(ctx context.Context, parent, kind string) ([]NativeFile, 
 	}
 }
 
-func (c *Client) CreateFolder(ctx context.Context, parent, name string) (NativeFile, error) {
-	_, space, err := c.session(ctx)
-	if err != nil {
-		return NativeFile{}, err
-	}
-	if parent == "" || name == "" || strings.ContainsAny(name, "/\\") || name == "." || name == ".." {
-		return NativeFile{}, errors.New("invalid attempt folder")
-	}
-	var out struct {
-		File NativeFile `json:"file"`
-	}
-	err = c.invoke(ctx, http.MethodPost, "/drive/v1/files", nil, map[string]string{"kind": "drive#folder", "parent_id": parent, "name": name, "space": space}, &out, false)
-	if err == nil && out.File.ID == "" {
-		err = httpapi.NewProblem(502, "xunlei_folder_id", "Xunlei did not return a folder ID")
-	}
-	return out.File, err
-}
-
 func (c *Client) Resolve(ctx context.Context, source string) (json.RawMessage, error) {
 	var body json.RawMessage
 	err := c.invoke(ctx, http.MethodPost, "/drive/v1/resource/list", nil, map[string]any{"page_size": 1000, "urls": source}, &body, false)

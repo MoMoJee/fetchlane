@@ -5,7 +5,6 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
-	"slices"
 	"sort"
 	"sync"
 	"time"
@@ -16,8 +15,8 @@ import (
 
 type work struct {
 	id, owner, attempt, requested, backend, job, state string
-	source                                             []byte
-	ack                                                bool
+	source, options                                    []byte
+	ack, submitStarted                                 bool
 }
 
 func (s Service) Run(ctx context.Context) {
@@ -81,7 +80,7 @@ func (s Service) Run(ctx context.Context) {
 }
 
 func (s Service) pending(ctx context.Context) ([]work, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT id,owner_id,attempt_id,requested_backend,backend,job_id,state,source_json,cancel_ack FROM tasks WHERE state IN ('queued','dispatching','running','reconciling','finalizing','cancel_requested') ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END,COALESCE((SELECT priority FROM user_policies WHERE user_id=tasks.owner_id),0) DESC,created_at,id LIMIT 1024`)
+	rows, err := s.DB.QueryContext(ctx, `SELECT id,owner_id,attempt_id,requested_backend,backend,job_id,state,source_json,options_json,cancel_ack,submit_started FROM tasks WHERE state IN ('queued','dispatching','running','reconciling','finalizing','cancel_requested') ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END,COALESCE((SELECT priority FROM user_policies WHERE user_id=tasks.owner_id),0) DESC,created_at,id LIMIT 1024`)
 	if err != nil {
 		return nil, err
 	}
@@ -89,7 +88,7 @@ func (s Service) pending(ctx context.Context) ([]work, error) {
 	var result []work
 	for rows.Next() {
 		var w work
-		if err := rows.Scan(&w.id, &w.owner, &w.attempt, &w.requested, &w.backend, &w.job, &w.state, &w.source, &w.ack); err != nil {
+		if err := rows.Scan(&w.id, &w.owner, &w.attempt, &w.requested, &w.backend, &w.job, &w.state, &w.source, &w.options, &w.ack, &w.submitStarted); err != nil {
 			return nil, err
 		}
 		result = append(result, w)
@@ -171,29 +170,39 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	if allowed != nil && json.Unmarshal(allowed, &permitted) != nil {
 		return false, errors.New("invalid stored policy")
 	}
+	var options map[string]json.RawMessage
+	if err := json.Unmarshal(w.options, &options); err != nil {
+		return false, err
+	}
 	type candidate struct {
 		id         string
 		load, rate float64
+		explore    bool
 	}
 	var choices []candidate
 	eligible := 0
 	for _, engine := range s.Engines {
-		if (allowed != nil && !slices.Contains(permitted, engine.ID)) || engine.Adapter == nil || (w.requested != "" && w.requested != engine.ID) || !s.supports(source.Kind, engine.ID) {
+		if !allowedEngine(permitted, engine.ID) || !engine.supports(source, w.requested) {
+			continue
+		}
+		if _, err := engine.Capability.RPCOptions(options); err != nil {
 			continue
 		}
 		eligible++
-		var count int
-		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM tasks WHERE backend=? AND state IN ('dispatching','running','reconciling','finalizing','cancel_requested')`, engine.ID).Scan(&count); err != nil {
+		var count, recent, inFlight int
+		host := sourceHost(source)
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(sum(state IN ('dispatching','running','reconciling','finalizing','cancel_requested')),0),COALESCE(sum(source_host=? AND started_at>=?),0),COALESCE(sum(source_host=? AND state IN ('dispatching','running','reconciling','finalizing','cancel_requested')),0) FROM tasks WHERE backend=?`, host, time.Now().Add(-24*time.Hour).Unix(), host, engine.ID).Scan(&count, &recent, &inFlight); err != nil {
 			return false, err
 		}
 		if count >= engine.Slots {
 			continue
 		}
-		var throughput float64
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(avg(1.0*result_bytes/max(1,finished_at-started_at)),0) FROM (SELECT result_bytes,finished_at,started_at FROM tasks WHERE backend=? AND source_host=? AND state='ready' ORDER BY finished_at DESC LIMIT 12)`, engine.ID, sourceHost(source)).Scan(&throughput); err != nil {
+		var rate float64
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(avg(1.0*result_bytes/max(1,finished_at-started_at)),0) FROM (SELECT result_bytes,finished_at,started_at FROM tasks WHERE backend=? AND source_host=? AND state='ready' AND result_bytes>0 AND finished_at>=? ORDER BY finished_at DESC LIMIT 12)`, engine.ID, host, time.Now().Add(-7*24*time.Hour).Unix()).Scan(&rate); err != nil {
 			return false, err
 		}
-		choices = append(choices, candidate{engine.ID, float64(count) / float64(engine.Slots), throughput})
+		explore := w.requested == "" && host != "" && rate == 0 && inFlight == 0 && recent < 2
+		choices = append(choices, candidate{engine.ID, float64(count) / float64(engine.Slots), rate, explore})
 	}
 	if len(choices) == 0 {
 		if eligible == 0 {
@@ -203,11 +212,16 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	}
 	sort.Slice(choices, func(i, j int) bool {
 		a, b := choices[i], choices[j]
+		if a.explore != b.explore {
+			return a.explore
+		}
+		// Capacity first for unknown-only choices; measured throughput discounts a busy engine.
+		aScore, bScore := a.rate/(1+a.load), b.rate/(1+b.load)
+		if aScore != bScore {
+			return aScore > bScore
+		}
 		if a.load != b.load {
 			return a.load < b.load
-		}
-		if a.rate != b.rate {
-			return a.rate > b.rate
 		}
 		return a.id < b.id
 	})
@@ -248,7 +262,40 @@ func (s Service) process(ctx context.Context, w work) error {
 	if err := json.Unmarshal(w.source, &source); err != nil {
 		return err
 	}
-	attempt := downloaders.Attempt{ID: w.attempt, TaskID: w.id, Folder: w.attempt, Source: source}
+	var options map[string]json.RawMessage
+	if err := json.Unmarshal(w.options, &options); err != nil {
+		return err
+	}
+	attempt := downloaders.Attempt{ID: w.attempt, TaskID: w.id, Folder: w.attempt, Source: source, Options: options}
+	if w.backend == "xunlei" {
+		attempt.BeforeSubmit = func(ctx context.Context) error {
+			result, err := s.DB.ExecContext(ctx, `UPDATE tasks SET submit_started=1 WHERE id=? AND attempt_id=? AND state='dispatching' AND submit_started=0`, w.id, w.attempt)
+			if err != nil {
+				return err
+			}
+			n, err := result.RowsAffected()
+			if err != nil {
+				return err
+			}
+			if n != 1 {
+				return httpapi.NewProblem(409, "submission_superseded", "Xunlei dispatch is no longer active")
+			}
+			return nil
+		}
+		if w.state != "queued" && w.job == "" && !w.submitStarted && (w.state == "dispatching" || w.state == "cancel_requested") {
+			// No native mutation could have occurred. Reset only this attempt's private scratch.
+			if s.StorageCheck != nil {
+				if err := s.StorageCheck(); err != nil {
+					return err
+				}
+			}
+			if err := s.cleanAttempt(w.backend, w.attempt); err != nil {
+				return s.recordDiagnostic(ctx, w, err)
+			}
+			_, err := s.DB.ExecContext(ctx, `UPDATE tasks SET state=CASE state WHEN 'cancel_requested' THEN 'cancelled' ELSE 'queued' END, reserved_bytes=0,backend='',started_at=NULL,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND submit_started=0 AND state IN ('dispatching','cancel_requested')`, time.Now().Unix(), w.id, w.attempt)
+			return err
+		}
+	}
 	if w.state == "queued" {
 		if s.SourcePolicy != nil {
 			if err := s.SourcePolicy(ctx, source); err != nil {
@@ -330,7 +377,7 @@ func (s Service) observe(ctx context.Context, w work, o downloaders.Observation,
 		return err
 	}
 	defer tx.Rollback()
-	_, err = tx.ExecContext(ctx, `UPDATE tasks SET job_id=?,state=CASE WHEN state='cancel_requested' THEN state ELSE ? END,progress=?,reserved_bytes=CASE WHEN ? IN ('failed','cancelled') AND state<>'cancel_requested' THEN 0 ELSE max(reserved_bytes,?) END,error_json=?,updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=? AND state IN ('dispatching','running','reconciling','cancel_requested')`, o.JobID, next, o.Progress, next, observed, diagnostic, time.Now().Unix(), w.id, w.attempt)
+	_, err = tx.ExecContext(ctx, `UPDATE tasks SET job_id=?,state=CASE WHEN state='cancel_requested' THEN state ELSE ? END,progress=?,finished_at=CASE WHEN ?='finalizing' THEN COALESCE(finished_at,?) ELSE finished_at END,reserved_bytes=CASE WHEN ? IN ('failed','cancelled') AND state<>'cancel_requested' THEN 0 ELSE max(reserved_bytes,?) END,error_json=?,updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=? AND state IN ('dispatching','running','reconciling','cancel_requested')`, o.JobID, next, o.Progress, next, time.Now().Unix(), next, observed, diagnostic, time.Now().Unix(), w.id, w.attempt)
 	if err != nil {
 		return err
 	}
@@ -348,8 +395,21 @@ func (s Service) recordSubmitError(ctx context.Context, w work, err error) error
 	if errors.As(err, &notSent) {
 		next = "failed"
 	}
-	_, updateErr := s.DB.ExecContext(ctx, `UPDATE tasks SET state=CASE WHEN state='cancel_requested' THEN CASE WHEN ?='failed' THEN 'cancelled' ELSE state END ELSE ? END,reserved_bytes=CASE WHEN ?='failed' THEN 0 ELSE reserved_bytes END,error_json=?,updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=?`, next, next, next, encodeDiagnostic(err, w.id), time.Now().Unix(), w.id, w.attempt)
-	return updateErr
+	tx, updateErr := s.DB.BeginTx(ctx, nil)
+	if updateErr != nil {
+		return updateErr
+	}
+	defer tx.Rollback()
+	_, updateErr = tx.ExecContext(ctx, `UPDATE tasks SET state=CASE WHEN state='cancel_requested' THEN CASE WHEN ?='failed' THEN 'cancelled' ELSE state END ELSE ? END,reserved_bytes=CASE WHEN ?='failed' THEN 0 ELSE reserved_bytes END,error_json=?,updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=?`, next, next, next, encodeDiagnostic(err, w.id), time.Now().Unix(), w.id, w.attempt)
+	if updateErr != nil {
+		return updateErr
+	}
+	if notSent != nil && notSent.Cleanup {
+		if _, updateErr = tx.ExecContext(ctx, `INSERT INTO staging_cleanup(backend,attempt_id,cleanup_after) VALUES(?,?,?) ON CONFLICT(attempt_id) DO NOTHING`, w.backend, w.attempt, time.Now().Unix()); updateErr != nil {
+			return updateErr
+		}
+	}
+	return tx.Commit()
 }
 
 func (s Service) recordDiagnostic(ctx context.Context, w work, err error) error {

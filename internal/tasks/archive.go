@@ -21,22 +21,27 @@ import (
 )
 
 type archiveEntry struct {
-	ID     string          `json:"id"`
-	State  string          `json:"status"`
-	FileID string          `json:"file_id,omitempty"`
-	Error  json.RawMessage `json:"error,omitempty"`
+	ID      string          `json:"id"`
+	State   string          `json:"status"`
+	FileID  string          `json:"file_id,omitempty"`
+	Expires string          `json:"expires_at,omitempty"`
+	Error   json.RawMessage `json:"error,omitempty"`
 }
 
 func scanArchive(row scanner) (archiveEntry, error) {
 	var a archiveEntry
 	var raw []byte
-	err := row.Scan(&a.ID, &a.State, &a.FileID, &raw)
+	var expiry sql.NullInt64
+	err := row.Scan(&a.ID, &a.State, &a.FileID, &raw, &expiry)
+	if expiry.Valid {
+		a.Expires = time.Unix(expiry.Int64, 0).UTC().Format(time.RFC3339)
+	}
 	a.Error = raw
 	return a, err
 }
 
 func (s Service) getArchive(ctx context.Context, owner, id string) (archiveEntry, error) {
-	a, err := scanArchive(s.DB.QueryRowContext(ctx, `SELECT id,state,COALESCE(destination_id,''),error_json FROM archives WHERE id=? AND owner_id=?`, id, owner))
+	a, err := scanArchive(s.DB.QueryRowContext(ctx, `SELECT id,state,COALESCE(destination_id,''),error_json,(SELECT last_access+? FROM files WHERE id=destination_id) FROM archives WHERE id=? AND owner_id=?`, s.ZIPTTL, id, owner))
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, httpapi.NewProblem(404, "archive_not_found", "Archive not found")
 	}
@@ -109,7 +114,7 @@ func (s Service) registerArchives(mux *http.ServeMux) {
 		return nil
 	}))
 	mux.HandleFunc("GET /api/v1/archives", s.authorized(func(w http.ResponseWriter, r *http.Request, p identity.Principal) error {
-		rows, err := s.DB.QueryContext(r.Context(), `SELECT id,state,COALESCE(destination_id,''),error_json FROM archives WHERE owner_id=? ORDER BY created_at DESC,id DESC LIMIT 100`, p.ID)
+		rows, err := s.DB.QueryContext(r.Context(), `SELECT id,state,COALESCE(destination_id,''),error_json,(SELECT last_access+? FROM files WHERE id=destination_id) FROM archives WHERE owner_id=? ORDER BY created_at DESC,id DESC LIMIT 100`, s.ZIPTTL, p.ID)
 		if err != nil {
 			return err
 		}
@@ -356,7 +361,7 @@ func (s Service) cleanExpired(ctx context.Context) error {
 	}
 	defer tx.Rollback()
 	var id, rel string
-	err = tx.QueryRowContext(ctx, `SELECT f.id,f.relative_path FROM files f WHERE ((f.archive_id IS NULL AND f.last_access<=?) OR (f.archive_id IS NOT NULL AND f.created_at<=?)) AND NOT EXISTS(SELECT 1 FROM archive_inputs ai JOIN archives a ON a.id=ai.archive_id WHERE ai.file_id=f.id AND a.state IN ('queued','running')) ORDER BY f.created_at LIMIT 1`, cutoff-s.FileTTL, cutoff-s.ZIPTTL).Scan(&id, &rel)
+	err = tx.QueryRowContext(ctx, `SELECT f.id,f.relative_path FROM files f WHERE ((f.archive_id IS NULL AND f.last_access<=?) OR (f.archive_id IS NOT NULL AND f.last_access<=?)) AND NOT EXISTS(SELECT 1 FROM archive_inputs ai JOIN archives a ON a.id=ai.archive_id WHERE ai.file_id=f.id AND a.state IN ('queued','running')) ORDER BY f.created_at LIMIT 1`, cutoff-s.FileTTL, cutoff-s.ZIPTTL).Scan(&id, &rel)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}

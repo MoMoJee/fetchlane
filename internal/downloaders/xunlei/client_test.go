@@ -5,8 +5,13 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/MoMoJee/fetchlane/internal/downloaders"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/MoMoJee/fetchlane/internal/httpapi"
@@ -14,6 +19,9 @@ import (
 
 func TestE01ObservedRequests(t *testing.T) {
 	var mutations int
+	var fenced atomic.Bool
+	local := t.TempDir()
+	id := strings.Repeat("a", 32)
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		user, pass, ok := r.BasicAuth()
 		if !ok || user != "fixture" || pass != "fixture-password" {
@@ -39,15 +47,22 @@ func TestE01ObservedRequests(t *testing.T) {
 		case "POST /panel/device/info/watch":
 			fmt.Fprint(w, `{"target":"disk"}`)
 		case "GET /panel/drive/v1/files":
-			if r.URL.Query().Get("space") != "disk" || r.URL.Query().Get("parent_id") != "root" {
-				t.Error(r.URL.RawQuery)
+			if r.URL.Query().Get("space") != "disk" {
+				t.Error("wrong space")
 			}
-			fmt.Fprint(w, `{"files":[{"id":"folder-a","name":"attempt-a","params":{"RealPath":"/fixture/attempt-a/","TaskID":"job-a"}}]}`)
-		case "POST /panel/drive/v1/files":
-			if body["kind"] != "drive#folder" || body["parent_id"] != "root" || body["name"] != "attempt-a" {
-				t.Error(body)
+			switch r.URL.Query().Get("parent_id") {
+			case "":
+				fmt.Fprint(w, `{"files":[{"id":"root","name":"managed","params":{"RealPath":"/managed"}}]}`)
+			case "root":
+				if _, err := os.Stat(filepath.Join(local, id)); err != nil {
+					t.Error("application must precreate the folder", err)
+				}
+				fmt.Fprintf(w, `{"files":[{"id":"folder-a","name":%q,"params":{"RealPath":%q}}]}`, id, "/managed/"+id)
+			case "folder-a":
+				fmt.Fprintf(w, `{"files":[{"name":"same","size":297,"params":{"TaskID":"job-a","RealPath":%q}}]}`, "/managed/"+id+"/same")
+			default:
+				t.Error("unexpected file parent")
 			}
-			fmt.Fprint(w, `{"file":{"id":"folder-a"}}`)
 		case "POST /panel/drive/v1/resource/list":
 			if body["page_size"] != float64(1000) || body["urls"] != "https://example.invalid/same" {
 				t.Error(body)
@@ -55,6 +70,9 @@ func TestE01ObservedRequests(t *testing.T) {
 			fmt.Fprint(w, `{"list":{"resources":[{"name":"same","file_size":297,"file_count":1}]}}`)
 		case "POST /panel/drive/v1/task":
 			mutations++
+			if !fenced.Load() {
+				t.Error("task submitted before persistence fence")
+			}
 			params, _ := body["params"].(map[string]any)
 			if body["type"] != "user#download-url" || params["target"] != "disk" || params["parent_folder_id"] != "folder-a" || params["sub_file_index"] != "--1," || body["file_size"] != "297" {
 				t.Error(body)
@@ -83,30 +101,28 @@ func TestE01ObservedRequests(t *testing.T) {
 		t.Fatal(err)
 	}
 	ctx := context.Background()
-	folder, err := c.CreateFolder(ctx, "root", "attempt-a")
-	if err != nil || folder.ID != "folder-a" {
-		t.Fatal(folder, err)
+	adapter := Adapter{Client: c, LocalRoot: local, RemoteRoot: "/managed"}
+	attempt := downloaders.Attempt{ID: id, Folder: id, Source: downloaders.Source{Kind: "url", URL: "https://example.invalid/same"}, BeforeSubmit: func(context.Context) error { fenced.Store(true); return nil }}
+	if _, err := adapter.Submit(ctx, downloaders.Attempt{ID: "../escape", Folder: "../escape"}); err == nil {
+		t.Fatal("unsafe attempt accepted")
 	}
-	files, err := c.Files(ctx, "root", "drive#folder")
-	if err != nil || len(files) != 1 || files[0].Params.TaskID != "job-a" {
-		t.Fatal(files, err)
-	}
-	raw, err := c.Resolve(ctx, "https://example.invalid/same")
-	if err != nil {
-		t.Fatal(err)
-	}
-	resource, err := readResource(raw)
-	if err != nil {
-		t.Fatal(err)
-	}
-	job, err := c.SubmitURL(ctx, folder.ID, "https://example.invalid/same", resource)
-	if err != nil || job.ID != "job-a" || job.Size != 297 {
+	job, err := adapter.Submit(ctx, attempt)
+	if err != nil || job.JobID != "job-a" || job.Total != 297 {
 		t.Fatal(job, err)
 	}
-	if _, err := c.TaskByID(ctx, job.ID); err != nil {
-		t.Fatal(err)
+	if _, err := adapter.Submit(ctx, attempt); err == nil {
+		t.Fatal("existing folder accepted for another submission")
 	}
-	if err := c.RequestCancel(ctx, job.ID); err != nil {
+	replacement := Adapter{Client: c, LocalRoot: local, RemoteRoot: "/managed"}
+	found, err := replacement.Reconcile(ctx, attempt)
+	if err != nil || found.JobID != "job-a" {
+		t.Fatal(found, err)
+	}
+	files, err := replacement.Outputs(ctx, attempt, job.JobID)
+	if err != nil || len(files) != 1 || files[0].RelativePath != id+"/same" {
+		t.Fatal(files, err)
+	}
+	if err := c.RequestCancel(ctx, job.JobID); err != nil {
 		t.Fatal(err)
 	}
 	if mutations != 1 {

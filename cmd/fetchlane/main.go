@@ -122,8 +122,12 @@ func serve(settings config.Settings) error {
 			if err != nil {
 				return err
 			}
-			engines[0].Adapter = xunlei.Adapter{Client: client, RemoteRoot: x.RemoteRoot}
-			engines[0].LocalRoot = x.LocalRoot
+			localRoot := x.LocalRoot
+			if localRoot == "" {
+				localRoot = settings.Storage.SSD.Path
+			}
+			engines[0].Adapter = xunlei.Adapter{Client: client, RemoteRoot: x.RemoteRoot, LocalRoot: localRoot}
+			engines[0].LocalRoot = localRoot
 		}
 		if b := settings.Downloaders.Baidu; b.Enabled {
 			var broker baidu.ShareProvider
@@ -149,7 +153,7 @@ func serve(settings config.Settings) error {
 			if err != nil {
 				return err
 			}
-			engines = append(engines, tasks.Engine{ID: "aria2", LocalRoot: a.LocalRoot, Kinds: []string{"url"}, Slots: a.Slots, Adapter: adapter})
+			engines = append(engines, tasks.Engine{ID: "aria2", Capability: aria2.Capability(), LocalRoot: a.LocalRoot, Kinds: []string{"url"}, Slots: a.Slots, Adapter: adapter})
 		}
 		worker := tasks.New(tasks.Service{DB: db, Identity: service, Engines: engines, MaxRunning: settings.Scheduler.MaxRunning, UserMaxRunning: settings.Scheduler.UserMaxRunning, SSD: settings.Storage.SSD.Path, Persistent: settings.Storage.Persistent.Path, SSDBytes: settings.Storage.SSD.Budget, PersistentBytes: settings.Storage.Persistent.Budget, QuotaBytes: settings.Storage.QuotaBytes, FileTTL: settings.Storage.FileTTL, ZIPTTL: settings.Storage.ZIPTTL, MetricInterface: settings.Metrics.Interface, MetricInterval: time.Duration(settings.Metrics.IntervalSeconds) * time.Second, MetricCgroups: settings.Metrics.Cgroups, SourcePolicy: tasks.PublicURLPolicy(settings.Sources.AllowedHosts), StorageCheck: settings.CheckStorage, StopAt: settings.Storage.SSD.StopAt, ResumeAt: settings.Storage.SSD.ResumeAt})
 		if err := enableTestFixture(settings, &worker); err != nil {

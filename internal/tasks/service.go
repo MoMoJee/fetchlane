@@ -11,6 +11,7 @@ import (
 	"net/http"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,11 +23,12 @@ import (
 )
 
 type Engine struct {
-	LocalRoot string
-	ID        string
-	Kinds     []string
-	Slots     int
-	Adapter   downloaders.Adapter
+	Capability downloaders.Capability
+	LocalRoot  string
+	ID         string
+	Kinds      []string
+	Slots      int
+	Adapter    downloaders.Adapter
 }
 type Service struct {
 	DB                                    *sql.DB
@@ -53,6 +55,16 @@ func New(s Service) Service {
 	s.fileMu = new(sync.RWMutex)
 	s.watermark = new(atomic.Bool)
 	s.metrics = &metricSampler{}
+	for i := range s.Engines {
+		engine := &s.Engines[i]
+		if engine.Capability.Protocols == nil {
+			if slices.Contains(engine.Kinds, "url") {
+				engine.Capability = downloaders.URLCapability()
+			} else {
+				engine.Capability = downloaders.Capability{Protocols: engine.Kinds, Parameters: []downloaders.Parameter{}, ParameterMode: "engine_managed"}
+			}
+		}
+	}
 	return s
 }
 
@@ -99,18 +111,50 @@ func validateSource(s downloaders.Source) bool {
 	}
 }
 
-func (s Service) supports(kind, backend string) bool {
-	for _, engine := range s.Engines {
-		if engine.Adapter == nil || (backend != "" && engine.ID != backend) {
+func (e Engine) supports(source downloaders.Source, selected string) bool {
+	return e.Adapter != nil && (selected == "" || selected == e.ID) && slices.Contains(e.Kinds, source.Kind) && e.Capability.Accepts(source)
+}
+
+type policyReader interface {
+	QueryRowContext(context.Context, string, ...any) *sql.Row
+}
+
+func enginePolicy(ctx context.Context, q policyReader, owner string) ([]string, error) {
+	var raw []byte
+	if err := q.QueryRowContext(ctx, `SELECT (SELECT downloaders_json FROM user_policies WHERE user_id=?)`, owner).Scan(&raw); err != nil {
+		return nil, err
+	}
+	var allowed []string
+	if raw != nil && json.Unmarshal(raw, &allowed) != nil {
+		return nil, errors.New("invalid stored downloader policy")
+	}
+	return allowed, nil
+}
+
+func allowedEngine(allowed []string, id string) bool {
+	return allowed == nil || slices.Contains(allowed, id)
+}
+
+func (s Service) checkSelection(ctx context.Context, q policyReader, owner string, input createInput) error {
+	allowed, err := enginePolicy(ctx, q, owner)
+	if err != nil {
+		return err
+	}
+	var optionErr error
+	for _, e := range s.Engines {
+		if !allowedEngine(allowed, e.ID) || !e.supports(input.Source, input.Selection.Backend) {
 			continue
 		}
-		for _, k := range engine.Kinds {
-			if k == kind {
-				return true
-			}
+		_, err := e.Capability.RPCOptions(input.Options)
+		if err == nil {
+			return nil
 		}
+		optionErr = err
 	}
-	return false
+	if optionErr != nil {
+		return httpapi.NewProblem(422, "unsupported_options", optionErr.Error())
+	}
+	return httpapi.NewProblem(422, "unsupported_source", "No permitted downloader supports this source")
 }
 
 func (s Service) create(ctx context.Context, owner, key string, input createInput) (Task, error) {
@@ -124,9 +168,6 @@ func (s Service) create(ctx context.Context, owner, key string, input createInpu
 		if err := s.SourcePolicy(ctx, input.Source); err != nil {
 			return Task{}, err
 		}
-	}
-	if len(input.Options) > 0 {
-		return Task{}, httpapi.NewProblem(422, "unsupported_options", "No explicit options are enabled for this backend")
 	}
 	if (input.Selection.Mode != "smart" && input.Selection.Mode != "manual") || (input.Selection.Mode == "manual") != (input.Selection.Backend != "") {
 		return Task{}, httpapi.NewProblem(400, "invalid_selection", "Select smart mode or specify one downloader")
@@ -150,8 +191,12 @@ func (s Service) create(ctx context.Context, owner, key string, input createInpu
 			return Task{}, httpapi.NewProblem(409, "idempotency_conflict", "The key is already bound to a different request")
 		}
 	case errors.Is(err, sql.ErrNoRows):
-		if !s.supports(input.Source.Kind, input.Selection.Backend) {
-			return Task{}, httpapi.NewProblem(422, "unsupported_source", "No configured downloader supports this source")
+		if err := s.checkSelection(ctx, tx, owner, input); err != nil {
+			return Task{}, err
+		}
+		options, err := json.Marshal(input.Options)
+		if err != nil {
+			return Task{}, err
 		}
 		taskID = httpapi.RequestID()
 		now := time.Now().Unix()
@@ -159,7 +204,7 @@ func (s Service) create(ctx context.Context, owner, key string, input createInpu
 		if err != nil {
 			return Task{}, err
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO tasks(id,owner_id,source_json,requested_backend,attempt_id,state,created_at,updated_at,source_host) VALUES(?,?,?,?,?,'queued',?,?,?)`, taskID, owner, encoded, input.Selection.Backend, httpapi.RequestID(), now, now, sourceHost(input.Source)); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO tasks(id,owner_id,source_json,requested_backend,attempt_id,state,created_at,updated_at,source_host,options_json) VALUES(?,?,?,?,?,'queued',?,?,?,?)`, taskID, owner, encoded, input.Selection.Backend, httpapi.RequestID(), now, now, sourceHost(input.Source), options); err != nil {
 			return Task{}, err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO task_idempotency VALUES(?,'create',?,?,?)`, owner, key, hash, taskID); err != nil {
@@ -277,7 +322,7 @@ func (s Service) retry(ctx context.Context, owner, id, key string) (Task, error)
 		if state != "failed" && state != "cancelled" {
 			return Task{}, httpapi.NewProblem(409, "retry_state", "Only stopped tasks can be retried")
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,state='queued',backend='',job_id='',progress=0,error_json=NULL,cancel_ack=0,reserved_bytes=0,reason='',started_at=NULL,finished_at=NULL,result_bytes=0,revision=revision+1,updated_at=? WHERE id=? AND owner_id=?`, httpapi.RequestID(), time.Now().Unix(), id, owner); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,state='queued',backend='',job_id='',progress=0,error_json=NULL,cancel_ack=0,submit_started=0,reserved_bytes=0,reason='',started_at=NULL,finished_at=NULL,result_bytes=0,revision=revision+1,updated_at=? WHERE id=? AND owner_id=?`, httpapi.RequestID(), time.Now().Unix(), id, owner); err != nil {
 			return Task{}, err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO task_idempotency VALUES(?,'retry',?,?,?)`, owner, key, id, id); err != nil {
@@ -297,9 +342,13 @@ func (s Service) Register(mux *http.ServeMux) {
 	s.registerArchives(mux)
 	s.registerAdmin(mux)
 	mux.HandleFunc("GET /api/v1/downloaders", s.authorized(func(w http.ResponseWriter, r *http.Request, user identity.Principal) error {
+		allowed, err := enginePolicy(r.Context(), s.DB, user.ID)
+		if err != nil {
+			return err
+		}
 		result := make([]map[string]any, 0, len(s.Engines))
 		for _, engine := range s.Engines {
-			result = append(result, map[string]any{"id": engine.ID, "source_kinds": engine.Kinds, "slots": engine.Slots, "parameters": []string{}, "available": engine.Adapter != nil})
+			result = append(result, map[string]any{"id": engine.ID, "source_kinds": engine.Kinds, "slots": engine.Slots, "parameters": engine.Capability.Parameters, "protocols": engine.Capability.Protocols, "parameter_mode": engine.Capability.ParameterMode, "available": engine.Adapter != nil && allowedEngine(allowed, engine.ID)})
 		}
 		httpapi.WriteJSON(w, 200, map[string]any{"items": result})
 		return nil

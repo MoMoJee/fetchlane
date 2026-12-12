@@ -22,7 +22,7 @@ func enableTestFixture(settings config.Settings, worker *tasks.Service) error {
 	if err != nil || net.ParseIP(host) == nil || !net.ParseIP(host).IsLoopback() {
 		return errors.New("integration fixture requires a loopback listener")
 	}
-	worker.Engines = append(worker.Engines, tasks.Engine{ID: "fixture", Kinds: []string{"url"}, Slots: 4, Adapter: fixtureDownloader{scratch: settings.Storage.SSD.Path}})
+	worker.Engines = append(worker.Engines, tasks.Engine{ID: "fixture", Capability: downloaders.URLCapability(), Kinds: []string{"url"}, Slots: 4, Adapter: fixtureDownloader{scratch: settings.Storage.SSD.Path}})
 	worker.SourcePolicy = func(_ context.Context, source downloaders.Source) error {
 		if source.Kind == "url" && !strings.HasPrefix(source.URL, "https://fetchlane-fixture.invalid/") {
 			return errors.New("integration fixture accepts only its synthetic source host")

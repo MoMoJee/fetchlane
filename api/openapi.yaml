@@ -960,31 +960,39 @@ components:
           - mode
         options:
           type: object
-          additionalProperties: true
+          description: Explicit settings from the selected or eligible downloader's current parameters. Omitted values use backend defaults.
+          additionalProperties:
+            oneOf:
+            - type: integer
+            - type: boolean
       required:
       - source
       - selection
     Downloader:
       type: object
+      required: [id, source_kinds, protocols, slots, available, parameters, parameter_mode]
       properties:
-        id:
-          type: string
-        source_kinds:
-          type: array
-          items:
-            type: string
-        slots:
-          type: integer
-        available:
-          type: boolean
+        id: {type: string}
+        source_kinds: {type: array, items: {type: string}}
+        protocols: {type: array, items: {type: string}}
+        slots: {type: integer, minimum: 0}
+        available: {type: boolean}
         parameters:
           type: array
-          items:
-            type: string
-      required:
-      - id
-      - source_kinds
-      - available
+          items: {$ref: '#/components/schemas/DownloaderParameter'}
+        parameter_mode:
+          type: string
+          enum: [engine_managed, configurable]
+    DownloaderParameter:
+      type: object
+      required: [name, type, label]
+      properties:
+        name: {type: string}
+        type: {type: string, enum: [integer, boolean]}
+        label: {type: string}
+        unit: {type: string}
+        minimum: {type: integer}
+        maximum: {type: integer}
     File:
       type: object
       properties:
@@ -996,6 +1004,7 @@ components:
           type: string
         bytes:
           type: string
+        expires_at: {type: string, format: date-time}
         sha256:
           type: string
       required:
@@ -1004,6 +1013,7 @@ components:
       - name
       - bytes
       - sha256
+      - expires_at
     Archive:
       type: object
       properties:
@@ -1013,6 +1023,7 @@ components:
           type: string
         file_id:
           type: string
+        expires_at: {type: string, format: date-time}
         error:
           $ref: '#/components/schemas/Problem'
       required:

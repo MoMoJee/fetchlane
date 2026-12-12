@@ -5,9 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"math"
+	"os"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
+	"time"
 
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
 	"github.com/MoMoJee/fetchlane/internal/httpapi"
@@ -16,6 +19,7 @@ import (
 type Adapter struct {
 	Client     *Client
 	RemoteRoot string
+	LocalRoot  string
 }
 
 func (a Adapter) rootFolder(ctx context.Context) (NativeFile, error) {
@@ -58,7 +62,12 @@ func (a Adapter) rootFolder(ctx context.Context) (NativeFile, error) {
 	return NativeFile{}, httpapi.NewProblem(502, "xunlei_output_root", "Configured output root was not found")
 }
 
-func (a Adapter) folder(ctx context.Context, name string, create bool) (NativeFile, error) {
+var attemptID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+
+func (a Adapter) folder(ctx context.Context, name string) (NativeFile, error) {
+	if !attemptID.MatchString(name) {
+		return NativeFile{}, errors.New("invalid Xunlei attempt directory")
+	}
 	root, err := a.rootFolder(ctx)
 	if err != nil {
 		return NativeFile{}, err
@@ -69,7 +78,7 @@ func (a Adapter) folder(ctx context.Context, name string, create bool) (NativeFi
 	}
 	var match NativeFile
 	for _, child := range children {
-		if child.Name != name || path.Clean(child.Params.RealPath) != path.Join(a.RemoteRoot, name) {
+		if child.ID == "" || child.Name != name || path.Clean(child.Params.RealPath) != path.Join(a.RemoteRoot, name) {
 			continue
 		}
 		if match.ID != "" {
@@ -80,13 +89,13 @@ func (a Adapter) folder(ctx context.Context, name string, create bool) (NativeFi
 	if match.ID != "" {
 		return match, nil
 	}
-	if create {
-		return a.Client.CreateFolder(ctx, root.ID, name)
-	}
 	return NativeFile{}, downloaders.ErrJobMissing
 }
 
 func (a Adapter) Submit(ctx context.Context, attempt downloaders.Attempt) (downloaders.Observation, error) {
+	if !attemptID.MatchString(attempt.Folder) || attempt.ID != attempt.Folder {
+		return downloaders.Observation{}, &downloaders.Unsubmitted{Err: errors.New("invalid Xunlei attempt directory")}
+	}
 	raw, err := a.Client.Resolve(ctx, attempt.Source.URL)
 	if err != nil {
 		return downloaders.Observation{}, &downloaders.Unsubmitted{Err: err}
@@ -95,15 +104,47 @@ func (a Adapter) Submit(ctx context.Context, attempt downloaders.Attempt) (downl
 	if err != nil {
 		return downloaders.Observation{}, &downloaders.Unsubmitted{Err: err}
 	}
-	folder, err := a.folder(ctx, attempt.Folder, true)
+	root, err := os.OpenRoot(a.LocalRoot)
 	if err != nil {
 		return downloaders.Observation{}, &downloaders.Unsubmitted{Err: err}
+	}
+	err = root.Mkdir(attempt.Folder, 0750)
+	root.Close()
+	if err != nil {
+		return downloaders.Observation{}, &downloaders.Unsubmitted{Err: err}
+	}
+	folder, err := a.waitForFolder(ctx, attempt.Folder)
+	if err != nil {
+		return downloaders.Observation{}, &downloaders.Unsubmitted{Err: err, Cleanup: true}
+	}
+	if attempt.BeforeSubmit != nil {
+		if err := attempt.BeforeSubmit(ctx); err != nil {
+			return downloaders.Observation{}, &downloaders.Unsubmitted{Err: err, Cleanup: true}
+		}
 	}
 	native, err := a.Client.SubmitURL(ctx, folder.ID, attempt.Source.URL, resource)
 	if err != nil {
 		return downloaders.Observation{}, err
 	}
 	return observation(native), nil
+}
+
+func (a Adapter) waitForFolder(ctx context.Context, name string) (NativeFile, error) {
+	ctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	for {
+		item, err := a.folder(ctx, name)
+		if !errors.Is(err, downloaders.ErrJobMissing) {
+			return item, err
+		}
+		timer := time.NewTimer(250 * time.Millisecond)
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return NativeFile{}, httpapi.NewProblem(502, "xunlei_folder_visibility", "Precreated attempt directory did not appear in Xunlei")
+		case <-timer.C:
+		}
+	}
 }
 
 func readResource(raw []byte) (Resource, error) {
@@ -196,7 +237,7 @@ func (a Adapter) Query(ctx context.Context, id string) (downloaders.Observation,
 func (a Adapter) Cancel(ctx context.Context, id string) error { return a.Client.RequestCancel(ctx, id) }
 
 func (a Adapter) Reconcile(ctx context.Context, attempt downloaders.Attempt) (downloaders.Observation, error) {
-	folder, err := a.folder(ctx, attempt.Folder, false)
+	folder, err := a.folder(ctx, attempt.Folder)
 	if err != nil {
 		return downloaders.Observation{}, err
 	}
@@ -238,7 +279,7 @@ func (a Adapter) Reconcile(ctx context.Context, attempt downloaders.Attempt) (do
 }
 
 func (a Adapter) Outputs(ctx context.Context, attempt downloaders.Attempt, id string) ([]downloaders.Output, error) {
-	folder, err := a.folder(ctx, attempt.Folder, false)
+	folder, err := a.folder(ctx, attempt.Folder)
 	if err != nil {
 		return nil, err
 	}
