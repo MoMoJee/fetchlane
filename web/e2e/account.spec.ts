@@ -261,6 +261,8 @@ test('E14 management history, storage and audit are usable at mobile width', asy
   await page.getByLabel('密码').fill('fixture-admin-password');
   await page.getByRole('button', { name: '使用本地账号登录' }).click();
   await page.getByRole('link', { name: '管理', exact: true }).click();
+  await expect(page.getByRole('heading', { name: '资源趋势' })).toHaveCount(0);
+  await page.getByText('资源趋势与系统诊断').click();
   await expect(page.getByRole('heading', { name: '资源趋势' })).toBeVisible();
   await expect(page.getByRole('combobox', { name: '窗口' })).toHaveValue('1h');
   await expect(page.getByText('CPU 累计耗时')).toBeVisible();
@@ -376,6 +378,10 @@ test('overview plots measured data, preserves gaps and links to the matching que
       json: {
         ...actual,
         queue: { running: 5, queued: 3, failed: 2 },
+        activity: { downloading: 4, sampled: 3, bytes_per_second: 3145728 },
+        traffic: { retrieved_bytes_per_second: 0 },
+        downloader_activity: { fixture: { downloading: 4, sampled: 3, bytes_per_second: 3145728 } },
+        top_users: [{ id: 'sample', name: '存储样例', used_bytes: '1048576', quota_bytes: '2097152' }],
         host: {
           cpu_percent: 0,
           memory_used_kib: 1048576,
@@ -406,6 +412,14 @@ test('overview plots measured data, preserves gaps and links to the matching que
   await page.getByLabel('本地账号').fill('fixture-admin');
   await page.getByLabel('密码').fill('fixture-admin-password');
   await page.getByRole('button', { name: '使用本地账号登录' }).click();
+  const operations = page.locator('.operations-dashboard');
+  await expect(operations.getByText('下载总速')).toBeVisible();
+  await expect(operations.getByText('3 MiB/s', { exact: true }).first()).toBeVisible();
+  await expect(operations.getByText('0 B/s', { exact: true })).toBeVisible();
+  await expect(operations.getByText('已采集 3 / 4 项').first()).toBeVisible();
+  await expect(operations.getByRole('link', { name: '存储样例' })).toBeVisible();
+  await expect(operations.locator('.dashboard')).toHaveCount(0);
+  await operations.getByText('资源趋势与系统诊断').click();
   const dashboard = page.locator('.dashboard');
   await expect(dashboard).toContainText('0%');
   await expect(dashboard).toContainText('1 GiB / 2 GiB');
@@ -413,8 +427,9 @@ test('overview plots measured data, preserves gaps and links to the matching que
   await expect(dashboard.getByRole('progressbar', { name: '下行' })).toHaveAttribute('value', '1048576');
   await expect(dashboard.getByRole('progressbar', { name: '上行' })).toHaveCount(0);
   await page.getByText('查看采样数据').click();
-  await expect(page.getByRole('row')).toHaveCount(5);
-  await expect(page.getByRole('table')).toContainText('45%');
+  const samples = page.getByRole('table').filter({ hasText: '样本数' });
+  await expect(samples.getByRole('row')).toHaveCount(5);
+  await expect(samples).toContainText('45%');
   for (const width of [320, 768, 1280]) {
     await page.setViewportSize({ width, height: 900 });
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
@@ -428,13 +443,14 @@ test('administrator verifies and reconnects a downloader account on mobile', asy
   await page.setViewportSize({ width: 390, height: 844 });
   let verified = false;
   let operations = 0;
-  await page.route('**/api/v1/admin/downloaders/xunlei/account', async route => {
-    await route.fulfill({ json: verified
-      ? { status: 'authorized', masked_identity: '例•••', membership: 'platinum', actions: ['reconnect'] }
-      : { status: 'unavailable', actions: ['reconnect'] },
+  await page.route('**/api/v1/admin/downloaders/xunlei/account', async (route) => {
+    await route.fulfill({
+      json: verified
+        ? { status: 'authorized', masked_identity: '例•••', membership: 'platinum', actions: ['reconnect'] }
+        : { status: 'unavailable', actions: ['reconnect'] },
     });
   });
-  await page.route('**/api/v1/admin/downloaders/xunlei/account/actions', async route => {
+  await page.route('**/api/v1/admin/downloaders/xunlei/account/actions', async (route) => {
     expect(route.request().method()).toBe('POST');
     expect(route.request().headers()['x-csrf-token']).toBeTruthy();
     expect(route.request().postDataJSON()).toEqual({ action: 'reconnect' });
@@ -459,5 +475,87 @@ test('administrator verifies and reconnects a downloader account on mobile', asy
   const baidu = page.getByRole('region', { name: '百度网盘后台账号' });
   await expect(baidu.getByText('未配置')).toBeVisible();
   await expect(baidu.getByRole('button')).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+});
+
+test('batch preserves rejected lines and retries without resubmitting successes', async ({ page }) => {
+  await loginFromFixtureIP(page, '192.0.2.29');
+  await page.setViewportSize({ width: 390, height: 844 });
+  const seen: { url: string; key: string; code?: string }[] = [];
+  const name = `batch-ui-${test.info().project.name}.bin`;
+  const fixtureURL = `https://fetchlane-fixture.invalid/${name}?signature=example`;
+  const share = 'https://pan.baidu.com/s/example?pwd=Ab12';
+  await page.route('**/api/v1/downloaders', async (route) => {
+    const response = await route.fetch();
+    const { items } = await response.json();
+    await route.fulfill({
+      response,
+      json: {
+        items: items.map((item: { id: string }) =>
+          item.id === 'baidu'
+            ? {
+                ...item,
+                available: true,
+                source_kinds: ['baidu_share'],
+                protocols: ['baidu_share'],
+                parameters: [],
+              }
+            : item,
+        ),
+      },
+    });
+  });
+  let firstShare = true;
+  await page.route('**/api/v1/tasks', async (route) => {
+    if (route.request().method() !== 'POST') {
+      await route.continue();
+      return;
+    }
+    const source = route.request().postDataJSON().source;
+    seen.push({
+      url: source.url,
+      key: route.request().headers()['idempotency-key'],
+      code: source.extraction_code,
+    });
+    if (source.url === share && firstShare) {
+      firstShare = false;
+      await route.fulfill({ status: 502, json: { code: 'fixture_error' } });
+      return;
+    }
+    if (source.url === share) {
+      await route.fulfill({
+        status: 202,
+        json: {
+          id: 'mock-baidu',
+          status: 'queued',
+          progress: 0,
+          created_at: new Date().toISOString(),
+          revision: 1,
+          title: '示例',
+        },
+      });
+      return;
+    }
+    await route.continue();
+  });
+  await page.goto('/login');
+  await page.getByLabel('本地账号').fill('fixture-user');
+  await page.getByLabel('密码').fill('fixture-user-password');
+  await page.getByRole('button', { name: '使用本地账号登录' }).click();
+  const box = page.getByLabel('下载链接', { exact: true });
+  await box.fill(fixtureURL + '\n\n链接：' + share + '\n提取码：Ab12\n无效行');
+  await page.getByRole('button', { name: '开始下载', exact: true }).click();
+  await expect(page.getByText('2 条未提交，已保留在输入框')).toBeVisible();
+  await expect(box).toHaveValue('链接：' + share + ' 提取码：Ab12\n无效行');
+  await expect(page.getByRole('table', { name: '下载记录' })).not.toContainText('signature=example');
+  await page.getByRole('button', { name: '开始下载', exact: true }).click();
+  await expect(page.getByText('1 条未提交，已保留在输入框')).toBeVisible();
+  await expect(box).toHaveValue('无效行');
+  expect(seen.map((item) => item.url)).toEqual([fixtureURL, share, share]);
+  expect(seen[1].key).toEqual(seen[2].key);
+  expect(seen[1].code).toBe('Ab12');
+  await page.getByRole('table', { name: '下载记录' }).getByRole('link', { name, exact: true }).click();
+  await expect(page.getByText(fixtureURL, { exact: true })).toBeVisible();
+  await expect(page.getByRole('button', { name: '复制', exact: true })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 });

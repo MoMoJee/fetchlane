@@ -86,6 +86,14 @@ func (s Service) registerAdmin(mux *http.ServeMux) {
 				storage["raid_staging_used_bytes"] = strconv.FormatInt(staging.total, 10)
 			}
 		}
+		activity, byDownloader, err := s.liveDownloads(ctx)
+		if err != nil {
+			return err
+		}
+		topUsers, err := s.topUserUsage(ctx)
+		if err != nil {
+			return err
+		}
 		var mem runtime.MemStats
 		runtime.ReadMemStats(&mem)
 		now, host, process, engines := s.readMetrics()
@@ -93,7 +101,7 @@ func (s Service) registerAdmin(mux *http.ServeMux) {
 		process["pid"] = os.Getpid()
 		process["go_goroutines"] = runtime.NumGoroutine()
 		process["go_heap_bytes"] = strconv.FormatUint(mem.HeapAlloc, 10)
-		httpapi.WriteJSON(w, 200, map[string]any{"sampled_at": now, "queue": map[string]int{"queued": queued, "running": running, "failed": failures}, "storage": storage, "process": process, "host": host, "disks": disks, "traffic": traffic, "alerts": s.currentAlerts(now, disks, engines, storage), "downloaders": s.engineSummary(r)})
+		httpapi.WriteJSON(w, 200, map[string]any{"sampled_at": now, "activity": activity, "downloader_activity": byDownloader, "top_users": topUsers, "queue": map[string]int{"queued": queued, "running": running, "failed": failures}, "storage": storage, "process": process, "host": host, "disks": disks, "traffic": traffic, "alerts": s.currentAlerts(now, disks, engines, storage), "downloaders": s.engineSummary(r)})
 		return nil
 	}))
 	mux.HandleFunc("GET /api/v1/admin/downloaders", s.admin(func(w http.ResponseWriter, r *http.Request, _ identity.Principal) error {

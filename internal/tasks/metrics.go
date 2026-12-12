@@ -78,7 +78,13 @@ func (s Service) sampleMetrics(ctx context.Context) {
 			cpuRates(host, s.metrics.host)
 			delta(process, s.metrics.process, "cpu_usage_ns", "cpu_cores", seconds*1e9)
 			for id, item := range engines {
-				delta(item, s.metrics.engines[id], "cpu_usage_usec", "cpu_cores", seconds*1e6)
+				previous := s.metrics.engines[id]
+				delta(item, previous, "cpu_usage_usec", "cpu_cores", seconds*1e6)
+				if amount, ok := counterChange(item, previous, "oom_events"); ok && amount > 0 {
+					item["recent_oom_at"] = now.Unix()
+				} else if last, ok := number(previous["recent_oom_at"]); ok && now.Unix()-int64(last) < 300 {
+					item["recent_oom_at"] = int64(last)
+				}
 			}
 			for _, key := range []string{"retrieved_bytes", "archive_bytes"} {
 				delta(traffic, s.metrics.traffic, key, key+"_per_second", seconds)

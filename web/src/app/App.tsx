@@ -15,6 +15,7 @@ export function IssueMessage({ issue, status }: { issue: Issue; status?: number 
     unauthenticated: '登录失败，请检查账号和密码。',
     login_rate_limit: '登录次数过多，请一分钟后再试。',
     invalid_source: '请检查下载链接或文件信息。',
+    baidu_code_conflict: '链接与另外填写的提取码不一致，请核对后重试。',
     archive_capacity: '已有压缩包正在制作，请稍后再试。',
     file_busy: '正在读取或打包此文件，请稍后重试。',
     file_not_found: '文件已不可用，请刷新文件列表。',

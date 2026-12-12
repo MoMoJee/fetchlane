@@ -184,6 +184,7 @@ func (s Service) create(ctx context.Context, owner, key string, input createInpu
 	if !validKey.MatchString(key) {
 		return Task{}, httpapi.NewProblem(400, "idempotency_key", "A valid Idempotency-Key is required")
 	}
+	originalURL := strings.TrimSpace(input.Source.URL)
 	input.Source = normalizeSource(input.Source)
 	if !validateSource(input.Source) {
 		return Task{}, httpapi.NewProblem(400, "invalid_source", "Source is invalid")
@@ -199,6 +200,16 @@ func (s Service) create(ctx context.Context, owner, key string, input createInpu
 	raw, err := json.Marshal(input)
 	if err != nil {
 		return Task{}, err
+	}
+	if input.Source.Kind == "baidu_share" {
+		code, err := shareExtractionCode(input.Source.URL, input.Source.ExtractionCode)
+		if err != nil {
+			return Task{}, err
+		}
+		if len(code) > 32 {
+			return Task{}, httpapi.NewProblem(400, "invalid_source", "Extraction code is too long")
+		}
+		input.Source.ExtractionCode = code
 	}
 	sum := sha256.Sum256(raw)
 	hash := hex.EncodeToString(sum[:])
@@ -224,7 +235,14 @@ func (s Service) create(ctx context.Context, owner, key string, input createInpu
 		}
 		taskID = httpapi.RequestID()
 		now := time.Now().Unix()
-		encoded, err := json.Marshal(input.Source)
+		stored := struct {
+			downloaders.Source
+			OriginalURL string `json:"original_url,omitempty"`
+		}{Source: input.Source}
+		if originalURL != input.Source.URL {
+			stored.OriginalURL = originalURL
+		}
+		encoded, err := json.Marshal(stored)
 		if err != nil {
 			return Task{}, err
 		}
@@ -460,11 +478,19 @@ func (s Service) Register(mux *http.ServeMux) {
 			if err != nil {
 				return err
 			}
-			status := 200
-			if op != "get" {
-				status = 202
+			if op == "get" {
+				submission, err := s.taskSubmission(r.Context(), user.ID, id, user.Session)
+				if err != nil {
+					return err
+				}
+				w.Header().Set("Cache-Control", "no-store")
+				httpapi.WriteJSON(w, http.StatusOK, struct {
+					Task
+					Submission taskSubmission `json:"submission"`
+				}{t, submission})
+			} else {
+				httpapi.WriteJSON(w, 202, t)
 			}
-			httpapi.WriteJSON(w, status, t)
 			return nil
 		}))
 	}

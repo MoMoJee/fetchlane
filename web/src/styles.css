@@ -1552,3 +1552,64 @@ td:first-child {
 .downloader-account-fields, .downloader-account-actions { display: flex; flex-wrap: wrap; gap: 8px 16px; }
 .downloader-account-fields div { display: grid; gap: 4px; }
 .downloader-account-fields dd { margin: 0; }
+/* Compact, scannable activity logs. Keep column headers with their values on small screens. */
+.log-scroll { overflow-x: auto; margin: 12px 0; border: 1px solid var(--line); border-radius: var(--radius); }
+.log-table { table-layout: auto; }
+.log-table th, .log-table td { width: auto; padding: 9px 12px; text-align: left; vertical-align: middle; }
+.log-table th { color: var(--muted); background: var(--quiet); font-weight: 650; white-space: nowrap; }
+.log-table tr:last-child td { border-bottom: 0; }
+.log-table tbody tr:nth-child(even) { background: #fafbfe; }
+.log-table tbody tr:hover { background: var(--mist); }
+.log-table td { overflow-wrap: anywhere; }
+.log-table td small { display: block; color: var(--muted); }
+.log-time, .log-number, .log-actions { white-space: nowrap; }
+.log-time { color: var(--muted); }
+.log-title { max-width: 29ch; font-weight: 650; }
+.log-table .button { min-height: 34px; padding: 4px 10px; }
+.log-table .retrieve [role='status'] { max-width: 15ch; }
+.log-table pre { white-space: pre-wrap; overflow-wrap: anywhere; max-width: 40ch; }
+.submission-details dl { margin: 0; }
+.submission-details dl > div { display: grid; grid-template-columns: minmax(108px, 24%) 1fr; gap: 12px; padding: 7px 0; border-bottom: 1px solid var(--line); }
+.submission-details dd { margin: 0; overflow-wrap: anywhere; }
+.source-copy { display: flex; flex-wrap: wrap; align-items: start; gap: 8px; }
+.source-copy code { flex: 1 1 24ch; overflow-wrap: anywhere; user-select: all; }
+.link-field textarea { width: 100%; min-height: 84px; resize: vertical; border: 1px solid #bdcced; border-radius: var(--radius); padding: 10px 12px 10px 48px; font: inherit; background: #fff; color: var(--ink); }
+.link-field:has(textarea) .icon { top: 12px; }
+.batch-errors { padding: 10px 14px; margin-top: 14px; border: 1px solid #eabfc3; border-radius: var(--radius); background: #fff5f5; }
+.batch-errors ul { margin-bottom: 0; }
+.batch-errors p { display: inline; padding: 0; }
+.operations-dashboard { display: grid; gap: 17px; margin-top: 18px; }
+.live-cards, .ops-usage { display: grid; gap: 12px; }
+.live-cards { grid-template-columns: repeat(4,minmax(0,1fr)); }
+.ops-usage { grid-template-columns: repeat(2,minmax(0,1fr)); }
+.live-cards > *, .ops-section, .ops-diagnostics, .ops-alerts { min-width: 0; border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; }
+.live-cards > * { display: grid; align-content: start; background: var(--quiet); text-decoration: none; }
+.live-cards > a:hover { background: var(--mist); }
+.live-cards span, .operations-dashboard small { color: var(--muted); }
+.live-cards strong { color: var(--ink); font-size: 1.42rem; overflow-wrap: anywhere; }
+.ops-section h2, .ops-alerts h2 { margin: 0; font-size: 1.05rem; }
+.ops-section .log-scroll { margin-bottom: 0; }
+.ops-alerts { background: #fff3ed; border-color: #ebc1aa; color: #7b3425; }
+.ops-alerts ul { margin: 7px 0 0; padding-left: 20px; }
+.ops-section .gauge { margin-top: 10px; }
+.user-usage-row { display: grid; grid-template-columns: minmax(60px, 1fr) 2fr; align-items: center; gap: 10px; }
+.user-usage-row + .user-usage-row { border-top: 1px solid var(--line); margin-top: 7px; }
+.user-usage-row > a { overflow-wrap: anywhere; }
+.ops-diagnostics > summary { font-weight: 650; }
+.ops-diagnostics[open] > summary { margin-bottom: 14px; }
+@media(max-width: 900px) { .live-cards { grid-template-columns: repeat(2,minmax(0,1fr)); } }
+@media(max-width: 680px) {
+  .ops-usage { grid-template-columns: minmax(0,1fr); }
+  .log-table:has(td[data-label]), .log-table:has(td[data-label]) tbody { display: block; }
+  .log-table:has(td[data-label]) thead { position: absolute; width: 1px; height: 1px; clip-path: inset(50%); overflow: hidden; }
+  .log-table:has(td[data-label]) tr { display: grid; grid-template-columns: repeat(2,minmax(0,1fr)); padding: 7px 10px; }
+  .log-table:has(td[data-label]) tr + tr { border-top: 1px solid var(--line); }
+  .log-table td[data-label] { border: 0; padding: 5px; white-space: normal; }
+  .log-table td[data-label]::before { content: attr(data-label); display: block; color: var(--muted); font-size: 0.78rem; font-weight: 500; }
+  .log-table td.log-title { grid-column: 1 / -1; grid-row: 1; max-width: none; }
+  .log-table td.log-title::before { display: none; }
+  .log-table td.log-actions { align-self: center; }
+  .log-table[aria-label='审计记录'] td.log-actions { grid-column: 1 / -1; }
+  .log-table td.log-actions::before { display: none; }
+  .ops-section, .ops-diagnostics, .live-cards > * { padding: 10px 11px; }
+}

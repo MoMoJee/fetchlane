@@ -59,3 +59,41 @@ export const selectionReasons: Record<string, string> = {
   measured_throughput: '按实测速率和负载选择',
   eligible_capacity: '符合要求且有空闲位置',
 };
+
+export function formatRate(value?: number | null) {
+  return value == null ? '未采集' : `${formatBytes(value)}/s`;
+}
+
+export function downloadEntries(source: string) {
+  const entries: { line: number; input: string }[] = [];
+  for (const [index, raw] of source.replace(/\r\n?/g, '\n').split('\n').entries()) {
+    const input = raw.trim();
+    if (!input) continue;
+    if (/^(?:提取码|访问码|密码|pwd)\s*[:：=]/i.test(input) && entries.length) {
+      const previous = entries[entries.length - 1];
+      const parsed = parsePastedSource(previous.input);
+      if (parsed.baidu && !parsed.code) {
+        previous.input += ` ${input}`;
+        continue;
+      }
+    }
+    entries.push({ line: index + 1, input });
+  }
+  return entries;
+}
+
+export function parsePastedSource(input: string) {
+  const text = input
+    .trim()
+    .replace(/^[<《【（(]([^<>]+)[>》】）)]$/, '$1')
+    .replace(/^链接\s*[:：]\s*/, '');
+  const normalized = text.replace(/^(?=(?:pan|yun)\.baidu\.com\/)/i, 'https://');
+  const share = /https?:\/\/(?:pan|yun)\.baidu\.com(?::\d+)?\/[^\s<>"'，。；、）】]+/i.exec(normalized);
+  if (!share) return { value: normalized, baidu: false, code: '' };
+  const value = share[0];
+  const outside = normalized.slice(0, share.index) + ' ' + normalized.slice(share.index + value.length);
+  // Preserve embedded URLs and reject two independent links on the same line.
+  if (/(?:https?|s?ftp|magnet|thunder|ed2k):/i.test(outside)) return { value: '', baidu: false, code: '' };
+  const code = /(?:提取码|访问码|密码|pwd)\s*[:：=]?\s*([0-9a-z]{4})(?![0-9a-z])/i.exec(outside)?.[1] ?? '';
+  return { value, baidu: true, code };
+}

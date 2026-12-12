@@ -3,6 +3,7 @@ import { Icon } from '../app/Artwork';
 import { useQuery } from '@tanstack/react-query';
 import { useEffect, useRef, useState } from 'react';
 import { Link } from 'react-router';
+import { LogTable, SubmissionDetails } from './Logs';
 import { api, type Issue, type Session } from '../api/client';
 import { ErrorMessage, IssueMessage } from '../app/App';
 import { engineNames, stateNames, selectionReasons, formatBytes } from './transfers';
@@ -195,20 +196,22 @@ export function ResourceHistory({ downloaders }: { downloaders: string[] }) {
 
 export function AdminAudit() {
   const [before, setBefore] = useState('');
+  const [action, setAction] = useState('');
   const query = useQuery({
-    queryKey: ['admin-audit', before],
+    queryKey: ['admin-audit', before, action],
     queryFn: ({ signal }) =>
       api<{
         items: {
           id: number;
           actor_id: string;
+          actor_name?: string;
           action: string;
           subject_id: string;
           created_at: number;
           detail?: unknown;
         }[];
         next_cursor: string;
-      }>(`/api/v1/admin/audit?${new URLSearchParams({ before })}`, { signal }),
+      }>(`/api/v1/admin/audit?${new URLSearchParams({ before, action })}`, { signal }),
   });
   const actions: Record<string, string> = {
     user_created: '创建用户',
@@ -228,26 +231,59 @@ export function AdminAudit() {
   };
   return (
     <>
-      <h2>审计记录</h2>
+      <div className="list-heading">
+        <h2>审计记录</h2>
+        <label>
+          动作
+          <select
+            value={action}
+            onChange={(event) => {
+              setAction(event.target.value);
+              setBefore('');
+            }}
+          >
+            <option value="">全部动作</option>
+            {Object.entries(actions).map(([value, label]) => (
+              <option key={value} value={value}>
+                {label}
+              </option>
+            ))}
+          </select>
+        </label>
+      </div>
       {query.isPending && <p role="status">读取审计…</p>}
       {query.isError && <ErrorMessage error={query.error} />}
-      <ul className="record-list">
-        {query.data?.items.map((e) => (
-          <li key={e.id}>
-            <strong>{actions[e.action] ?? e.action}</strong>
-            <p className="task-meta">
-              {new Date(e.created_at * 1000).toLocaleString()} · {e.actor_id || '系统'} · {e.subject_id}
-            </p>
-            {e.action === 'task_dispatched' && e.detail != null && <DispatchSummary detail={e.detail} />}
-            {e.detail != null && (
-              <details>
-                <summary>原始记录</summary>
-                <pre>{JSON.stringify(e.detail, null, 2)}</pre>
-              </details>
-            )}
-          </li>
-        ))}
-      </ul>
+      {query.data?.items.length ? (
+        <LogTable label="审计记录" columns={['时间', '动作', '操作人', '对象', '详情']}>
+          {query.data.items.map((e) => (
+            <tr role="row" key={e.id}>
+              <td role="cell" data-label="时间" className="log-time">
+                {new Date(e.created_at * 1000).toLocaleString('zh-CN', { hour12: false })}
+              </td>
+              <td role="cell" data-label="动作" className="log-title">
+                <strong>{actions[e.action] ?? e.action}</strong>
+              </td>
+              <td role="cell" data-label="操作人">
+                {e.actor_name || e.actor_id || '系统'}
+              </td>
+              <td role="cell" data-label="对象">
+                {e.subject_id}
+              </td>
+              <td role="cell" data-label="详情" className="log-actions">
+                {e.detail != null ? (
+                  <details>
+                    <summary>原始记录</summary>
+                    {e.action === 'task_dispatched' && <DispatchSummary detail={e.detail} />}
+                    <pre>{JSON.stringify(e.detail, null, 2)}</pre>
+                  </details>
+                ) : (
+                  '—'
+                )}
+              </td>
+            </tr>
+          ))}
+        </LogTable>
+      ) : null}
       {query.data?.items.length === 0 && <p>暂无记录。</p>}
       {before && (
         <button className="secondary" onClick={() => setBefore('')}>
@@ -348,6 +384,7 @@ export function AdminTaskDetail({ id }: { id: string }) {
           native_state?: string;
           failover?: TaskFailover;
         };
+        submission?: components['schemas']['TaskSubmission'];
         owner_id: string;
         owner_name: string;
         requested_backend: string;
@@ -387,6 +424,7 @@ export function AdminTaskDetail({ id }: { id: string }) {
           {data.task.native_state && <p>原生状态 {data.task.native_state}</p>}
           {data.task.error && <IssueMessage issue={data.task.error} />}
           <FailoverNotice failover={data.task.failover} />
+          <SubmissionDetails submission={data.submission} />
         </section>
       )}
     </>

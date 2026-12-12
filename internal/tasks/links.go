@@ -8,6 +8,7 @@ import (
 	"strings"
 
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
+	"github.com/MoMoJee/fetchlane/internal/httpapi"
 )
 
 func normalizeSource(s downloaders.Source) downloaders.Source {
@@ -23,6 +24,26 @@ func normalizeSource(s downloaders.Source) downloaders.Source {
 		}
 	}
 	return s
+}
+
+// Official share URLs can supply the same extraction code as the explicit field.
+func shareExtractionCode(link, explicit string) (string, error) {
+	u, err := url.Parse(link)
+	if err != nil || (!strings.EqualFold(u.Hostname(), "pan.baidu.com") && !strings.EqualFold(u.Hostname(), "yun.baidu.com")) {
+		return explicit, nil
+	}
+	code := strings.TrimSpace(explicit)
+	for _, embedded := range u.Query()["pwd"] {
+		embedded = strings.TrimSpace(embedded)
+		if embedded == "" {
+			continue
+		}
+		if code != "" && code != embedded {
+			return "", httpapi.NewProblem(422, "baidu_code_conflict", "Conflicting Baidu extraction codes")
+		}
+		code = embedded
+	}
+	return code, nil
 }
 
 func decodeThunder(link string) (string, bool) {
@@ -71,8 +92,7 @@ func linkValid(raw string, torrent bool) bool {
 	return false
 }
 
-// Only a display label is returned to the browser. Source credentials and query values
-// stay in the attempt data, even for admins viewing a task.
+// List entries use this display label without including the original URL or its query.
 func taskTitle(encoded []byte) string {
 	var source downloaders.Source
 	if json.Unmarshal(encoded, &source) != nil {

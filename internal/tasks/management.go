@@ -89,8 +89,8 @@ func (s Service) currentAlerts(stamp time.Time, disks map[string]map[string]any,
 		out = append(out, alert{"raid_low_space", "raid", "检查卷余量和过期回收"})
 	}
 	for id, metrics := range engines {
-		if oom, ok := number(metrics["oom_events"]); ok && oom > 0 {
-			out = append(out, alert{"cgroup_oom", id, "检查内存限制及累计 OOM 事件"})
+		if last, ok := number(metrics["recent_oom_at"]); ok && last > 0 {
+			out = append(out, alert{"cgroup_oom", id, "近 5 分钟发生内存不足，请检查下载器内存限制"})
 		}
 		if used, ok := number(metrics["pids"]); ok {
 			if limit, ok := number(metrics["pids_limit"]); ok && limit > 0 && used >= limit {
@@ -101,7 +101,7 @@ func (s Service) currentAlerts(stamp time.Time, disks map[string]map[string]any,
 	return out
 }
 
-func (s Service) adminTask(w http.ResponseWriter, r *http.Request, _ identity.Principal) error {
+func (s Service) adminTask(w http.ResponseWriter, r *http.Request, viewer identity.Principal) error {
 	ctx := r.Context()
 	id := r.PathValue("id")
 	var owner, ownerName, requested, selection, volume, host string
@@ -118,7 +118,12 @@ func (s Service) adminTask(w http.ResponseWriter, r *http.Request, _ identity.Pr
 	if err != nil {
 		return err
 	}
-	httpapi.WriteJSON(w, 200, map[string]any{"task": item, "owner_id": owner, "owner_name": ownerName, "requested_backend": requested, "selection_reason": selection, "staging_volume": volume, "source_host": host, "retries": attempts, "started_at": nullableInt(started), "finished_at": nullableInt(finished)})
+	submission, err := s.taskSubmission(ctx, owner, id, viewer.Session && viewer.ID == owner)
+	if err != nil {
+		return err
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	httpapi.WriteJSON(w, 200, map[string]any{"task": item, "submission": submission, "owner_id": owner, "owner_name": ownerName, "requested_backend": requested, "selection_reason": selection, "staging_volume": volume, "source_host": host, "retries": attempts, "started_at": nullableInt(started), "finished_at": nullableInt(finished)})
 	return nil
 }
 
@@ -138,24 +143,26 @@ func (s Service) adminAudit(w http.ResponseWriter, r *http.Request, _ identity.P
 		}
 		before = parsed
 	}
-	rows, err := s.DB.QueryContext(r.Context(), `SELECT id,COALESCE(actor_id,''),action,subject_id,created_at,detail_json FROM audit_events WHERE id<? ORDER BY id DESC LIMIT 51`, before)
+	action := r.URL.Query().Get("action")
+	rows, err := s.DB.QueryContext(r.Context(), `SELECT id,COALESCE(actor_id,''),COALESCE((SELECT display_name FROM users WHERE users.id=audit_events.actor_id),''),action,subject_id,created_at,detail_json FROM audit_events WHERE id<? AND (?='' OR action=?) ORDER BY id DESC LIMIT 51`, before, action, action)
 	if err != nil {
 		return err
 	}
 	defer rows.Close()
 	type event struct {
-		ID      int64           `json:"id"`
-		Actor   string          `json:"actor_id"`
-		Action  string          `json:"action"`
-		Subject string          `json:"subject_id"`
-		Time    int64           `json:"created_at"`
-		Detail  json.RawMessage `json:"detail,omitempty"`
+		ID        int64           `json:"id"`
+		Actor     string          `json:"actor_id"`
+		ActorName string          `json:"actor_name,omitempty"`
+		Action    string          `json:"action"`
+		Subject   string          `json:"subject_id"`
+		Time      int64           `json:"created_at"`
+		Detail    json.RawMessage `json:"detail,omitempty"`
 	}
 	items := []event{}
 	for rows.Next() {
 		var e event
 		var detail []byte
-		if err := rows.Scan(&e.ID, &e.Actor, &e.Action, &e.Subject, &e.Time, &detail); err != nil {
+		if err := rows.Scan(&e.ID, &e.Actor, &e.ActorName, &e.Action, &e.Subject, &e.Time, &detail); err != nil {
 			return err
 		}
 		e.Detail = detail

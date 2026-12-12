@@ -53,8 +53,12 @@ func TestE14MinuteHistoryRetainsMeasuredZeroAndPrunesExpired(t *testing.T) {
 	s.StopAt = 1000
 	disks := map[string]map[string]any{"raid": {"disk_available_bytes": 1}}
 	s.MetricRAIDLowBytes = 10
-	engines := map[string]map[string]any{"fixture": {"oom_events": "1", "pids": "10", "pids_limit": "10"}}
+	engines := map[string]map[string]any{"fixture": {"oom_events": "1", "recent_oom_at": time.Now().Unix(), "pids": "10", "pids_limit": "10"}}
 	if items := s.currentAlerts(time.Now(), disks, engines, storage); len(items) != 4 {
+		t.Fatal(items)
+	}
+	delete(engines["fixture"], "recent_oom_at")
+	if items := s.currentAlerts(time.Now(), disks, engines, storage); len(items) != 3 {
 		t.Fatal(items)
 	}
 	if items := s.currentAlerts(time.Now().Add(-31*time.Second), disks, engines, storage); len(items) != 1 || items[0].Code != "telemetry_stale" {

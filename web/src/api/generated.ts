@@ -876,6 +876,7 @@ export interface components {
                 /** Format: int64 */
                 id: number;
                 actor_id: string;
+                actor_name?: string;
                 subject_id: string;
                 action: string;
                 /** Format: int64 */
@@ -889,8 +890,29 @@ export interface components {
             source_policy: string;
             strategies: string[];
         };
+        TaskSubmission: {
+            kind: string;
+            /** @description Original source URL visible to the signed-in owner. */
+            url?: string;
+            path?: string;
+            file_id?: string;
+            name?: string;
+            has_extraction_code?: boolean;
+            source_private?: boolean;
+            requested_backend?: string;
+            options?: {
+                [key: string]: boolean | number;
+            };
+        };
+        DownloadActivity: {
+            downloading: number;
+            sampled: number;
+            /** @description Sum of fresh task rates. Null when all active downloads lack samples. */
+            bytes_per_second: number | null;
+        };
         AdminTaskDetail: {
             task: components["schemas"]["Task"];
+            submission?: components["schemas"]["TaskSubmission"];
             owner_id: string;
             owner_name?: string;
             requested_backend: string;
@@ -1226,7 +1248,9 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content: {
-                    "application/json": components["schemas"]["Task"];
+                    "application/json": components["schemas"]["Task"] & {
+                        submission: components["schemas"]["TaskSubmission"];
+                    };
                 };
             };
             /** @description Error */
@@ -1761,6 +1785,7 @@ export interface operations {
         parameters: {
             query?: {
                 before?: string;
+                action?: string;
             };
             header?: never;
             path?: never;
@@ -1957,6 +1982,17 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
+                        activity?: components["schemas"]["DownloadActivity"];
+                        downloader_activity?: {
+                            [key: string]: components["schemas"]["DownloadActivity"];
+                        };
+                        top_users?: {
+                            id: string;
+                            name: string;
+                            used_bytes: string;
+                            quota_bytes: string;
+                        }[];
+                    } & {
                         [key: string]: unknown;
                     };
                 };
