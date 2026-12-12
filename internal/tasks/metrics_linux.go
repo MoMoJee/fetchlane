@@ -2,6 +2,7 @@ package tasks
 
 import (
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
@@ -51,5 +52,42 @@ func hostMetrics(network string) map[string]any {
 			}
 		}
 	}
+	if entries, err := os.ReadDir("/proc"); err == nil {
+		var count int
+		for _, entry := range entries {
+			if _, err := strconv.Atoi(entry.Name()); err == nil && entry.IsDir() {
+				count++
+			}
+		}
+		out["process_count"] = count
+	}
 	return out
+}
+
+func backendMetrics(path string) map[string]any {
+	info := map[string]any{"source": "cgroup_v2", "status": "missing"}
+	if path == "" {
+		return info
+	}
+	if !filepath.IsAbs(path) {
+		info["reason"] = "invalid cgroup path"
+		return info
+	}
+	if raw, err := os.ReadFile(filepath.Join(path, "cpu.stat")); err == nil {
+		for _, line := range strings.Split(string(raw), "\n") {
+			fields := strings.Fields(line)
+			if len(fields) == 2 && fields[0] == "usage_usec" {
+				info["cpu_usage_usec"] = fields[1]
+			}
+		}
+	}
+	for key, name := range map[string]string{"memory_bytes": "memory.current", "pids": "pids.current"} {
+		if raw, err := os.ReadFile(filepath.Join(path, name)); err == nil {
+			info[key] = strings.TrimSpace(string(raw))
+		}
+	}
+	if len(info) > 2 {
+		info["status"] = "available"
+	}
+	return info
 }

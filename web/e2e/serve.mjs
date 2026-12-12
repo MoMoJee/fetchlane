@@ -23,11 +23,11 @@ function run(program, args, input) {
   if (result.error || result.status !== 0) throw result.error ?? new Error(`${program} exited with ${result.status}`);
 }
 try {
-  run('go', ['build', '-o', app, './cmd/fetchlane']);
+  run('go', ['build', '-tags=integration', '-o', app, './cmd/fetchlane']);
   run(app, ['migrate', 'apply', '--config', configFile]);
   run(app, ['user', 'create', '--config', configFile, '--name', 'fixture-admin', '--role', 'admin'], 'fixture-admin-password\n');
   run(app, ['user', 'create', '--config', configFile, '--name', 'fixture-user'], 'fixture-user-password\n');
-  const processHandle = spawn(app, ['serve', '--config', configFile], { cwd: workDir, env, stdio: 'inherit' });
+  const processHandle = spawn(app, ['serve', '--config', configFile], { cwd: workDir, stdio: 'inherit', env: { ...env, FETCHLANE_TEST_FIXTURE: '1' } });
   function stop() { processHandle.kill(); }
   process.on('SIGINT', stop);
   process.on('SIGTERM', stop);

@@ -37,3 +37,29 @@ test('E04 administrator issues and revokes a token', async ({ page, request }) =
   await expect(page.getByRole('listitem').filter({ hasText: label })).toContainText('已撤销');
   expect((await request.get('/api/v1/downloaders', { headers })).status()).toBe(401);
 });
+
+
+test('E05/E07/E13 browser download, native Range, and archive', async ({ page }) => {
+  await page.goto('/login');
+  await page.getByLabel('本地账号').fill('fixture-user');
+  await page.getByLabel('密码').fill('fixture-user-password');
+  await page.getByRole('button', { name: '使用本地账号登录' }).click();
+  await page.getByRole('link', { name: '提交下载' }).click();
+  await page.getByLabel('URL', { exact: true }).fill(`https://fetchlane-fixture.invalid/${test.info().project.name}/same.bin`);
+  await page.getByRole('button', { name: '提交', exact: true }).click();
+  await expect(page.getByRole('link', { name: '查看成品' })).toBeVisible({ timeout: 15_000 });
+  const task = page.url().split('/').at(-1);
+  const listed = await page.request.get('/api/v1/files');
+  const data = await listed.json() as { items: { task_id: string; id: string; name: string }[] };
+  const file = data.items.find(item => item.task_id === task);
+  expect(file?.name).toBe('same.bin');
+  const part = await page.request.get(`/api/v1/files/${file?.id}/content`, { headers: { Range: 'bytes=0-4' } });
+  expect(part.status()).toBe(206);
+  expect(await part.text()).toBe('https');
+  const session = await (await page.request.get('/api/v1/session')).json() as { csrf: string };
+  const archive = await page.request.post('/api/v1/archives', { headers: { 'X-CSRF-Token': session.csrf, 'Idempotency-Key': `archive-${task}`, Origin: 'http://127.0.0.1:8091' }, data: { file_ids: [file?.id] } });
+  expect(archive.status()).toBe(202);
+  const { id } = await archive.json() as { id: string };
+  await page.goto(`/archives/${id}`);
+  await expect(page.getByRole('link', { name: '取回 ZIP' })).toBeVisible({ timeout: 15_000 });
+});

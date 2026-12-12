@@ -28,8 +28,8 @@ func TestE01ObservedRequests(t *testing.T) {
 		if r.Header.Get("pan-auth") != "fixture-session" {
 			t.Error("missing native session")
 		}
-		if r.URL.Path != "/panel/device/info/watch" && r.Header.Get("device-space") != "disk" {
-			t.Error("missing target header")
+		if r.Header.Get("device-space") != "" {
+			t.Error("device-space must be per-endpoint, not a transport header")
 		}
 		var body map[string]any
 		if r.Method == "POST" {
@@ -49,14 +49,14 @@ func TestE01ObservedRequests(t *testing.T) {
 			}
 			fmt.Fprint(w, `{"file":{"id":"folder-a"}}`)
 		case "POST /panel/drive/v1/resource/list":
-			if body["page_size"] != float64(100) || len(body["urls"].([]any)) != 1 {
+			if body["page_size"] != float64(1000) || body["urls"] != "https://example.invalid/same" {
 				t.Error(body)
 			}
-			fmt.Fprint(w, `{"resources":[{"name":"same","file_name":"same"}]}`)
+			fmt.Fprint(w, `{"list":{"resources":[{"name":"same","file_size":297,"file_count":1}]}}`)
 		case "POST /panel/drive/v1/task":
 			mutations++
 			params, _ := body["params"].(map[string]any)
-			if body["type"] != "user#download-url" || params["target"] != "disk" || params["parent_folder_id"] != "folder-a" {
+			if body["type"] != "user#download-url" || params["target"] != "disk" || params["parent_folder_id"] != "folder-a" || params["sub_file_index"] != "--1," || body["file_size"] != "297" {
 				t.Error(body)
 			}
 			fmt.Fprint(w, `{"task":{"id":"job-a","phase":"PHASE_TYPE_PENDING","file_size":"297"}}`)
@@ -91,10 +91,15 @@ func TestE01ObservedRequests(t *testing.T) {
 	if err != nil || len(files) != 1 || files[0].Params.TaskID != "job-a" {
 		t.Fatal(files, err)
 	}
-	if _, err := c.Resolve(ctx, "https://example.invalid/same"); err != nil {
+	raw, err := c.Resolve(ctx, "https://example.invalid/same")
+	if err != nil {
 		t.Fatal(err)
 	}
-	job, err := c.SubmitURL(ctx, folder.ID, "https://example.invalid/same", Resource{Name: "same", FileName: "same", FileSize: json.RawMessage(`"297"`)})
+	resource, err := readResource(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	job, err := c.SubmitURL(ctx, folder.ID, "https://example.invalid/same", resource)
 	if err != nil || job.ID != "job-a" || job.Size != 297 {
 		t.Fatal(job, err)
 	}

@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"log/slog"
 	"net/http"
+	"net/netip"
 	"os"
 	"os/signal"
 	"strings"
@@ -81,12 +82,16 @@ func serve(settings config.Settings) error {
 	var ready func() error
 	var taskService *tasks.Service
 	if settings.Database.Path != "" {
+		lock, err := store.LockDatabase(settings.Database.Path)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
 		if err := settings.CheckStorage(); err != nil {
 			return err
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
-		var err error
 		db, err = store.Open(ctx, settings.Database.Path)
 		if err != nil {
 			return err
@@ -95,7 +100,15 @@ func serve(settings config.Settings) error {
 		if err := store.RequireCurrent(ctx, db); err != nil {
 			return err
 		}
-		service := identity.Service{DB: db, Origin: settings.Server.Origin}
+		proxies := make([]netip.Prefix, 0, len(settings.Server.TrustedProxies))
+		for _, text := range settings.Server.TrustedProxies {
+			prefix, err := netip.ParsePrefix(text)
+			if err != nil {
+				return err
+			}
+			proxies = append(proxies, prefix)
+		}
+		service := identity.Service{DB: db, Origin: settings.Server.Origin, TrustedProxies: proxies}
 		var oidc *identity.OIDCProvider
 		if conf := settings.Identity.OIDC; conf.Issuer != "" {
 			oidc, err = identity.DiscoverOIDC(ctx, conf.Issuer, conf.ClientID, os.Getenv(conf.ClientSecretEnv), settings.Server.Origin)
@@ -138,7 +151,10 @@ func serve(settings config.Settings) error {
 			}
 			engines = append(engines, tasks.Engine{ID: "aria2", LocalRoot: a.LocalRoot, Kinds: []string{"url"}, Slots: a.Slots, Adapter: adapter})
 		}
-		worker := tasks.New(tasks.Service{DB: db, Identity: service, Engines: engines, MaxRunning: settings.Scheduler.MaxRunning, UserMaxRunning: settings.Scheduler.UserMaxRunning, SSD: settings.Storage.SSD.Path, Persistent: settings.Storage.Persistent.Path, SSDBytes: settings.Storage.SSD.Budget, PersistentBytes: settings.Storage.Persistent.Budget, QuotaBytes: settings.Storage.QuotaBytes, FileTTL: settings.Storage.FileTTL, ZIPTTL: settings.Storage.ZIPTTL, MetricInterface: settings.Metrics.Interface, SourcePolicy: tasks.PublicURLPolicy(settings.Sources.AllowedHosts), StorageCheck: settings.CheckStorage, StopAt: settings.Storage.SSD.StopAt, ResumeAt: settings.Storage.SSD.ResumeAt})
+		worker := tasks.New(tasks.Service{DB: db, Identity: service, Engines: engines, MaxRunning: settings.Scheduler.MaxRunning, UserMaxRunning: settings.Scheduler.UserMaxRunning, SSD: settings.Storage.SSD.Path, Persistent: settings.Storage.Persistent.Path, SSDBytes: settings.Storage.SSD.Budget, PersistentBytes: settings.Storage.Persistent.Budget, QuotaBytes: settings.Storage.QuotaBytes, FileTTL: settings.Storage.FileTTL, ZIPTTL: settings.Storage.ZIPTTL, MetricInterface: settings.Metrics.Interface, MetricInterval: time.Duration(settings.Metrics.IntervalSeconds) * time.Second, MetricCgroups: settings.Metrics.Cgroups, SourcePolicy: tasks.PublicURLPolicy(settings.Sources.AllowedHosts), StorageCheck: settings.CheckStorage, StopAt: settings.Storage.SSD.StopAt, ResumeAt: settings.Storage.SSD.ResumeAt})
+		if err := enableTestFixture(settings, &worker); err != nil {
+			return err
+		}
 		taskService = &worker
 		register = func(mux *http.ServeMux) { service.Register(mux, oidc); worker.Register(mux) }
 		ready = func() error {
@@ -205,6 +221,13 @@ func maintenance(args []string) error {
 		}
 		return json.NewEncoder(os.Stdout).Encode(map[string]any{"status": "valid", "scheduler": settings.Scheduler, "user_quota_bytes": settings.Storage.QuotaBytes, "oidc_configured": settings.Identity.OIDC.Issuer != ""})
 	}
+	if args[0] == "migrate" && args[1] == "apply" {
+		lock, err := store.LockDatabase(settings.Database.Path)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
+	}
 	db, err := store.Open(ctx, settings.Database.Path)
 	if err != nil {
 		return err
@@ -270,6 +293,11 @@ func backup(args []string) error {
 		if err := s.CheckStorage(); err != nil {
 			return err
 		}
+		lock, err := store.LockDatabase(s.Database.Path)
+		if err != nil {
+			return err
+		}
+		defer lock.Close()
 		ctx := context.Background()
 		db, err := store.Open(ctx, s.Database.Path)
 		if err != nil {

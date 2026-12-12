@@ -139,9 +139,6 @@ func (c *Client) request(ctx context.Context, method, path string, query url.Val
 	if token != "" {
 		req.Header.Set("pan-auth", token)
 	}
-	if target != "" {
-		req.Header.Set("device-space", target)
-	}
 	res, err := c.http.Do(req)
 	if err != nil {
 		return nil, &httpapi.Problem{Status: 502, Code: "xunlei_transport", Source: "xunlei", RawMessage: "Xunlei transport did not confirm a response", Retryable: method == http.MethodGet}

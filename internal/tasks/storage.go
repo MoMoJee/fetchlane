@@ -116,7 +116,7 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE tasks SET state='ready',progress=100,error_json=NULL,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND state='finalizing'`, time.Now().Unix(), w.id, w.attempt)
+	result, err := tx.ExecContext(ctx, `UPDATE tasks SET state='ready',progress=100,result_bytes=?,reserved_bytes=0,reason='',finished_at=?,error_json=NULL,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND state='finalizing'`, total, time.Now().Unix(), time.Now().Unix(), w.id, w.attempt)
 	if err != nil {
 		return err
 	}
@@ -133,10 +133,10 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 			return err
 		}
 	}
-	if err := tx.Commit(); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO staging_cleanup(backend,attempt_id,cleanup_after) VALUES(?,?,?) ON CONFLICT(attempt_id) DO NOTHING`, w.backend, w.attempt, time.Now().Unix()); err != nil {
 		return err
 	}
-	return s.cleanAttempt(w.backend, w.attempt)
+	return tx.Commit()
 }
 
 func publishFile(source, target *os.Root, rel string, expected int64) (string, error) {
@@ -284,4 +284,26 @@ func (w *downloadResponse) Write(b []byte) (int, error) {
 	w.bytes += int64(n)
 	w.failed = w.failed || err != nil
 	return n, err
+}
+
+func (s Service) cleanupStaleAttempts(ctx context.Context) error {
+	var backend, attempt string
+	err := s.DB.QueryRowContext(ctx, `SELECT backend,attempt_id FROM staging_cleanup WHERE cleanup_after<=? ORDER BY cleanup_after LIMIT 1`, time.Now().Unix()).Scan(&backend, &attempt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if s.StorageCheck != nil {
+		if err := s.StorageCheck(); err != nil {
+			return err
+		}
+	}
+	if err := s.cleanAttempt(backend, attempt); err != nil {
+		_, _ = s.DB.ExecContext(ctx, `UPDATE staging_cleanup SET cleanup_after=? WHERE attempt_id=?`, time.Now().Add(time.Minute).Unix(), attempt)
+		return err
+	}
+	_, err = s.DB.ExecContext(ctx, `DELETE FROM staging_cleanup WHERE attempt_id=?`, attempt)
+	return err
 }

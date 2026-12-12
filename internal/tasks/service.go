@@ -41,6 +41,9 @@ type Service struct {
 	StopAt, ResumeAt                      int64
 	watermark                             *atomic.Bool
 	MetricInterface                       string
+	MetricInterval                        time.Duration
+	MetricCgroups                         map[string]string
+	metrics                               *metricSampler
 	publishMu                             *sync.Mutex
 	fileMu                                *sync.RWMutex
 }
@@ -49,6 +52,7 @@ func New(s Service) Service {
 	s.publishMu = new(sync.Mutex)
 	s.fileMu = new(sync.RWMutex)
 	s.watermark = new(atomic.Bool)
+	s.metrics = &metricSampler{}
 	return s
 }
 
@@ -60,6 +64,7 @@ type Task struct {
 	Time     string          `json:"created_at"`
 	Revision int             `json:"revision"`
 	Error    json.RawMessage `json:"error,omitempty"`
+	Reason   string          `json:"queue_reason,omitempty"`
 }
 
 type createInput struct {
@@ -154,7 +159,7 @@ func (s Service) create(ctx context.Context, owner, key string, input createInpu
 		if err != nil {
 			return Task{}, err
 		}
-		if _, err = tx.ExecContext(ctx, `INSERT INTO tasks(id,owner_id,source_json,requested_backend,attempt_id,state,created_at,updated_at) VALUES(?,?,?,?,?,'queued',?,?)`, taskID, owner, encoded, input.Selection.Backend, httpapi.RequestID(), now, now); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO tasks(id,owner_id,source_json,requested_backend,attempt_id,state,created_at,updated_at,source_host) VALUES(?,?,?,?,?,'queued',?,?,?)`, taskID, owner, encoded, input.Selection.Backend, httpapi.RequestID(), now, now, sourceHost(input.Source)); err != nil {
 			return Task{}, err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO task_idempotency VALUES(?,'create',?,?,?)`, owner, key, hash, taskID); err != nil {
@@ -169,7 +174,7 @@ func (s Service) create(ctx context.Context, owner, key string, input createInpu
 	return s.get(ctx, owner, taskID)
 }
 
-const taskFields = `id,state,backend,progress,created_at,revision,error_json`
+const taskFields = `id,state,backend,progress,created_at,revision,error_json,reason`
 
 type scanner interface{ Scan(...any) error }
 
@@ -177,7 +182,7 @@ func scanTask(row scanner) (Task, error) {
 	var t Task
 	var timestamp int64
 	var errorJSON []byte
-	err := row.Scan(&t.ID, &t.State, &t.Backend, &t.Progress, &timestamp, &t.Revision, &errorJSON)
+	err := row.Scan(&t.ID, &t.State, &t.Backend, &t.Progress, &timestamp, &t.Revision, &errorJSON, &t.Reason)
 	t.Time = time.Unix(timestamp, 0).UTC().Format(time.RFC3339)
 	t.Error = errorJSON
 	return t, err
@@ -272,7 +277,7 @@ func (s Service) retry(ctx context.Context, owner, id, key string) (Task, error)
 		if state != "failed" && state != "cancelled" {
 			return Task{}, httpapi.NewProblem(409, "retry_state", "Only stopped tasks can be retried")
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,state='queued',backend='',job_id='',progress=0,error_json=NULL,cancel_ack=0,revision=revision+1,updated_at=? WHERE id=? AND owner_id=?`, httpapi.RequestID(), time.Now().Unix(), id, owner); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,state='queued',backend='',job_id='',progress=0,error_json=NULL,cancel_ack=0,reserved_bytes=0,reason='',started_at=NULL,finished_at=NULL,result_bytes=0,revision=revision+1,updated_at=? WHERE id=? AND owner_id=?`, httpapi.RequestID(), time.Now().Unix(), id, owner); err != nil {
 			return Task{}, err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO task_idempotency VALUES(?,'retry',?,?,?)`, owner, key, id, id); err != nil {
@@ -369,4 +374,12 @@ func (s Service) scratch(backend string) string {
 		}
 	}
 	return s.SSD
+}
+
+func sourceHost(source downloaders.Source) string {
+	u, _ := url.Parse(source.URL)
+	if u != nil {
+		return strings.ToLower(u.Hostname())
+	}
+	return ""
 }

@@ -477,6 +477,7 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             revision: number;
+            queue_reason?: string;
             error?: components["schemas"]["Problem"];
         };
         Source: {

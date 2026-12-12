@@ -94,7 +94,7 @@ func (c *Client) CreateFolder(ctx context.Context, parent, name string) (NativeF
 
 func (c *Client) Resolve(ctx context.Context, source string) (json.RawMessage, error) {
 	var body json.RawMessage
-	err := c.invoke(ctx, http.MethodPost, "/drive/v1/resource/list", nil, map[string]any{"page_size": 100, "urls": []string{source}}, &body, false)
+	err := c.invoke(ctx, http.MethodPost, "/drive/v1/resource/list", nil, map[string]any{"page_size": 1000, "urls": source}, &body, false)
 	return body, err
 }
 
@@ -106,7 +106,7 @@ func (c *Client) SubmitURL(ctx context.Context, folder, source string, r Resourc
 	if folder == "" || source == "" || r.Name == "" || r.FileName == "" {
 		return Task{}, errors.New("incomplete Xunlei resource or destination")
 	}
-	params := map[string]any{"target": space, "url": source, "parent_folder_id": folder, "mime_type": r.MIMEType, "file_id": r.FileID, "total_file_count": nativeDecimal(r.TotalFileCount, "1"), "sub_file_index": nativeDecimal(r.SubFileIndex, "0")}
+	params := map[string]any{"target": space, "url": source, "parent_folder_id": folder, "mime_type": r.MIMEType, "file_id": r.FileID, "total_file_count": nativeDecimal(r.TotalFileCount, "1"), "sub_file_index": nativeDecimal(r.SubFileIndex, "--1,")}
 	data := map[string]any{"type": "user#download-url", "name": r.Name, "file_name": r.FileName, "file_size": nativeDecimal(r.FileSize, "0"), "space": space, "params": params}
 	var out struct {
 		Task Task `json:"task"`

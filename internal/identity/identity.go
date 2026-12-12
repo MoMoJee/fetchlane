@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"net/http"
+	"net/netip"
 	"regexp"
 	"strings"
 	"time"
@@ -36,8 +37,9 @@ type Principal struct {
 }
 
 type Service struct {
-	DB     *sql.DB
-	Origin string
+	DB             *sql.DB
+	Origin         string
+	TrustedProxies []netip.Prefix
 }
 
 func Secret() string {
@@ -197,6 +199,24 @@ func (s Service) Authenticate(r *http.Request) (Principal, error) {
 		return Principal{}, unauthenticated()
 	}
 	return principal, err
+}
+
+func (s Service) ClientIP(r *http.Request) string {
+	peer, err := netip.ParseAddrPort(r.RemoteAddr)
+	if err != nil {
+		return r.RemoteAddr
+	}
+	ip := peer.Addr().Unmap()
+	for _, prefix := range s.TrustedProxies {
+		if prefix.Contains(ip) {
+			forwarded, err := netip.ParseAddr(r.Header.Get("X-Real-IP"))
+			if err == nil && forwarded.Zone() == "" {
+				return forwarded.Unmap().String()
+			}
+			break
+		}
+	}
+	return ip.String()
 }
 
 func (s Service) CheckOrigin(r *http.Request) bool {

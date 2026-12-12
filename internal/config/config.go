@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -15,8 +16,9 @@ import (
 
 type Settings struct {
 	Server struct {
-		Listen string `json:"listen"`
-		Origin string `json:"origin"`
+		Listen         string   `json:"listen"`
+		Origin         string   `json:"origin"`
+		TrustedProxies []string `json:"trusted_proxies"`
 	} `json:"server"`
 	Database struct {
 		Path string `json:"path"`
@@ -44,8 +46,9 @@ type Settings struct {
 		AllowedHosts []string `json:"allowed_hosts"`
 	} `json:"sources"`
 	Metrics struct {
-		Interface       string `json:"interface"`
-		IntervalSeconds int    `json:"interval_seconds"`
+		Interface       string            `json:"interface"`
+		Cgroups         map[string]string `json:"downloader_cgroups"`
+		IntervalSeconds int               `json:"interval_seconds"`
 	} `json:"metrics"`
 	Recovery struct {
 		CheckpointSeconds int `json:"max_checkpoint_interval_seconds"`
@@ -150,6 +153,12 @@ func decode(r io.Reader, s *Settings) error {
 func (s Settings) validate() error {
 	if s.Server.Listen == "" || s.Scheduler.MaxRunning < 1 || s.Scheduler.UserMaxRunning < 1 || s.Scheduler.UserMaxRunning > s.Scheduler.MaxRunning {
 		return fmt.Errorf("invalid listen address or scheduler limits")
+	}
+	for _, cidr := range s.Server.TrustedProxies {
+		prefix, err := netip.ParsePrefix(cidr)
+		if err != nil || prefix.Bits() == 0 {
+			return fmt.Errorf("trusted proxy entries require specific IP prefixes")
+		}
 	}
 	if s.Server.Origin != "" {
 		u, err := url.Parse(s.Server.Origin)

@@ -5,9 +5,10 @@ import { api, type Session } from '../api/client';
 import { ErrorMessage } from '../app/App';
 
 type Engine = { id: string; available: boolean; slots: number; source_kinds: string[] };
-type Task = { id: string; status: string; progress: number; created_at: string; downloader_id?: string; error?: { code?: unknown; raw_message?: string; http_status?: unknown; errno?: unknown } };
+type Task = { id: string; status: string; progress: number; created_at: string; downloader_id?: string; queue_reason?: string; error?: { code?: unknown; raw_message?: string; http_status?: unknown; errno?: unknown } };
 type FileItem = { id: string; task_id: string; name: string; bytes: string; sha256: string };
 const stateNames: Record<string,string> = { queued:'排队',dispatching:'派发中',running:'下载中',reconciling:'待对账',finalizing:'移交中',ready:'已完成',failed:'失败',cancel_requested:'取消中',cancelled:'已取消' };
+const waitingNames: Record<string,string> = {user_quota:'用户配额不足',platform_concurrency:'平台并发已满',user_concurrency:'用户并发已满',ssd_watermark:'SSD 到达水位',ssd_budget:'暂存预算不足',persistent_budget:'持久卷预算不足',downloader_capacity:'下载器槽位已满',no_eligible_downloader:'没有可用后端',storage_unavailable:'存储卷不可用'};
 const sourceNames: Record<string,string> = { url:'URL',baidu_path:'百度网盘路径',baidu_file_id:'百度网盘文件 ID',baidu_share:'百度分享链接' };
 const engineNames: Record<string,string> = { xunlei:'迅雷',baidu:'百度网盘',aria2:'aria2',fixture:'测试下载器' };
 
@@ -66,7 +67,7 @@ function TaskList(){
  <label>状态<select value={status} onChange={e=>{setStatus(e.target.value);setCursor('')}}><option value="">全部</option>{Object.entries(stateNames).map(([id,label])=><option key={id} value={id}>{label}</option>)}</select></label>
  {query.isPending&&<p>正在读取任务…</p>}{query.isError&&<ErrorMessage error={query.error}/>}
  {query.data?.items.length===0&&<p>暂无任务。</p>}
- <ul>{query.data?.items.map(t=><li key={t.id}><Link to={`/tasks/${t.id}`}>{t.id.slice(0,8)}</Link> · {stateNames[t.status]??t.status} · {t.progress}% · {new Date(t.created_at).toLocaleString()}</li>)}</ul>
+ <ul>{query.data?.items.map(t=><li key={t.id}><Link to={`/tasks/${t.id}`}>{t.id.slice(0,8)}</Link> · {stateNames[t.status]??t.status} · {t.progress}% {t.queue_reason&&`· ${waitingNames[t.queue_reason]??t.queue_reason}`} · {new Date(t.created_at).toLocaleString()}</li>)}</ul>
  {cursor&&<button onClick={()=>setCursor('')}>返回第一页</button>}{query.data?.next_cursor&&<button onClick={()=>setCursor(query.data.next_cursor)}>下一页</button>}</section>;
 }
 
@@ -87,6 +88,7 @@ function TaskDetail({session,id}:{session:Session;id:string}){
  const t=task.data;
  return <section className="panel"><h1>任务详情</h1>{task.isPending&&<p>正在读取任务…</p>}{task.isError&&<ErrorMessage error={task.error}/>}
  {t&&<><p>{stateNames[t.status]??t.status} · {engineNames[t.downloader_id??'']??t.downloader_id}</p><progress aria-label="下载进度" value={t.progress} max="100"/>
+ {t.queue_reason&&<p>{waitingNames[t.queue_reason]??t.queue_reason}</p>}
  {t.error?.code!=null&&<p role="alert">{String(t.error.code)} {t.error.http_status!=null?`· HTTP ${String(t.error.http_status)}`:''}<br/>{t.error.raw_message}</p>}
  {t.status==='ready'?<p><Link to="/files">查看成品</Link></p>:['cancelled','failed'].includes(t.status)?<button disabled={busy} onClick={()=>void mutate('retry')}>重试</button>:<button disabled={busy||t.status==='cancel_requested'} onClick={()=>void mutate('cancel')}>取消</button>}</>}
  {error!=null&&<ErrorMessage error={error}/>}</section>;
@@ -117,9 +119,9 @@ function Archives({session}: {session:Session}){
 type Policy = { quota_bytes:string; max_running:number; priority:number; downloaders:string[]|null; version:number };
 type Profile = {id:string;display_name:string;role:string;disabled:boolean;bytes:string;policy:Policy};
 type Token = {id:string;label:string;created_at:number;expires_at:number;revoked_at:number|null};
-type Overview = { sampled_at:string;queue:Record<string,number>;storage:Record<string,string>;host:Record<string,unknown>;process:Record<string,unknown>;downloaders:{id:string;available:boolean;slots:number;running:number;telemetry_status:string}[] };
-const indicators:Record<string,string>={queued:'排队',running:'运行',failed:'失败',persistent_used_bytes:'持久卷占用 B',persistent_budget_bytes:'持久卷预算 B',ssd_budget_bytes:'SSD 预算 B',pid:'进程 ID',go_goroutines:'Go 协程',go_heap_bytes:'Go 堆 B',process_threads:'进程线程',MemTotal_kib:'总内存 KiB',MemAvailable_kib:'可用内存 KiB',receive_bytes:'接收字节数',send_bytes:'发送字节数',cpu_status:'CPU 采集',memory_status:'内存采集',threads_status:'线程采集',network_status:'网络采集',cpu_ticks:'CPU 累计时钟计数',status:'状态',source:'来源',reason:'原因'};
-function DashboardFields({fields}: {fields:Record<string,unknown>}){return <dl>{Object.entries(fields).map(([key,value])=><div key={key}><dt>{indicators[key]??key}</dt><dd>{value==null||value==='missing'?'未采集':value==='available'?'可用':Array.isArray(value)?value.join(' / '):String(value)}</dd></div>)}</dl>}
+type Overview = { sampled_at:string;queue:Record<string,number>;storage:Record<string,string>;host:Record<string,unknown>;process:Record<string,unknown>;downloaders:{id:string;available:boolean;slots:number;running:number;telemetry_status:string;telemetry?:Record<string,unknown>}[] };
+const indicators:Record<string,string>={queued:'排队',running:'运行',failed:'失败',persistent_used_bytes:'持久卷占用 B',persistent_budget_bytes:'持久卷预算 B',ssd_budget_bytes:'SSD 预算 B',reserved_bytes:'容量预留 B',staging_used_bytes:'暂存占用 B',pid:'进程 ID',go_goroutines:'Go 协程',go_heap_bytes:'Go 堆 B',process_threads:'进程线程',MemTotal_kib:'总内存 KiB',MemAvailable_kib:'可用内存 KiB',receive_bytes:'接收字节数',send_bytes:'发送字节数',cpu_status:'CPU 采集',memory_status:'内存采集',threads_status:'线程采集',network_status:'网络采集',cpu_ticks:'CPU 累计时钟计数',cpu_percent:'CPU 利用率 %',cpu_cores:'CPU 使用核数',memory_bytes:'运行内存 B',pids:'cgroup 进程及线程',process_count:'进程数',receive_bytes_per_second:'下行 B/s',send_bytes_per_second:'上行 B/s',status:'状态',source:'来源',reason:'原因'};
+function DashboardFields({fields}: {fields:Record<string,unknown>}){return <dl>{Object.entries(fields).map(([key,value])=><div key={key}><dt>{indicators[key]??key}</dt><dd>{value==null||value==='missing'?'未采集':value==='available'?'可用':value==='stale'?'过期':Array.isArray(value)?value.join(' / '):String(value)}</dd></div>)}</dl>}
 
 function Admin({session}: {session:Session}){
  const location=useLocation();
@@ -133,8 +135,9 @@ function Admin({session}: {session:Session}){
  return <section className="panel wide"><h1>管理总览</h1><nav aria-label="管理区"><Link to="/admin">资源</Link><Link to="/admin/downloaders">下载器</Link><Link to="/admin/queue">队列</Link><Link to="/admin/users">用户</Link></nav>
  {((!tab||tab==='downloaders')&&query.isError)&&<ErrorMessage error={query.error}/>}
  {!tab&&query.data&&<><p>采集于 {new Date(query.data.sampled_at).toLocaleString()}</p><div className="metrics"><section><h2>队列</h2><DashboardFields fields={query.data.queue}/></section><section><h2>存储</h2><DashboardFields fields={query.data.storage}/></section><section><h2>主机</h2><DashboardFields fields={query.data.host}/></section><section><h2>应用进程</h2><DashboardFields fields={query.data.process}/></section></div></>}
- {tab==='downloaders'&&<ul>{query.data?.downloaders.map(item=><li key={item.id}>{engineNames[item.id]??item.id} · {item.available?'已启用':'暂不可用'} · {item.running}/{item.slots} · {item.telemetry_status==='missing'?'细分指标未采集':item.telemetry_status}</li>)}</ul>}
- {tab==='queue'&&(queue.isError?<ErrorMessage error={queue.error}/>:<ul>{queue.data?.items.map(t=><li key={t.id}><strong>{t.id.slice(0,8)}</strong> · {stateNames[t.status]??t.status} · {t.downloader_id} {t.error?.code!=null&&<p role="alert">{String(t.error.code)} {t.error.raw_message}</p>}</li>)}</ul>)}
+ {tab==='downloaders'&&<ul>{query.data?.downloaders.map(item=><li key={item.id}>{engineNames[item.id]??item.id} · {item.available?'已启用':'暂不可用'} · {item.running}/{item.slots} · {item.telemetry_status==='missing'?'细分指标未采集':item.telemetry_status==='stale'?'采集过期':'已采集'}{item.telemetry&&<DashboardFields fields={item.telemetry}/>}</li>)}</ul>}
+ {tab==='queue'&&(queue.isError?<ErrorMessage error={queue.error}/>:<ul>{queue.data?.items.map(t=><li key={t.id}><strong>{t.id.slice(0,8)}</strong> · {stateNames[t.status]??t.status} · {t.downloader_id} {t.queue_reason&&<p>{waitingNames[t.queue_reason]??t.queue_reason}</p>}
+ {t.error?.code!=null&&<p role="alert">{String(t.error.code)} {t.error.raw_message}</p>}</li>)}</ul>)}
  {tab==='users'&&(userId?<UserSettings key={userId} session={session} id={userId}/>:users.isError?<ErrorMessage error={users.error}/>:<ul>{users.data?.items.map(u=><li key={u.id}><Link to={`/admin/users/${u.id}`}>{u.display_name}</Link> · {u.role} · {u.bytes} B</li>)}</ul>)}
  </section>;
 }

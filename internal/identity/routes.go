@@ -3,7 +3,6 @@ package identity
 import (
 	"database/sql"
 	"errors"
-	"net"
 	"net/http"
 	"strings"
 	"sync"
@@ -71,10 +70,7 @@ func (s Service) Register(mux *http.ServeMux, oidc *OIDCProvider) {
 			httpapi.WriteError(w, httpapi.NewProblem(403, "invalid_origin", "Request origin does not match"))
 			return
 		}
-		ip, _, err := net.SplitHostPort(r.RemoteAddr)
-		if err != nil {
-			ip = r.RemoteAddr
-		}
+		ip := s.ClientIP(r)
 		if !limits.allow(ip) {
 			httpapi.WriteError(w, httpapi.NewProblem(429, "login_rate_limit", "Try again in a minute"))
 			return
@@ -90,7 +86,7 @@ func (s Service) Register(mux *http.ServeMux, oidc *OIDCProvider) {
 		var user User
 		var hash string
 		var disabled bool
-		err = s.DB.QueryRowContext(r.Context(), `SELECT u.id,u.display_name,u.role,u.disabled,i.password_hash FROM identities i JOIN users u ON u.id=i.user_id WHERE i.provider='local' AND i.subject=?`, strings.ToLower(strings.TrimSpace(input.Username))).Scan(&user.ID, &user.DisplayName, &user.Role, &disabled, &hash)
+		err := s.DB.QueryRowContext(r.Context(), `SELECT u.id,u.display_name,u.role,u.disabled,i.password_hash FROM identities i JOIN users u ON u.id=i.user_id WHERE i.provider='local' AND i.subject=?`, strings.ToLower(strings.TrimSpace(input.Username))).Scan(&user.ID, &user.DisplayName, &user.Role, &disabled, &hash)
 		if errors.Is(err, sql.ErrNoRows) {
 			hash = dummy
 		} else if err != nil {

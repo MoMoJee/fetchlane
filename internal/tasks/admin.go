@@ -50,14 +50,22 @@ func (s Service) registerAdmin(mux *http.ServeMux) {
 		if err := s.DB.QueryRowContext(ctx, `SELECT COALESCE(sum(state='queued'),0),COALESCE(sum(state IN ('dispatching','running','cancel_requested','reconciling','finalizing')),0),COALESCE(sum(state='failed'),0) FROM tasks`).Scan(&queued, &running, &failures); err != nil {
 			return err
 		}
-		var used int64
+		var used, reserved int64
 		if err := s.DB.QueryRowContext(ctx, `SELECT COALESCE(sum(bytes),0) FROM files`).Scan(&used); err != nil {
 			return err
 		}
+		if err := s.DB.QueryRowContext(ctx, `SELECT COALESCE(sum(reserved_bytes),0) FROM tasks`).Scan(&reserved); err != nil {
+			return err
+		}
+		scratch, scratchErr := s.scratchUsage()
+		storage := map[string]string{"persistent_used_bytes": strconv.FormatInt(used, 10), "persistent_budget_bytes": strconv.FormatInt(s.PersistentBytes, 10), "ssd_budget_bytes": strconv.FormatInt(s.SSDBytes, 10), "reserved_bytes": strconv.FormatInt(reserved, 10), "staging_used_bytes": "missing"}
+		if scratchErr == nil {
+			storage["staging_used_bytes"] = strconv.FormatInt(scratch, 10)
+		}
 		var mem runtime.MemStats
 		runtime.ReadMemStats(&mem)
-		now := time.Now().UTC()
-		httpapi.WriteJSON(w, 200, map[string]any{"sampled_at": now, "queue": map[string]int{"queued": queued, "running": running, "failed": failures}, "storage": map[string]string{"persistent_used_bytes": strconv.FormatInt(used, 10), "persistent_budget_bytes": strconv.FormatInt(s.PersistentBytes, 10), "ssd_budget_bytes": strconv.FormatInt(s.SSDBytes, 10)}, "process": map[string]any{"pid": os.Getpid(), "go_goroutines": runtime.NumGoroutine(), "go_heap_bytes": strconv.FormatUint(mem.HeapAlloc, 10)}, "host": hostMetrics(s.MetricInterface), "downloaders": s.engineSummary(r)})
+		now, host, _ := s.readMetrics()
+		httpapi.WriteJSON(w, 200, map[string]any{"sampled_at": now, "queue": map[string]int{"queued": queued, "running": running, "failed": failures}, "storage": storage, "process": map[string]any{"pid": os.Getpid(), "go_goroutines": runtime.NumGoroutine(), "go_heap_bytes": strconv.FormatUint(mem.HeapAlloc, 10)}, "host": host, "downloaders": s.engineSummary(r)})
 		return nil
 	}))
 	mux.HandleFunc("GET /api/v1/admin/downloaders", s.admin(func(w http.ResponseWriter, r *http.Request, _ identity.Principal) error {
@@ -129,10 +137,15 @@ func (s Service) registerAdmin(mux *http.ServeMux) {
 
 func (s Service) engineSummary(r *http.Request) []map[string]any {
 	results := make([]map[string]any, 0, len(s.Engines))
+	_, _, metrics := s.readMetrics()
 	for _, e := range s.Engines {
 		var slots int
 		_ = s.DB.QueryRowContext(r.Context(), `SELECT count(*) FROM tasks WHERE backend=? AND state IN ('running','dispatching','reconciling','cancel_requested','finalizing')`, e.ID).Scan(&slots)
-		results = append(results, map[string]any{"id": e.ID, "available": e.Adapter != nil, "slots": e.Slots, "running": slots, "telemetry_status": "missing"})
+		telemetry := metrics[e.ID]
+		if telemetry == nil {
+			telemetry = map[string]any{"status": "missing"}
+		}
+		results = append(results, map[string]any{"id": e.ID, "available": e.Adapter != nil, "slots": e.Slots, "running": slots, "telemetry_status": telemetry["status"], "telemetry": telemetry})
 	}
 	return results
 }

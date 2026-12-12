@@ -138,7 +138,7 @@ func readResource(raw []byte) (Resource, error) {
 					}
 				}
 				if len(r.SubFileIndex) == 0 {
-					r.SubFileIndex = json.RawMessage(`"0"`)
+					r.SubFileIndex = json.RawMessage(`"--1,"`)
 				}
 				return r, nil
 			}
