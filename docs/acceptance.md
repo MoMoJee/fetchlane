@@ -20,6 +20,31 @@
 4. 基线达到同窗口实测可用链路吞吐的 80% 时记录来源或链路受限，保留链路测量方法与原始观测，仍执行所有迅雷功能与会员检查。受限轮次无法证明双指标达标时，换可重复来源或网络窗口复验。任何一轮若有下游错误，记录并展示带来源的原始码和原始文本。仅未达到性能阈值的轮次记录测量结果。
 5. 首版发布须有同一轮双指标达标的证据，并完成至少两轮对照和全部迅雷功能测试。两轮均未达到阈值时，明确记录迅雷加速验收未通过，可继续内部联调并保留失败状态。
 
+## 单文件多路并发加验
+
+E09/E15 增补实际传输连接证据。每次只运行一个受验任务，记录任务 ID、原生作业 ID、源、字节数和采样区间。平台和下载器的任务并发上限仍按 E09 单独验收，线程数仅作为 CPU 诊断。
+
+1. **aria2 单路对照。** 准备用于重复测试的 128 MiB 文件，保存预期 SHA-256。受控 HTTP 源支持 `Range` 和 `206`，每条连接限速 4 MiB/s，整体链路可容纳 16 路。两轮使用同一 URL 和同一网络窗口、各自全新任务及幂等键，避免 CDN 或反代缓存干扰。两轮都手选 aria2。将受控文件地址赋给 `SAMPLE_URL`，在现场验收工作目录生成两份请求。
+
+   ```sh
+   python3 - "$SAMPLE_URL" <<'PY'
+   import json, sys
+   from pathlib import Path
+
+   common = {
+       "source": {"kind": "url", "url": sys.argv[1]},
+       "selection": {"mode": "manual", "downloader_id": "aria2"},
+   }
+   one = {**common, "options": {"split": 1, "connections_per_server": 1, "min_split_bytes": 1048576}}
+   Path("single.json").write_text(json.dumps(one), encoding="utf-8")
+   Path("defaults.json").write_text(json.dumps(common), encoding="utf-8")
+   PY
+   ```
+
+2. **aria2 默认多路。** 先按[新装建议](operations/runtime-contract.md#aria2-新装单文件连接建议)回读 `16/16/1M`，再用 `defaults.json` 提交第二轮。依次用 `single.json` 和 `defaults.json` 提交 `POST /api/v1/tasks`，参照[现场 API 命令](operations/runtime-contract.md#候选构建与现场冒烟)的认证、JSON 和幂等请求头。派发后用 `aria2.getOption` 核对生效参数，在传输期间采样 `aria2.tellStatus` 的 `connections`。源站按同一文件记录时间、请求范围、连接标识与传输字节。两份成品取回后用 `sha256sum` 与已登记散列逐一比较。
+3. **迅雷原生连接。** 手选迅雷下载可复取的样本，在下载进行时按进程或套接字归属采样连接。Linux 可在具备只读观测权限时采集 `ss -tinp state established`，重复采样并按 TCP 四元组比对接收字节增量。确认同一时段多条可归属连接的接收字节实际增加，分别记录同时收数据的流数和去重对端数。保留实际端点和原始记录到私有验收证据，公开记录只用汇总数值。
+4. **判定。** aria2 单路轮次有一条活动数据连接，多路轮次至少观察到两个并行接收有效负载的连接，均应得到正确大小和 SHA-256。目标 16 路在受控样本单独回读和记录；达不到时注明观测峰值与已确认的限制。迅雷按同一任务实际收数据的 TCP 流计数。线程数、已建立但空闲的连接和单凭耗时推算均不能证明多路。数据开始至收齐与提交至可取回分别记录，原 E15 的 >4 GiB 双指标仍依本页上节对照。 [分版本验收记录](plan/first-release/candidate-acceptance.md)
+
 ## 百度网盘真实授权
 
 首次正式入口允许 E18 延后。用 Web/API 核对百度可见、明确标为「暂不可用」，提交无论手选还是智能均不得派发到百度。凭据准备好后先跑完以下真实验收，再启用实例。其余用例按原发布门槛执行。

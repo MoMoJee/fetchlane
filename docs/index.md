@@ -5,11 +5,11 @@
 | 文档 | 用途 | 状态 |
 |---|---|---|
 | [需求](requirements.md) | 首版范围与验收条件 | 规划 |
-| [首版验收](acceptance.md) | 现场执行口径、通过标准和证据 | [候选签收中](plan/first-release/candidate-acceptance.md) |
+| [首版验收](acceptance.md) | 现场执行口径、通过标准和证据 | [RC12 已上线，逐项证据](plan/first-release/candidate-acceptance.md) |
 | [默认配置](../config/defaults.json) | 应用默认值 | 已接入 |
 | [架构](architecture.md) | 数据流、适配器和调度设计 | 规划 |
-| [下载器能力表](downloader-capabilities.md) | 首版后端、声明能力与实测证据 | RC10 本地核查，分版本签收 |
-| [迅雷适配器最小契约](xunlei-adapter-contract.md) | 平台接口、降级条件与现场验证 | 原版协议与 RC9 现场证据已登记 |
+| [下载器能力表](downloader-capabilities.md) | 首版后端、声明能力与实测证据 | 已登记 RC12 单文件多路实测 |
+| [迅雷适配器最小契约](xunlei-adapter-contract.md) | 平台接口、降级条件与现场验证 | 原版协议与现场结果已登记 |
 | [开发](development.md) | 研发、验证和 Git 流程 | 实施中 |
 | [文档规范](documentation.md) | 文档定位、命名和维护 | 当前规范 |
 | [运维](operations/index.md) | 部署与私有运维登记入口 | 规划 |

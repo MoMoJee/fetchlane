@@ -19,6 +19,18 @@
 | `downloaders.baidu` | `enabled` 初次发布保持 `false`，Web/API 呈现暂不可用。真实验收后提供管理员目录 OAuth 得到的 `access_token_env`、获授权 `app_root`、符合要求的 `user_agent` 与 `slots`。启用分享时再配置 `share_broker` 与 `share_broker_token_env` 指向已授权的管理员端配套服务。权限不足时返回百度原始错误。官方 CLI 分享与转存能力只在独立目录验证后启用。 |
 | `downloaders.aria2` | 可选 `enabled`、`endpoint`、`secret_env`、`remote_root`、`slots`。RPC 在服务侧配置，管理接口仅限受控入口。 |
 
+## aria2 新装单文件连接建议
+
+在 aria2 服务实际读取的配置文件中写入以下全局选项。FetchLane 的 `downloaders.aria2.slots` 仍用于限制同时运行的任务数。未显式提交分片参数的任务继承 aria2 全局选项，手选 aria2 时仍可按任务传 `split`、`connections_per_server` 和 `min_split_bytes` 覆盖对应选项。
+
+```ini
+split=16
+max-connection-per-server=16
+min-split-size=1M
+```
+
+已有运行实例可通过受控 RPC `aria2.changeGlobalOption` 应用同名字符串选项，并同步写入启动配置。用 `aria2.getGlobalOption` 回读全局值，再给新任务调用 `aria2.getOption` 检查该作业的生效值。后续计划内重启时再回读，确认持久化。符合条件的单源大文件可以并发开多条连接，实际连接数取决于源站是否支持分段、文件长度、对端限制及网络条件。验收以真实传输计数为准。 [aria2 配置与 RPC 手册](https://aria2.github.io/manual/en/html/aria2c.html#rpc-interface) · [单文件多路验收](../acceptance.md#单文件多路并发加验)
+
 ## 百度分享配套契约
 
 管理员可经已验证的官方能力提供内部 HTTPS 或回环服务。`POST /transfer` 接收 `share_url`、`extraction_code`、`directory` 与按尝试 ID 稳定的 `Idempotency-Key`，仅可在获授权应用目录转存，返回完成转存的 `path`。`POST /cleanup` 接收同一任务目录并幂等处理。失败 JSON 保持百度 `errno`、`http_status` 和 `raw_message`。配套服务应保存已受理转存的关联并查询，避免重复提交。部署前使用独立目录实测官方接口或 CLI 权益，不自动回避百度拒绝。
