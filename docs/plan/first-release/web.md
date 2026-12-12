@@ -1,6 +1,6 @@
 # Web 面板与操作流程
 
-> 2026-12-12 · 已在本地验证 · [执行手册索引](index.md)
+> 2026-12-12 · RC13 已部署 · [执行手册索引](index.md)
 
 前端采用 React 19、TypeScript、Vite、React Router、TanStack Query，使用项目样式表与 CSS 变量。由 Go 在生产同源提供，开发透过 Vite 代理。页面的 API 和状态以 [数据与接口契约](backend-contracts.md) 为准。
 
