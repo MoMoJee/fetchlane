@@ -137,7 +137,10 @@ func serve(settings config.Settings) error {
 				engines[0].RAIDAdapter = xunlei.Adapter{Client: client, RemoteRoot: x.RAID.RemoteRoot, LocalRoot: x.RAID.LocalRoot}
 			}
 		}
-		if b := settings.Downloaders.Baidu; b.Enabled {
+		if b := settings.Downloaders.Baidu; b.Enabled && b.CLIPath != "" {
+			engines[1].Adapter = baidu.NewCLIAdapter(b.CLIPath, b.CLIConfig, settings.Storage.SSD.Path, b.CLICleanup)
+			engines[1].Kinds = []string{"baidu_share"}
+		} else if b.Enabled {
 			var broker baidu.ShareProvider
 			if b.ShareBroker != "" {
 				provider, err := baidu.NewShareBroker(b.ShareBroker, os.Getenv(b.ShareBrokerTokenEnv))

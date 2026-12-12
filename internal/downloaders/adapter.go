@@ -27,6 +27,8 @@ type Attempt struct {
 	Options map[string]json.RawMessage
 	// BeforeSubmit commits a fence before the first native task mutation.
 	BeforeSubmit func(context.Context) error
+	// ReserveBytes admits a known total before an adapter starts writing payload data.
+	ReserveBytes func(context.Context, int64) error
 	// Folder is the attempt-owned relative folder under the adapter's storage root.
 	Folder string
 }

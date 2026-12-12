@@ -418,6 +418,24 @@ func (s Service) process(ctx context.Context, w work) error {
 			return err
 		}
 	}
+	attempt.ReserveBytes = func(ctx context.Context, size int64) error {
+		tx, err := s.DB.BeginTx(ctx, nil)
+		if err != nil {
+			return err
+		}
+		defer tx.Rollback()
+		accepted, err := s.allowReservationGrowth(ctx, tx, w, w.attempt, size, false)
+		if err != nil {
+			return err
+		}
+		if err := tx.Commit(); err != nil {
+			return err
+		}
+		if !accepted {
+			return context.Canceled
+		}
+		return nil
+	}
 	if w.state == "queued" {
 		if s.SourcePolicy != nil {
 			if err := s.SourcePolicy(ctx, source); err != nil {

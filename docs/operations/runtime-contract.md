@@ -16,7 +16,7 @@
 | `sources.allowed_hosts` | 旧配置兼容字段。RC9 不再使用域名名单或公网分类筛选下载来源，协议由能力表决定。下载服务及解析由自己的运行身份执行，平台登录、Token 或管理身份不会转交给源站。 |
 | `metrics.interface`、`interval_seconds`、`downloader_cgroups` | 由运维指定主机采样接口及间隔（应用缺省 5 秒）。`downloader_cgroups` 按下载器 ID 对应宿主 cgroup v2 目录，采集 CPU、内存和线程。整机 `host_threads` 取 Linux `/proc/loadavg` 第四列的分母（内核调度实体总数），应用 `process_threads` 单列取 `/proc/self/status` 的 `Threads`。主机网卡速率只用于整机。使用 host 网络且无独立流量采集的下载器，其上下行保持缺失。各字段区分有效、缺失与过期。 |
 | `downloaders.xunlei` | `enabled`、`panel_base`、`username_env`、`password_env`、`remote_root`、`local_root`、`slots`。`panel_base` 是固定原版面板的后端入口，自带管理路径；凭据只供适配器，从原版面板取得短期会话。`remote_root` 是原版面板能列出的专属下载子目录。`local_root` 是同一目录在 FetchLane 进程视角的绝对路径，省略时使用 `storage.ssd.path`。配置前预建该子目录。适配器遍历后端目录 ID 到严格路径，随后由 FetchLane 服务身份在本地受管根下预建任务目录，再通过面板查询精确路径绑定目录 ID。验收先核对引擎能写入、FetchLane 能读取和移除产物。已有迅雷任务保留在原目录。 |
-| `downloaders.baidu` | `enabled` 初次发布保持 `false`，Web/API 呈现暂不可用。真实验收后提供管理员目录 OAuth 得到的 `access_token_env`、获授权 `app_root`、符合要求的 `user_agent` 与 `slots`。启用分享时再配置 `share_broker` 与 `share_broker_token_env` 指向已授权的管理员端配套服务。权限不足时返回百度原始错误。官方 CLI 分享与转存能力只在独立目录验证后启用。 |
+| `downloaders.baidu` | `enabled` 初次发布保持 `false`，Web/API 呈现暂不可用。真实验收后提供管理员目录 OAuth 得到的 `access_token_env`、获授权 `app_root`、符合要求的 `user_agent` 与 `slots`。启用分享时再配置 `share_broker` 与 `share_broker_token_env` 指向已授权的管理员端配套服务。权限不足时返回百度原始错误。官方 CLI 可作为分享下载后端。启用条件见下文。 |
 | `downloaders.aria2` | 可选 `enabled`、`endpoint`、`secret_env`、`remote_root`、`slots`。RPC 在服务侧配置，管理接口仅限受控入口。 |
 
 ## aria2 新装单文件连接建议
@@ -145,3 +145,11 @@ curl -fsS -D range.headers -H "Authorization: Bearer $FETCHLANE_TOKEN" \
 1. 在受控环境准备两个都能处理同一协议的已启用引擎。首个引擎提供可确认的失败，或让其连续 60 秒报告零进展。提交智能任务并记录平台 ID、原生 ID、尝试和暂存卷。
 2. 等待平台确认原生停止。核对旧尝试暂存已回收、一致预留释放、旧引擎未继续写入。人为让旧暂存不可写时，平台停留在停止阶段并回传诊断。恢复存储后核对换到另一个引擎，平台 ID 和归属保持一致。
 3. 取回成品并比对散列。检查 `failover` 的 `previous_backend`、`previous_selection_reason`、`cause`、`status` 与原始错误。让替代引擎再报错，确认任务终止。复验手选、单引擎无源以及改派停止期间主动取消。
+
+## 百度官方 CLI 分享后端
+
+使用 `downloaders.baidu.cli_path` 和 `cli_config` 指定固定版 `bdpan` 和独立配置文件的绝对路径，运行用户须有权执行 CLI 和更新该配置。`app_root` 固定为 `/apps/bdpan/FetchLane/inbox`，`share_broker` 留空。配置文件由 `bdpan` 管理。管理员经官方浏览器流程授权，CLI 后端接受分享链接，当前不开放账户文件路径和文件 ID。
+
+分享转存到独立尝试目录。目录完成后按文件元数据预留本地空间，下载至 SSD 并核验字节数及百度提供的 MD5。重启后复用已确认的转存和已校验文件。CLI 若只返回转存已受理，保留真实状态、任务 ID 和错误，禁止自动重复转存该尝试。当前 CLI 无公开的可独立复用转存状态查询命令。上线前实测这种响应并核对已有转存内容。
+
+`cli_cleanup` 默认关闭。仅在专属测试目录验证删除后开启，自动清理仅针对本次已核验的专属转存目录。异步、取消或失败的远端副本需对账处理。CLI 未声明单文件连接数或断点续传参数，应现场测吞吐和连接数。
