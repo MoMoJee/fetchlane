@@ -1,0 +1,39 @@
+stages: [web, test, release]
+
+web:
+  stage: web
+  image: node:24.24.0
+  script:
+    - npm install --global npm@11.21.3
+    - test "npm@$(npm --version)" = "$(node -p 'require("./web/package.json").packageManager')"
+    - npm --prefix web ci
+    - npm --prefix web run api:generate
+    - git diff --exit-code -- web/src/api/generated.ts
+    - npm --prefix web run lint
+    - npm --prefix web run typecheck
+    - npm --prefix web run test:unit
+    - npm --prefix web run build
+  artifacts:
+    paths: [web/dist/]
+
+linux:
+  stage: test
+  image: golang:1.27.5
+  needs: [web]
+  script:
+    - test -z "$(gofmt -l cmd internal web)"
+    - go vet ./cmd/... ./internal/... ./web
+    - go test -race ./cmd/... ./internal/... ./web -count=1
+    - go test -tags=integration ./cmd/... ./internal/... ./web -count=1
+
+release:
+  stage: release
+  image: golang:1.27.5
+  needs: [web, linux]
+  script:
+    - mkdir -p dist
+    - CGO_ENABLED=0 go build -trimpath -ldflags "-X main.version=$CI_COMMIT_REF_SLUG -X main.commit=$CI_COMMIT_SHA" -o dist/fetchlane ./cmd/fetchlane
+    - dist/fetchlane version
+    - cd dist && sha256sum fetchlane > SHA256SUMS
+  artifacts:
+    paths: [dist/]

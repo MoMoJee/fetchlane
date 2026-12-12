@@ -1,8 +1,8 @@
 # 开发与验证
 
-> 最近核对 2026-12-12 · 当前为文档初始化
+> 最近核对 2026-12-12 · 正在实施首版
 
-首版使用 Go 1.27.5、SQLite、React 19、TypeScript、Vite 8 和 Node.js 24 LTS。工具、目录、锁定方式、构建及首个工程任务见 [工程基线](plan/first-release/engineering-baseline.md)。应用代码、锁文件与 CI 由 F01 起逐步交付。当前验证范围是 Markdown 链接与索引、默认配置 JSON、许可证、公开内容和 Git 状态。应用启动后须校验配置契约，确认 [默认值](../config/defaults.json) 与受控部署覆盖。
+首版使用 Go 1.27.5、SQLite、React 19、TypeScript、Vite 8 和 Node.js 24 LTS。工具、目录、锁定方式、构建及首个工程任务见 [工程基线](plan/first-release/engineering-baseline.md)。F01 已交付同源工程、依赖锁文件与 CI 定义。后续按执行清单推进。当前验证范围是 Markdown 链接与索引、默认配置 JSON、许可证、公开内容和 Git 状态。应用启动后须校验配置契约，确认 [默认值](../config/defaults.json) 与受控部署覆盖。
 
 1. 检查工作区和现有文档，在 [计划目录](plan/index.md) 先写目标、范围、步骤与验收。
 2. 实施并执行与改动相称的验证。更新受影响的专题文档和索引，把阶段结果写回计划并追加 [变更说明](changelog/index.md)。

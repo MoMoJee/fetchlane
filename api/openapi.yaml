@@ -1,0 +1,58 @@
+openapi: 3.0.3
+info:
+  title: FetchLane API
+  version: 0.1.0
+paths:
+  /healthz:
+    get:
+      operationId: health
+      responses:
+        '200':
+          description: Process is healthy
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Probe'
+  /readyz:
+    get:
+      operationId: readiness
+      responses:
+        '200':
+          description: Ready
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Probe'
+        '503':
+          description: Unavailable
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Probe'
+  /api/v1/version:
+    get:
+      operationId: buildVersion
+      responses:
+        '200':
+          description: Build metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Build'
+components:
+  schemas:
+    Probe:
+      type: object
+      required: [status]
+      properties:
+        status:
+          type: string
+          enum: [ok, ready, unavailable]
+    Build:
+      type: object
+      required: [version, commit]
+      properties:
+        version:
+          type: string
+        commit:
+          type: string
