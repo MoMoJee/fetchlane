@@ -81,3 +81,5 @@ RC5 实机已达到 16 个在途任务，队列尾部的第 17 个任务缺少�
 ## RC7 已知大文件自动使用 RAID 暂存
 
 新增可选 RAID 暂存、迅雷与 aria2 双根映射及独立预算。已知长度的准入 HTTP 下载优先 SSD，超出可用额度时使用 RAID。未知长度保持原有 SSD 和超限停止。迁移 `0010_staging_volumes.sql` 使重启、取消、移交与暂存回收沿用该尝试的卷和映射。RC6 保留作回退候选。受控测试覆盖新旧配置、直接 HEAD 的长度判定、两卷配额、未知长度、重启、归属和取消清理。正式映射、固定镜像和实际大文件 E10/E11 待现场复验。[运行配置与初始化](../operations/runtime-contract.md)
+
+冻结独立 RC7 构建 `3af5f8b2feaf3c46c05d9932f845cd4f9cbbc096`。已通过 Go 集成、vet、Linux 竞态以及 Chromium 和 Firefox 的 10 项端到端。实际以 RC6 建库迁移和恢复升级前备份，核对旧在途及清理记录保留。产物和剩余门槛见 [候选验收清单](../plan/first-release/candidate-acceptance.md)。
