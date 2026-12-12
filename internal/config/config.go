@@ -48,13 +48,20 @@ type Settings struct {
 		AllowedHosts []string `json:"allowed_hosts"`
 	} `json:"sources"`
 	Metrics struct {
-		Interface       string            `json:"interface"`
-		Cgroups         map[string]string `json:"downloader_cgroups"`
-		IntervalSeconds int               `json:"interval_seconds"`
+		Interface       string                `json:"interface"`
+		Cgroups         map[string]string     `json:"downloader_cgroups"`
+		Disks           map[string]MetricDisk `json:"disks"`
+		RAIDLowBytes    int64                 `json:"raid_low_available_bytes"`
+		IntervalSeconds int                   `json:"interval_seconds"`
 	} `json:"metrics"`
 	Recovery struct {
 		CheckpointSeconds int `json:"max_checkpoint_interval_seconds"`
 	} `json:"recovery"`
+}
+
+type MetricDisk struct {
+	MountPoint string `json:"mount_point"`
+	Device     string `json:"device"`
 }
 
 type StagingMapping struct {
@@ -111,6 +118,7 @@ func Load(file string) (Settings, error) {
 	var s Settings
 	s.Server.Listen = "127.0.0.1:8080"
 	s.Metrics.IntervalSeconds = 5
+	s.Metrics.RAIDLowBytes = 200 << 30
 	if err := decode(strings.NewReader(defaults.Defaults), &s); err != nil {
 		return s, err
 	}
@@ -185,6 +193,14 @@ func (s Settings) validate() error {
 	}
 	if s.Metrics.IntervalSeconds < 1 || s.Metrics.IntervalSeconds > 300 {
 		return fmt.Errorf("invalid metrics sampling interval")
+	}
+	if s.Metrics.RAIDLowBytes < 0 {
+		return fmt.Errorf("metrics RAID free-space threshold must be non-negative")
+	}
+	for name, disk := range s.Metrics.Disks {
+		if (name != "root" && name != "raid" && name != "ssd") || !filepath.IsAbs(disk.MountPoint) || strings.ContainsAny(disk.Device, "/\\ \t\r\n") {
+			return fmt.Errorf("invalid metrics disk mapping")
+		}
 	}
 	x := s.Downloaders.Xunlei
 	if x.Enabled && (x.PanelBase == "" || x.RemoteRoot == "" || x.Slots < 1 || os.Getenv(x.UsernameEnv) == "" || os.Getenv(x.PasswordEnv) == "") {

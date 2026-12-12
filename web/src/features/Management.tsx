@@ -1,0 +1,136 @@
+import { useQuery } from '@tanstack/react-query';
+import { useEffect, useRef, useState } from 'react';
+import { Link } from 'react-router';
+import { api, type Issue, type Session } from '../api/client';
+import { ErrorMessage, IssueMessage } from '../app/App';
+import { formatBytes } from './transfers';
+
+export type Fields = Record<string, unknown>;
+export type HostAlert = {code:string; object:string; action:string};
+export type History = { from:number; to:number; items:{minute:number;source:string;samples:number;mean:number;peak:number}[] };
+
+const mainSeries = [
+  ['host.cpu_percent','整机 CPU','%'], ['host.io_wait_percent','I/O 等待','%'],
+  ['host.memory_used_kib','内存用量','KiB'], ['host.receive_bytes_per_second','网口下行','B/s'],
+  ['host.send_bytes_per_second','网口上行','B/s'], ['traffic.retrieved_bytes_per_second','用户取回','B/s'],
+  ['traffic.archive_bytes_per_second','ZIP 取回','B/s'],
+] as const;
+
+function TrendCanvas({history}: {history:History}) {
+  const chart = useRef<HTMLCanvasElement>(null);
+  useEffect(() => {
+    const node = chart.current;
+    if (!node) return;
+    const canvas = node.getContext('2d');
+    if (!canvas) return;
+    function draw() {
+      if (!node || !canvas) return;
+      const width = node.clientWidth;
+      const height = 175;
+      const ratio = window.devicePixelRatio || 1;
+      node.width = width * ratio; node.height = height * ratio;
+      canvas.scale(ratio, ratio);
+      canvas.strokeStyle = '#d7e8e2'; canvas.lineWidth = 1;
+      for (const y of [25, 68, 111, 154]) {
+        canvas.beginPath(); canvas.moveTo(5,y);canvas.lineTo(width-5,y);canvas.stroke();
+      }
+      const peak = Math.max(1, ...history.items.map(point=>point.peak));
+      canvas.strokeStyle = '#087264'; canvas.fillStyle = '#087264'; canvas.lineWidth = 2;
+      let previous: {x:number;y:number;minute:number}|undefined;
+      for (const point of history.items) {
+        const x = 5 + (width-10)*(point.minute-history.from)/Math.max(60,history.to-history.from);
+        const y = 154 - 128*point.mean/peak;
+        if (previous && point.minute - previous.minute === 60) {
+          canvas.beginPath();canvas.moveTo(previous.x,previous.y);canvas.lineTo(x,y);canvas.stroke();
+        } else canvas.fillRect(x-1,y-1,3,3);
+        previous = {x,y,minute:point.minute};
+      }
+    }
+    draw();
+    const resize = new ResizeObserver(draw);
+    resize.observe(node);
+    return () => resize.disconnect();
+  }, [history]);
+  return <canvas ref={chart} style={{width:'100%',height:175}} aria-hidden="true"/>;
+}
+
+export function ResourceHistory({downloaders}: {downloaders: string[]}) {
+  const [window,setWindow]=useState('1h');
+  const [series,setSeries]=useState('host.cpu_percent');
+  const choices = [...mainSeries,
+    ...downloaders.flatMap(id => [[`backend.${id}.cpu_cores`,`${id} CPU`,'核'],[`backend.${id}.memory_bytes`,`${id} 内存`,'B']]),
+    ...['root','raid','ssd'].flatMap(id => [[`disk.${id}.disk_read_bytes_per_second`,`${id.toUpperCase()} 读`,'B/s'],[`disk.${id}.disk_write_bytes_per_second`,`${id.toUpperCase()} 写`,'B/s']]),
+  ];
+  const query=useQuery({queryKey:['admin-history',window,series],queryFn:({signal})=>api<History>(`/api/v1/admin/history?${new URLSearchParams({window,series})}`,{signal}),refetchInterval:30_000});
+  const unit=choices.find(item=>item[0]===series)?.[2]??'';
+  const data=query.data;
+  const current=data?.items.at(-1);
+  return <section className="trend-panel"><div className="list-heading"><h2>资源趋势</h2><div className="filter-bar">
+    <label>指标<select value={series} onChange={e=>setSeries(e.target.value)}>{choices.map(([key,label])=><option value={key} key={key}>{label}</option>)}</select></label>
+    <label>窗口<select value={window} onChange={e=>setWindow(e.target.value)}><option value="1h">最近 1 小时</option><option value="24h">最近 24 小时</option><option value="7d">最近 7 天</option></select></label>
+  </div></div>
+  {query.isPending&&<p role="status">读取历史趋势…</p>}{query.isError&&<ErrorMessage error={query.error}/>}
+  {data&&!current&&<p>此指标暂无有效样本。</p>}
+  {data&&current&&<><TrendCanvas history={data}/><p className="task-meta">最近分钟平均 {current.mean.toFixed(2)} {unit} · 区间最高 {Math.max(...data.items.map(point=>point.peak)).toFixed(2)} {unit} · {current.source} · {new Date(current.minute*1000).toLocaleString()}</p></>}
+  </section>;
+}
+
+export function AdminAudit() {
+  const [before,setBefore]=useState('');
+  const query=useQuery({queryKey:['admin-audit',before],queryFn:({signal})=>api<{items:{id:number;actor_id:string;action:string;subject_id:string;created_at:number;detail?:unknown}[];next_cursor:string}>(`/api/v1/admin/audit?${new URLSearchParams({before})}`,{signal})});
+  const actions:Record<string,string>={policy_updated:'用户策略更新',user_status_changed:'账号状态更新',downloader_slots_changed:'后端槽位变更',task_dispatched:'任务派发',file_expired:'成品到期回收',file_removed:'用户删除成品',token_issued:'签发 Token',token_revoked:'撤销 Token',staging_reclaimed:'暂存回收'};
+  return <><h2>审计记录</h2>{query.isPending&&<p role="status">读取审计…</p>}{query.isError&&<ErrorMessage error={query.error}/>}<ul className="record-list">{query.data?.items.map(e=><li key={e.id}><strong>{actions[e.action]??e.action}</strong><p className="task-meta">{new Date(e.created_at*1000).toLocaleString()} · {e.actor_id||'系统'} · {e.subject_id}</p>{e.detail!=null&&<details><summary>详情</summary><pre>{JSON.stringify(e.detail,null,2)}</pre></details>}</li>)}</ul>{query.data?.items.length===0&&<p>暂无记录。</p>}{before&&<button className="secondary" onClick={()=>setBefore('')}>返回最新</button>}{query.data?.next_cursor&&<button className="secondary" onClick={()=>setBefore(query.data?.next_cursor??'')}>下一页</button>}</>;
+}
+
+export function AdminStorage({showFields}: {showFields:(fields:Fields)=>React.ReactNode}) {
+  const query=useQuery({queryKey:['admin-storage'],queryFn:({signal})=>api<{sampled_at:string;accounting:Fields;disks:Record<string,Fields>;last_cleanup_at:number|null}>('/api/v1/admin/storage',{signal}),refetchInterval:5000});
+  const names:Record<string,string>={root:'系统盘',raid:'持久 RAID',ssd:'NVMe 暂存'};
+  return <><h2>存储</h2>{query.isPending&&<p role="status">读取存储…</p>}{query.isError&&<ErrorMessage error={query.error}/>}
+  {query.data&&<><div className="metrics"><section><h3>应用账本</h3>{showFields(query.data.accounting)}<p>最近清理 {query.data.last_cleanup_at?new Date(query.data.last_cleanup_at*1000).toLocaleString():'暂无记录'}</p></section>{Object.entries(query.data.disks).map(([id,fields])=><section key={id}><h3>{names[id]??id}</h3>{showFields(fields)}</section>)}</div></>}</>;
+}
+
+export function AdminTaskDetail({id}: {id:string}) {
+ const query=useQuery({queryKey:['admin-task',id],queryFn:({signal})=>api<{task:{title?:string;status:string;progress:number;received_bytes?:string;total_bytes?:string;speed_bps?:number;error?:Issue;native_state?:string};owner_id:string;requested_backend:string;selection_reason:string;staging_volume:string;source_host:string;retries:number}>(`/api/v1/admin/tasks/${id}`,{signal}),refetchInterval:3000});
+ const data=query.data;
+ return <><Link to="/admin/queue">返回任务列表</Link>{query.isPending&&<p role="status">读取任务…</p>}{query.isError&&<ErrorMessage error={query.error}/>}{data&&<section className="trend-panel"><h2>{data.task.title||id}</h2><p>{data.task.status} · {data.task.progress.toFixed(1)}% · {formatBytes(data.task.received_bytes)} / {formatBytes(data.task.total_bytes)}</p><p>速率 {data.task.speed_bps==null?'未提供':`${formatBytes(data.task.speed_bps)}/s`} · 重试 {data.retries} 次</p><p>用户 <Link to={`/admin/users/${data.owner_id}`}>{data.owner_id}</Link> · 暂存 {data.staging_volume.toUpperCase()}</p><p>来源 {data.source_host||'未提供'} · 选择 {data.requested_backend||'智能'} · 原因 {data.selection_reason||'未记录'}</p>{data.task.native_state&&<p>原生状态 {data.task.native_state}</p>}{data.task.error&&<IssueMessage issue={data.task.error}/>}</section>}</>;
+}
+
+export function SlotForm({id,slots,capacity,session,onSaved}: {id:string;slots:number;capacity:number;session:Session;onSaved:()=>void}) {
+ const [message,setMessage]=useState('');
+ const [error,setError]=useState<unknown>();
+ const [pending,setPending]=useState(false);
+ return <form onSubmit={async event=>{
+  event.preventDefault();if(pending)return;
+  const value=new FormData(event.currentTarget).get('slots');setPending(true);setMessage('');setError(undefined);
+  try { await api(`/api/v1/admin/downloaders/${id}/slots`,{method:'PATCH',headers:{'X-CSRF-Token':session.csrf},body:JSON.stringify({slots:Number(value)})});setMessage('槽位已保存');onSaved(); }
+  catch (problem) {setError(problem);}finally{setPending(false);}
+ }}><label>平台任务槽<input name="slots" type="number" min="1" max={capacity} defaultValue={slots} required/></label><button disabled={pending}>保存槽位</button>{message&&<p role="status">{message}</p>}{error!=null&&<ErrorMessage error={error}/>}</form>;
+}
+
+export function TokenScopes() {
+ const options=[['submit','提交任务',true],['read','查看与取回',true],['archives','管理归档',false],['cancel','取消任务',false],['delete','删除文件',false]] as const;
+ return <fieldset className="token-scopes"><legend>Token 权限</legend>{options.map(([code,label,defaultChecked])=><label key={code}><input type="checkbox" name="scope" value={code} defaultChecked={defaultChecked}/>{label}</label>)}</fieldset>;
+}
+
+export function OwnTokens({session}: {session:Session}) {
+ const route='/api/v1/tokens';
+ const query=useQuery({queryKey:['own-tokens'],queryFn:({signal})=>api<{items:{id:string;label:string;expires_at:number;revoked_at:number|null;scopes:string[]|null;last_used_at?:number}[]}>(route,{signal})});
+ const [created,setCreated]=useState<{id:string;token:string}>();
+ const [error,setError]=useState<unknown>();
+ const [busy,setBusy]=useState(false);
+ async function submit(method:string,url:string,body?:unknown) {
+  if(busy)return;setBusy(true);setError(undefined);
+  try {
+   const response=await api<{id:string;token:string}>(url,{method,headers:{'X-CSRF-Token':session.csrf},body:body?JSON.stringify(body):undefined});
+   if(method==='POST')setCreated(response);
+   await query.refetch();
+  } catch(problem){setError(problem);}finally{setBusy(false);}
+ }
+ return <section className="panel wide"><h1>我的 API Token</h1>
+ <form onSubmit={event=>{event.preventDefault();const form=new FormData(event.currentTarget);void submit('POST',route,{label:form.get('label'),days:Number(form.get('days')),scopes:form.getAll('scope')});}}>
+ <label>用途<input name="label" maxLength={100} required/></label><label>有效期（天）<input name="days" type="number" min="1" max="90" defaultValue="30" required/></label>
+ <TokenScopes/><button disabled={busy}>签发</button></form>
+ {created&&<section className="trend-panel" aria-label="一次性 Token"><label>Token 明文<input readOnly value={created.token}/></label><button onClick={()=>void navigator.clipboard.writeText(created.token).catch(setError)}>复制</button> <button className="secondary" onClick={()=>setCreated(undefined)}>关闭</button></section>}
+ {error!=null&&<ErrorMessage error={error}/>} {query.isError&&<ErrorMessage error={query.error}/>}
+ <ul className="record-list">{query.data?.items.map(item=><li key={item.id}><strong>{item.label}</strong><p className="task-meta">到期 {new Date(item.expires_at*1000).toLocaleDateString()} · {item.scopes?.join(' / ')??'旧版权限'}{item.last_used_at&&` · 最近调用 ${new Date(item.last_used_at*1000).toLocaleString()}`}</p>{item.revoked_at?'已撤销':<button className="secondary" disabled={busy} onClick={()=>void submit('DELETE',`${route}/${item.id}`)}>撤销</button>}</li>)}</ul></section>;
+}

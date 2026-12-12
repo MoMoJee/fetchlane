@@ -23,11 +23,11 @@
 | `max_tries` | `max-tries` | 1–20 次 |
 | `resume` | `continue` | 布尔值 |
 
-当前迅雷和 aria2 应用入口只接收 HTTP、HTTPS，BT 独立测试仍为原生引擎证据。迅雷和百度不开放用户可编辑的引擎参数，页面按注册表显示。百度私有路径和文件 ID 需启用获授权实例，分享还需配套能力。 [aria2 官方手册](https://aria2.github.io/manual/en/html/aria2c.html)
+两种引擎的协议及 BT 应用入口见下方 RC9 与 RC10 能力表。迅雷和百度不开放用户可编辑的引擎参数，页面按注册表显示。百度私有路径和文件 ID 需启用获授权实例，分享还需配套能力。 [aria2 官方手册](https://aria2.github.io/manual/en/html/aria2c.html)
 
 ## 迅雷当前证据
 
-运维回传固定原版镜像已独立运行。HTTP 3.8 GiB 样本已验证重启续传及散列；公开 BT 已验证创建、暂停、继续、取消，取消保留残片。该证据支持继续联调，平台调用的双层会话、任务方法与 ID、错误回传、同名产物隔离及平台对账仍待复验。会员账号已激活，平台现场容量、并发、超过 4 GiB 的双指标对照按原验收口径执行。 [迅雷接口契约与回填](xunlei-adapter-contract.md)
+运维回传固定原版镜像已独立运行。HTTP 3.8 GiB 样本已验证重启续传及散列；公开 BT 已验证创建、暂停、继续、取消，取消保留残片。后续正式及隔离候选已补齐应用侧同名隔离、取消、重启对账、跨引擎并发和超过 4 GiB 的两轮同源对照。证据按版本登记在 [候选验收清单](plan/first-release/candidate-acceptance.md)。 [迅雷接口契约与回填](xunlei-adapter-contract.md)
 
 ## 百度网盘技术依据与能力检查
 
@@ -43,4 +43,13 @@
 | aria2 | HTTP、HTTPS、FTP、SFTP 和磁力调用 `addUri`。上传的 `.torrent` 与 HTTP(S) 种子链接读取为有界元数据，再用 `addTorrent` 提交，磁力以原生父子 GID 关联跟踪。具体部署要求 aria2 编译启用相应协议。 |
 | 百度网盘 | 正式入口继续暂不可用。 |
 
-链接依据协议、语法、用户授权和已声明的引擎能力选择。旧 `sources.allowed_hosts` 字段仍可读取。Metalink 和迅雷云盘由单独的任务生命周期验证后再声明。aria2 参数见 [官方 RPC 手册](https://aria2.github.io/manual/en/html/aria2c.html#rpc-interface)。
+链接依据协议、语法、用户授权和已声明的引擎能力选择。旧 `sources.allowed_hosts` 字段仍可读取，派发不使用该字段。Metalink 尚无平台交付与清理契约。迅雷云盘取回与官方 App 推送已移出首版。aria2 参数见 [官方 RPC 手册](https://aria2.github.io/manual/en/html/aria2c.html#rpc-interface)。
+
+## RC10 BT 种子路由
+
+| 种子 | 智能模式 | 手选迅雷 | 手选 aria2 |
+|---|---|---|---|
+| 公开 v1，含可用 v1 数据的公开混合种子 | 迅雷可使用由原始 `info` 字节计算的 BTIH 磁力，aria2 可使用原始种子。仍按权限、参数、槽位和选机规则派发。 | 提交转出的磁力。 | `addTorrent` 提交原始种子。 |
+| 私有、仅 v2、无法安全转换的种子 | aria2 若合格，交给它用原始元数据尝试，保留引擎错误。 | 任务显示 `xunlei_torrent_conversion`，保留供用户处理。 | `addTorrent` 提交原始种子，实际支持取决于运行的 aria2。 |
+
+上传与 HTTP(S) 种子地址共用元数据上限。远程种子首次解析后持久化本次的字节内容。平台测试覆盖私有种子不转磁力、手选拒绝和正常多层成品回收，真实迅雷公开种子转换及对应的主机权限修正仍待 RC10 签收。

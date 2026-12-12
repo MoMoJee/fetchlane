@@ -7,11 +7,13 @@ import (
 	"crypto/subtle"
 	"database/sql"
 	"encoding/base64"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"net/http"
 	"net/netip"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 
@@ -34,6 +36,7 @@ type Principal struct {
 	User
 	CSRF    string
 	Session bool
+	Scopes  []string
 }
 
 type Service struct {
@@ -186,7 +189,16 @@ func (s Service) Authenticate(r *http.Request) (Principal, error) {
 		if !ok || !strings.EqualFold(scheme, "Bearer") || !strings.HasPrefix(value, "fl_") || len(value) != 46 {
 			return principal, unauthenticated()
 		}
-		err = s.DB.QueryRowContext(r.Context(), `SELECT u.id,u.display_name,u.role FROM api_tokens t JOIN users u ON u.id=t.user_id WHERE t.digest=? AND t.expires_at>? AND t.revoked_at IS NULL AND u.disabled=0`, digest(value), time.Now().Unix()).Scan(&principal.ID, &principal.DisplayName, &principal.Role)
+		var tokenID string
+		var used sql.NullInt64
+		var scopes sql.NullString
+		err = s.DB.QueryRowContext(r.Context(), `SELECT u.id,u.display_name,u.role,t.id,t.scopes,t.last_used_at FROM api_tokens t JOIN users u ON u.id=t.user_id WHERE t.digest=? AND t.expires_at>? AND t.revoked_at IS NULL AND u.disabled=0`, digest(value), time.Now().Unix()).Scan(&principal.ID, &principal.DisplayName, &principal.Role, &tokenID, &scopes, &used)
+		if err == nil && scopes.Valid {
+			err = json.Unmarshal([]byte(scopes.String), &principal.Scopes)
+		}
+		if err == nil && (!used.Valid || time.Now().Unix()-used.Int64 >= 60) {
+			_, _ = s.DB.ExecContext(r.Context(), `UPDATE api_tokens SET last_used_at=? WHERE id=?`, time.Now().Unix(), tokenID)
+		}
 	} else {
 		cookie, problem := r.Cookie(cookieName)
 		if problem != nil || len(cookie.Value) != 43 {
@@ -229,6 +241,12 @@ func (s Service) CheckOrigin(r *http.Request) bool {
 		origin = scheme + "://" + r.Host
 	}
 	return origin == r.Header.Get("Origin")
+}
+
+// Token scope checks apply only to newly scoped tokens. Legacy tokens keep the
+// permissions they had before the scope migration until they are rotated.
+func (p Principal) Allows(scope string) bool {
+	return p.Session || p.Scopes == nil || slices.Contains(p.Scopes, scope)
 }
 
 func (s Service) Require(r *http.Request, admin bool) (Principal, error) {

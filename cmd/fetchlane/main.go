@@ -130,7 +130,8 @@ func serve(settings config.Settings) error {
 			engines[0].Adapter = xunlei.Adapter{Client: client, RemoteRoot: x.RemoteRoot, LocalRoot: localRoot}
 			engines[0].LocalRoot, engines[0].RemoteRoot = localRoot, x.RemoteRoot
 			engines[0].Capability = downloaders.URLCapability()
-			engines[0].Capability.Protocols = append(engines[0].Capability.Protocols, "ftp", "thunder", "ed2k", "magnet")
+			engines[0].Capability.Protocols = append(engines[0].Capability.Protocols, "ftp", "thunder", "ed2k", "magnet", "torrent_file", "torrent_url")
+			engines[0].Kinds = append(engines[0].Kinds, "torrent_file", "torrent_url")
 			if x.RAID.LocalRoot != "" {
 				engines[0].RAIDLocalRoot, engines[0].RAIDRemoteRoot = x.RAID.LocalRoot, x.RAID.RemoteRoot
 				engines[0].RAIDAdapter = xunlei.Adapter{Client: client, RemoteRoot: x.RAID.RemoteRoot, LocalRoot: x.RAID.LocalRoot}
@@ -176,7 +177,7 @@ func serve(settings config.Settings) error {
 			sourceSize = tasks.HTTPSourceSize()
 			storageMountCheck = settings.CheckStorageMounts
 		}
-		worker := tasks.New(tasks.Service{DB: db, Identity: service, Engines: engines, MaxRunning: settings.Scheduler.MaxRunning, UserMaxRunning: settings.Scheduler.UserMaxRunning, SSD: settings.Storage.SSD.Path, RAID: settings.Storage.RAID.Path, RAIDBytes: settings.Storage.RAID.Budget, SourceSize: sourceSize, StorageMountCheck: storageMountCheck, Persistent: settings.Storage.Persistent.Path, SSDBytes: settings.Storage.SSD.Budget, PersistentBytes: settings.Storage.Persistent.Budget, QuotaBytes: settings.Storage.QuotaBytes, FileTTL: settings.Storage.FileTTL, ZIPTTL: settings.Storage.ZIPTTL, MetricInterface: settings.Metrics.Interface, MetricInterval: time.Duration(settings.Metrics.IntervalSeconds) * time.Second, MetricCgroups: settings.Metrics.Cgroups, StorageCheck: settings.CheckStorage, StopAt: settings.Storage.SSD.StopAt, ResumeAt: settings.Storage.SSD.ResumeAt})
+		worker := tasks.New(tasks.Service{DB: db, Identity: service, Engines: engines, MaxRunning: settings.Scheduler.MaxRunning, UserMaxRunning: settings.Scheduler.UserMaxRunning, SSD: settings.Storage.SSD.Path, RAID: settings.Storage.RAID.Path, RAIDBytes: settings.Storage.RAID.Budget, SourceSize: sourceSize, StorageMountCheck: storageMountCheck, Persistent: settings.Storage.Persistent.Path, SSDBytes: settings.Storage.SSD.Budget, PersistentBytes: settings.Storage.Persistent.Budget, QuotaBytes: settings.Storage.QuotaBytes, FileTTL: settings.Storage.FileTTL, ZIPTTL: settings.Storage.ZIPTTL, MetricInterface: settings.Metrics.Interface, MetricDisks: settings.Metrics.Disks, MetricRAIDLowBytes: settings.Metrics.RAIDLowBytes, MetricInterval: time.Duration(settings.Metrics.IntervalSeconds) * time.Second, MetricCgroups: settings.Metrics.Cgroups, StorageCheck: settings.CheckStorage, StopAt: settings.Storage.SSD.StopAt, ResumeAt: settings.Storage.SSD.ResumeAt})
 		if err := enableTestFixture(settings, &worker); err != nil {
 			return err
 		}

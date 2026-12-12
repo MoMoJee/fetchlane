@@ -11,3 +11,7 @@ func backendMetrics(string) map[string]any {
 }
 
 func processMetrics() map[string]any { return nil }
+
+func diskMetrics(string, string) map[string]any {
+	return map[string]any{"reason": "disk collectors require Linux"}
+}

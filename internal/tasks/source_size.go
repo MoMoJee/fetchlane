@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/url"
+	"path"
 	"time"
 
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
@@ -49,7 +50,33 @@ func (s Service) recordSourceSize(ctx context.Context, w work) error {
 	if err := json.Unmarshal(w.source, &source); err != nil {
 		return err
 	}
-	size := max(int64(0), s.SourceSize(ctx, source))
-	_, err := s.DB.ExecContext(ctx, `UPDATE tasks SET source_bytes=? WHERE id=? AND attempt_id=? AND state='queued' AND source_bytes=-1`, size, w.id, w.attempt)
+	var size int64
+	var magnet string
+	if isTorrent(source) {
+		encoded, err := downloaders.LoadTorrent(ctx, source)
+		if err != nil {
+			_, updateErr := s.DB.ExecContext(ctx, `UPDATE tasks SET state='failed',error_json=?,updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=? AND state='queued'`, encodeDiagnostic(err, w.id), time.Now().Unix(), w.id, w.attempt)
+			return updateErr
+		}
+		magnet, size = downloaders.InspectPublicTorrent(encoded)
+		// Freeze the retrieved metainfo for the selected attempt and any aria2 fallback.
+		if source.Name == "" {
+			if parsed, err := url.Parse(source.URL); err == nil {
+				source.Name = path.Base(parsed.Path)
+			}
+		}
+		source.Torrent = encoded
+	} else if s.SourceSize != nil {
+		size = max(int64(0), s.SourceSize(ctx, source))
+	}
+	ready, err := json.Marshal(source)
+	if err != nil {
+		return err
+	}
+	_, err = s.DB.ExecContext(ctx, `UPDATE tasks SET source_bytes=?,torrent_magnet=?,source_json=? WHERE id=? AND attempt_id=? AND state='queued' AND source_bytes=-1`, size, magnet, ready, w.id, w.attempt)
 	return err
+}
+
+func isTorrent(source downloaders.Source) bool {
+	return source.Kind == "torrent_file" || source.Kind == "torrent_url"
 }

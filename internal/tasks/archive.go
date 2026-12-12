@@ -75,6 +75,13 @@ func (s Service) createArchive(ctx context.Context, owner, key string, ids []str
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return archiveEntry{}, err
 	} else {
+		var existing int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM archives WHERE owner_id=? AND state IN ('queued','running')`, owner).Scan(&existing); err != nil {
+			return archiveEntry{}, err
+		}
+		if existing > 0 {
+			return archiveEntry{}, httpapi.NewProblem(409, "archive_capacity", "User already has an active archive")
+		}
 		id = httpapi.RequestID()
 		if _, err = tx.ExecContext(ctx, `INSERT INTO archives(id,owner_id,state,key,digest,created_at) VALUES(?,?,'queued',?,?,?)`, id, owner, key, digest, time.Now().Unix()); err != nil {
 			return archiveEntry{}, err
@@ -385,6 +392,9 @@ func (s Service) cleanExpired(ctx context.Context) error {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM files WHERE id=?`, id); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO audit_events(action,subject_id,created_at) VALUES('file_expired',?,?)`, id, cutoff); err != nil {
 		return err
 	}
 	return tx.Commit()

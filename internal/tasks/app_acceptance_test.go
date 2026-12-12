@@ -3,7 +3,6 @@ package tasks
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -13,7 +12,6 @@ import (
 
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
 	"github.com/MoMoJee/fetchlane/internal/downloaders/aria2"
-	"github.com/MoMoJee/fetchlane/internal/httpapi"
 )
 
 func TestE09SmartPrefersEligibleXunleiAndPreservesManualSelection(t *testing.T) {
@@ -48,25 +46,6 @@ func TestE09SmartPrefersEligibleXunleiAndPreservesManualSelection(t *testing.T) 
 		checkReleaseReservation(t, s, &item, step.wait)
 		if item.backend != step.backend {
 			t.Fatalf("%s selected %s, want %s", step.key, item.backend, step.backend)
-		}
-	}
-}
-
-func TestE08SourcePolicyRejectsDisallowedHTTPAndNonBaiduShare(t *testing.T) {
-	policy := PublicURLPolicy([]string{"127.0.0.1", "approved.invalid"})
-	for _, sample := range []struct{ kind, url, code string }{
-		{"url", "http://127.0.0.1/download", "source_address"},
-		{"url", "https://approved.invalid:444/download", "source_host"},
-		{"url", "https://approved.invalid.other.invalid/download", "source_host"},
-		{"url", "https://user@approved.invalid/download", "source_host"},
-		{"baidu_share", "https://approved.invalid/share", "source_host"},
-		{"baidu_share", "https://pan.baidu.com/s/fixture?pwd=abcd", ""},
-		{"baidu_share", "https://yun.baidu.com/s/fixture", ""},
-	} {
-		err := policy(context.Background(), downloaders.Source{Kind: sample.kind, URL: sample.url})
-		var problem *httpapi.Problem
-		if sample.code == "" && err != nil || sample.code != "" && (!errors.As(err, &problem) || problem.Code != sample.code) {
-			t.Fatalf("%s: %v, wanted %s", sample.url, err, sample.code)
 		}
 	}
 }

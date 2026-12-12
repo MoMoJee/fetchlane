@@ -19,6 +19,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/MoMoJee/fetchlane/internal/config"
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
 	"github.com/MoMoJee/fetchlane/internal/httpapi"
 	"github.com/MoMoJee/fetchlane/internal/identity"
@@ -48,6 +49,9 @@ type Service struct {
 	StorageMountCheck                                func(bool) error
 	StopAt, ResumeAt                                 int64
 	watermark                                        *atomic.Bool
+	MetricDisks                                      map[string]config.MetricDisk
+	MetricRAIDLowBytes                               int64
+	traffic                                          *transferMeters
 	MetricInterface                                  string
 	MetricInterval                                   time.Duration
 	MetricCgroups                                    map[string]string
@@ -61,6 +65,7 @@ func New(s Service) Service {
 	s.fileMu = new(sync.RWMutex)
 	s.watermark = new(atomic.Bool)
 	s.metrics = &metricSampler{}
+	s.traffic = &transferMeters{}
 	for i := range s.Engines {
 		engine := &s.Engines[i]
 		if engine.Capability.Protocols == nil {
@@ -75,6 +80,7 @@ func New(s Service) Service {
 }
 
 type Task struct {
+	PrimaryFile string          `json:"primary_file_id,omitempty"`
 	NativeState string          `json:"native_state,omitempty"`
 	Title       string          `json:"title"`
 	Received    string          `json:"received_bytes,omitempty"`
@@ -235,7 +241,7 @@ func (s Service) create(ctx context.Context, owner, key string, input createInpu
 	return s.get(ctx, owner, taskID)
 }
 
-const taskFields = `id,state,backend,progress,created_at,revision,error_json,reason,source_json,received_bytes,byte_total,speed_bps,speed_source,sample_at,result_bytes,started_at,finished_at,native_state`
+const taskFields = `id,state,backend,progress,created_at,revision,error_json,reason,source_json,received_bytes,byte_total,speed_bps,speed_source,sample_at,result_bytes,started_at,finished_at,native_state,CASE WHEN state='ready' THEN (SELECT CASE WHEN count(*)=1 THEN min(f.id) END FROM files f WHERE f.task_id=tasks.id AND f.owner_id=tasks.owner_id AND f.archive_id IS NULL) END`
 
 type scanner interface{ Scan(...any) error }
 
@@ -245,11 +251,13 @@ func scanTask(row scanner) (Task, error) {
 	var errorJSON, sourceJSON []byte
 	var received, total, speed, sampled, started, finished sql.NullInt64
 	var result int64
-	err := row.Scan(&t.ID, &t.State, &t.Backend, &t.Progress, &timestamp, &t.Revision, &errorJSON, &t.Reason, &sourceJSON, &received, &total, &speed, &t.SpeedSource, &sampled, &result, &started, &finished, &t.NativeState)
+	var file sql.NullString
+	err := row.Scan(&t.ID, &t.State, &t.Backend, &t.Progress, &timestamp, &t.Revision, &errorJSON, &t.Reason, &sourceJSON, &received, &total, &speed, &t.SpeedSource, &sampled, &result, &started, &finished, &t.NativeState, &file)
 	if err != nil {
 		return t, err
 	}
 	t.Title = taskTitle(sourceJSON)
+	t.PrimaryFile = file.String
 	if received.Valid {
 		t.Received = strconv.FormatInt(received.Int64, 10)
 	}
@@ -367,7 +375,7 @@ func (s Service) retry(ctx context.Context, owner, id, key string) (Task, error)
 		if state != "failed" && state != "cancelled" {
 			return Task{}, httpapi.NewProblem(409, "retry_state", "Only stopped tasks can be retried")
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,received_bytes=NULL,byte_total=NULL,speed_bps=NULL,speed_source='',sample_at=NULL,native_state='',source_bytes=-1,staging_volume='ssd',staging_map='',state='queued',backend='',job_id='',progress=0,error_json=NULL,cancel_ack=0,submit_started=0,reserved_bytes=0,reason='',started_at=NULL,finished_at=NULL,result_bytes=0,revision=revision+1,updated_at=? WHERE id=? AND owner_id=?`, httpapi.RequestID(), time.Now().Unix(), id, owner); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,retries=retries+1,selection_reason='',received_bytes=NULL,byte_total=NULL,speed_bps=NULL,speed_source='',sample_at=NULL,native_state='',source_bytes=-1,torrent_magnet='',staging_volume='ssd',staging_map='',state='queued',backend='',job_id='',progress=0,error_json=NULL,cancel_ack=0,submit_started=0,reserved_bytes=0,reason='',started_at=NULL,finished_at=NULL,result_bytes=0,revision=revision+1,updated_at=? WHERE id=? AND owner_id=?`, httpapi.RequestID(), time.Now().Unix(), id, owner); err != nil {
 			return Task{}, err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO task_idempotency VALUES(?,'retry',?,?,?)`, owner, key, id, id); err != nil {
@@ -452,6 +460,9 @@ func (s Service) Register(mux *http.ServeMux) {
 func (s Service) authorized(handler func(http.ResponseWriter, *http.Request, identity.Principal) error) http.HandlerFunc {
 	return func(w http.ResponseWriter, r *http.Request) {
 		user, err := s.Identity.Require(r, false)
+		if err == nil && !user.Allows(tokenScope(r)) {
+			err = httpapi.NewProblem(403, "token_scope", "Token does not allow this operation")
+		}
 		if err == nil {
 			err = handler(w, r, user)
 		}
@@ -459,6 +470,22 @@ func (s Service) authorized(handler func(http.ResponseWriter, *http.Request, ide
 			httpapi.WriteError(w, err)
 		}
 	}
+}
+
+func tokenScope(r *http.Request) string {
+	if strings.HasPrefix(r.URL.Path, "/api/v1/archives") {
+		return "archives"
+	}
+	if r.Method == http.MethodDelete {
+		return "delete"
+	}
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return "read"
+	}
+	if strings.HasSuffix(r.URL.Path, "/cancel") {
+		return "cancel"
+	}
+	return "submit"
 }
 
 func sourceHost(source downloaders.Source) string {

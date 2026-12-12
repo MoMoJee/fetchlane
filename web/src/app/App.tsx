@@ -1,5 +1,6 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
+import { createPortal } from 'react-dom';
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router';
 import { Workspace } from "../features/Workspace";
 import { ApiError, api, readBuild, sessionExpiredEvent, type Issue, type Session } from '../api/client';
@@ -19,7 +20,7 @@ export function IssueMessage({ issue, status }: { issue: Issue; status?: number 
 }
 
 function safeReturn(raw: string | null) {
-  if (!raw || !/^\/(tasks|files|archives|admin)(\/|\?|$)/.test(raw) || raw.includes('\\')) return '/tasks';
+  if (!raw || !/^\/(tasks|files|archives|admin|account)(\/|\?|$)/.test(raw) || raw.includes('\\')) return '/tasks';
   return raw;
 }
 
@@ -53,7 +54,7 @@ function Login() {
     }
   }
   return (
-    <section className="panel" aria-labelledby="title">
+    <section className="panel login-panel" aria-labelledby="title">
       <h1 id="title">登录荟下载</h1>
       {methods.data?.oidc && <a className="button company" href={`/auth/oidc/start?return=${encodeURIComponent(target)}`}>使用公司账号登录</a>}
       {methods.data?.local && <form onSubmit={submit}>
@@ -89,7 +90,9 @@ function TasksHome({session}: {session: Session}) {
       navigate('/login',{replace:true});
     } catch (problem) { setError(problem); }
   }
-  return <><aside className="account"><span>{session.user.display_name}</span> <button onClick={logout}>退出登录</button></aside>{error != null && <ErrorMessage error={error} />}<Workspace key={session.user.id} session={session} /></>;
+  const accountSlot=document.getElementById('header-account');
+  const account=<aside className="account" aria-label="当前账号"><Link className="account-link" to="/account/tokens" aria-label="管理我的 API Token">{session.user.display_name}</Link><button onClick={logout}>退出登录</button></aside>;
+  return <>{accountSlot?createPortal(account,accountSlot):account}{error != null && <ErrorMessage error={error} />}<Workspace key={session.user.id} session={session} /></>;
 }
 
 export function App() {
@@ -106,11 +109,11 @@ export function App() {
     return () => window.removeEventListener(sessionExpiredEvent, returnToLogin);
   }, [client, navigate, pathname, search]);
   return <>
-    <header><Link to="/"><i className="brand-mark" aria-hidden="true">↓</i>荟下载 <span>FetchLane</span></Link></header>
+    <header><Link to="/"><i className="brand-mark" aria-hidden="true">↓</i>荟下载 <span>FetchLane</span></Link><div id="header-account" /></header>
     <main><Routes>
       <Route path="/" element={<Navigate to="/tasks" replace />} />
       <Route path="/login" element={<Login />} />
-      {['/tasks','/tasks/new','/tasks/:id','/files','/archives','/archives/:id','/admin','/admin/downloaders','/admin/queue','/admin/users','/admin/users/:id'].map(path => <Route key={path} path={path} element={<Protected>{(session) => <TasksHome session={session} />}</Protected>} />)}
+      {['/account/tokens','/tasks','/tasks/new','/tasks/:id','/files','/archives','/archives/:id','/admin','/admin/downloaders','/admin/queue','/admin/tasks/:id','/admin/storage','/admin/audit','/admin/users','/admin/users/:id'].map(path => <Route key={path} path={path} element={<Protected>{(session) => <TasksHome session={session} />}</Protected>} />)}
       <Route path="*" element={<section className="panel"><h1>页面未找到</h1><Link to="/login">返回登录</Link></section>} />
     </Routes></main>
   </>;

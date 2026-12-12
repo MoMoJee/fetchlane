@@ -17,7 +17,7 @@ import (
 type work struct {
 	id, owner, attempt, requested, backend, job, state string
 	source, options                                    []byte
-	reason, volume, mapping                            string
+	reason, volume, mapping, torrentMagnet             string
 	sourceBytes                                        int64
 	probe                                              bool
 	ack, submitStarted                                 bool
@@ -39,6 +39,7 @@ func (s Service) Run(ctx context.Context) {
 		for {
 			_ = s.archiveTick(ctx)
 			_ = s.cleanExpired(ctx)
+			_ = s.cleanupRemovedFile(ctx)
 			_ = s.cleanupStaleAttempts(ctx)
 			select {
 			case <-ctx.Done():
@@ -86,7 +87,7 @@ func (s Service) dispatchTick(ctx context.Context, active *sync.Map, launch func
 			return
 		}
 		if _, running := active.LoadOrStore(w.id, struct{}{}); running {
-			if w.state == "queued" && w.sourceBytes < 0 && s.SourceSize != nil {
+			if w.state == "queued" && w.sourceBytes < 0 {
 				return
 			}
 			continue
@@ -112,7 +113,7 @@ func (s Service) dispatchTick(ctx context.Context, active *sync.Map, launch func
 }
 
 func (s Service) pending(ctx context.Context) ([]work, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT id,owner_id,attempt_id,requested_backend,backend,job_id,state,source_json,options_json,cancel_ack,submit_started,reason,source_bytes,staging_volume,staging_map FROM tasks WHERE state IN ('queued','dispatching','running','reconciling','finalizing','cancel_requested') ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END,COALESCE((SELECT priority FROM user_policies WHERE user_id=tasks.owner_id),0) DESC,created_at,id LIMIT 1024`)
+	rows, err := s.DB.QueryContext(ctx, `SELECT id,owner_id,attempt_id,requested_backend,backend,job_id,state,source_json,options_json,cancel_ack,submit_started,reason,source_bytes,staging_volume,staging_map,torrent_magnet FROM tasks WHERE state IN ('queued','dispatching','running','reconciling','finalizing','cancel_requested') ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END,MIN(100,COALESCE((SELECT priority FROM user_policies WHERE user_id=tasks.owner_id),0)+MAX(0,(?-updated_at)/600)*10) DESC,created_at,id LIMIT 1024`, time.Now().Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -120,7 +121,7 @@ func (s Service) pending(ctx context.Context) ([]work, error) {
 	var result []work
 	for rows.Next() {
 		var w work
-		if err := rows.Scan(&w.id, &w.owner, &w.attempt, &w.requested, &w.backend, &w.job, &w.state, &w.source, &w.options, &w.ack, &w.submitStarted, &w.reason, &w.sourceBytes, &w.volume, &w.mapping); err != nil {
+		if err := rows.Scan(&w.id, &w.owner, &w.attempt, &w.requested, &w.backend, &w.job, &w.state, &w.source, &w.options, &w.ack, &w.submitStarted, &w.reason, &w.sourceBytes, &w.volume, &w.mapping, &w.torrentMagnet); err != nil {
 			return nil, err
 		}
 		result = append(result, w)
@@ -149,7 +150,8 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	var maxUser int
 	var quota int64
 	var allowed []byte
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(p.max_running,?),p.downloaders_json,COALESCE(p.quota_bytes,?) FROM users u LEFT JOIN user_policies p ON p.user_id=u.id WHERE u.id=? AND u.disabled=0`, s.UserMaxRunning, s.QuotaBytes, w.owner).Scan(&maxUser, &allowed, &quota); err != nil {
+	var disabled bool
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(p.max_running,?),p.downloaders_json,COALESCE(p.quota_bytes,?),u.disabled FROM users u LEFT JOIN user_policies p ON p.user_id=u.id WHERE u.id=?`, s.UserMaxRunning, s.QuotaBytes, w.owner).Scan(&maxUser, &allowed, &quota, &disabled); err != nil {
 		return false, err
 	}
 	waiting := func(reason string) (bool, error) {
@@ -158,6 +160,9 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 		}
 		w.reason = reason
 		return false, tx.Commit()
+	}
+	if disabled {
+		return waiting("user_disabled")
 	}
 	if total >= s.MaxRunning {
 		// The dispatcher ends this sweep on saturation, so mark the whole queue here.
@@ -170,7 +175,7 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	if user >= maxUser {
 		return waiting("user_concurrency")
 	}
-	if s.SourceSize != nil && s.RAIDBytes > 0 && source.Kind == "url" && w.sourceBytes < 0 {
+	if w.sourceBytes < 0 && (isTorrent(source) || (s.SourceSize != nil && s.RAIDBytes > 0 && source.Kind == "url")) {
 		w.probe = true
 		return false, nil
 	}
@@ -200,11 +205,16 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	}
 	var choices []candidate
 	eligible, mapped := 0, 0
+	privateTorrentCandidate := false
 	for _, engine := range s.Engines {
 		if !allowedEngine(permitted, engine.ID) || !engine.supports(source, w.requested) {
 			continue
 		}
 		if _, err := engine.Capability.RPCOptions(options); err != nil {
+			continue
+		}
+		if isTorrent(source) && engine.ID == "xunlei" && w.torrentMagnet == "" {
+			privateTorrentCandidate = true
 			continue
 		}
 		eligible++
@@ -217,7 +227,12 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(sum(state IN ('dispatching','running','reconciling','finalizing','cancel_requested')),0),COALESCE(sum(source_host=? AND started_at>=?),0),COALESCE(sum(source_host=? AND state IN ('dispatching','running','reconciling','finalizing','cancel_requested')),0) FROM tasks WHERE backend=?`, host, time.Now().Add(-24*time.Hour).Unix(), host, engine.ID).Scan(&count, &recent, &inFlight); err != nil {
 			return false, err
 		}
-		if count >= engine.Slots {
+		var limit int
+		if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT slots FROM backend_policies WHERE backend=?),?)`, engine.ID, engine.Slots).Scan(&limit); err != nil {
+			return false, err
+		}
+		limit = min(limit, engine.Slots)
+		if count >= limit {
 			continue
 		}
 		var rate float64
@@ -231,10 +246,18 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 			}
 		}
 		explore := w.requested == "" && host != "" && rate == 0 && inFlight == 0 && recent < 2
-		choices = append(choices, candidate{engine.ID, float64(count) / float64(engine.Slots), rate, explore, recentFailures == 2})
+		choices = append(choices, candidate{engine.ID, float64(count) / float64(limit), rate, explore, recentFailures == 2})
 	}
 	if len(choices) == 0 {
 		if eligible == 0 {
+			if privateTorrentCandidate {
+				issue := httpapi.NewProblem(422, "xunlei_torrent_conversion", "Xunlei requires a public v1 torrent for magnet conversion")
+				_, err := tx.ExecContext(ctx, `UPDATE tasks SET state='failed',error_json=?,updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=? AND state='queued'`, encodeDiagnostic(issue, w.id), time.Now().Unix(), w.id, w.attempt)
+				if err != nil {
+					return false, err
+				}
+				return false, tx.Commit()
+			}
 			return waiting("no_eligible_downloader")
 		}
 		if mapped == 0 {
@@ -274,18 +297,32 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 		}
 		return a.id < b.id
 	})
+	selection := "eligible_capacity"
+	switch {
+	case w.requested != "":
+		selection = "manual"
+	case len(choices) == 1:
+		selection = "only_eligible"
+	case choices[0].explore:
+		selection = "cold_start"
+	case choices[0].rate > 0:
+		selection = "measured_throughput"
+	}
 	next := choices[0].id
 	_, mapping, err := s.stagingRoot(next, volume, "")
 	if err != nil {
 		return false, err
 	}
 	now := time.Now().Unix()
-	result, err := tx.ExecContext(ctx, `UPDATE tasks SET backend=?,staging_volume=?,staging_map=?,state='dispatching',reserved_bytes=?,reason='',started_at=?,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND state='queued'`, next, volume, mapping, initial, now, now, w.id, w.attempt)
+	result, err := tx.ExecContext(ctx, `UPDATE tasks SET backend=?,staging_volume=?,staging_map=?,selection_reason=?,state='dispatching',reserved_bytes=?,reason='',started_at=?,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND state='queued'`, next, volume, mapping, selection, initial, now, now, w.id, w.attempt)
 	if err != nil {
 		return false, err
 	}
 	n, err := result.RowsAffected()
 	if err != nil || n != 1 {
+		return false, err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO audit_events(action,subject_id,created_at,detail_json) VALUES('task_dispatched',?,?,json_object('backend',?,'reason',?,'volume',?))`, w.id, now, next, selection, volume); err != nil {
 		return false, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -329,6 +366,12 @@ func (s Service) process(ctx context.Context, w work) error {
 	var options map[string]json.RawMessage
 	if err := json.Unmarshal(w.options, &options); err != nil {
 		return err
+	}
+	if w.backend == "xunlei" && isTorrent(source) {
+		if w.torrentMagnet == "" {
+			return s.recordDiagnostic(ctx, w, httpapi.NewProblem(422, "xunlei_torrent_conversion", "Recorded public magnet is unavailable"))
+		}
+		source = downloaders.Source{Kind: "url", URL: w.torrentMagnet}
 	}
 	attempt := downloaders.Attempt{ID: w.attempt, TaskID: w.id, Folder: w.attempt, Source: source, Options: options}
 	if w.backend == "xunlei" || w.backend == "aria2" {

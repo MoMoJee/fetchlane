@@ -125,7 +125,7 @@ func (a Adapter) Submit(ctx context.Context, attempt downloaders.Attempt) (downl
 	opts["seed-time"], opts["follow-torrent"], opts["follow-metalink"] = "0", "false", "false"
 	method, args := "addUri", []any{[]string{attempt.Source.URL}, opts}
 	if attempt.Source.Kind == "torrent_file" || attempt.Source.Kind == "torrent_url" {
-		data, err := torrentData(ctx, attempt.Source)
+		data, err := downloaders.LoadTorrent(ctx, attempt.Source)
 		if err != nil {
 			return downloaders.Observation{}, &downloaders.Unsubmitted{Err: err}
 		}
@@ -259,4 +259,25 @@ func (a Adapter) Outputs(ctx context.Context, attempt downloaders.Attempt, id st
 		out = append(out, downloaders.Output{RelativePath: attempt.Folder + "/" + name, Size: size})
 	}
 	return out, nil
+}
+
+// GlobalRates returns only aria2's own daemon counters. An operator running a shared
+// daemon should interpret these as daemon rates, which may include jobs outside FetchLane.
+func (a Adapter) GlobalRates(ctx context.Context) (download, upload int64, err error) {
+	var result struct {
+		Download string `json:"downloadSpeed"`
+		Upload   string `json:"uploadSpeed"`
+	}
+	if err := a.call(ctx, "getGlobalStat", nil, &result); err != nil {
+		return 0, 0, err
+	}
+	download, err = strconv.ParseInt(result.Download, 10, 64)
+	if err != nil || download < 0 {
+		return 0, 0, errors.New("aria2 download rate unavailable")
+	}
+	upload, err = strconv.ParseInt(result.Upload, 10, 64)
+	if err != nil || upload < 0 {
+		return 0, 0, errors.New("aria2 upload rate unavailable")
+	}
+	return download, upload, nil
 }

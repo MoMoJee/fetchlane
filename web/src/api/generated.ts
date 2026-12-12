@@ -206,7 +206,7 @@ export interface paths {
         get: operations["fileMetadata"];
         put?: never;
         post?: never;
-        delete?: never;
+        delete: operations["deleteOwnedFile"];
         options?: never;
         head?: never;
         patch?: never;
@@ -274,6 +274,174 @@ export interface paths {
         options?: never;
         head?: never;
         patch?: never;
+        trace?: never;
+    };
+    "/api/v1/quota": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["personalQuota"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tokens": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["ownTokens"];
+        put?: never;
+        post: operations["issueOwnToken"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/tokens/{tokenId}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tokenId: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete: operations["revokeOwnToken"];
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/history": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["adminHistory"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/storage": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["adminStorage"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/audit": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["adminAudit"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/selection": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["adminSelection"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/tasks/{id}": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get: operations["adminTaskDetail"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/users/{id}/status": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["adminUserStatus"];
+        trace?: never;
+    };
+    "/api/v1/admin/downloaders/{id}/slots": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch: operations["adminDownloaderSlots"];
         trace?: never;
     };
     "/api/v1/admin/overview": {
@@ -477,6 +645,8 @@ export interface components {
             /** Format: date-time */
             created_at: string;
             revision: number;
+            /** @description The owned deliverable when the task has exactly one available file. */
+            primary_file_id?: string;
             title?: string;
             received_bytes?: string;
             total_bytes?: string;
@@ -566,12 +736,107 @@ export interface components {
             bytes: string;
             policy: components["schemas"]["Policy"];
         };
+        Quota: {
+            used_bytes: string;
+            quota_bytes: string;
+            reserved_bytes: string;
+            remaining_bytes: string;
+        };
+        /** @enum {string} */
+        TokenScope: "submit" | "read" | "archives" | "cancel" | "delete";
+        TokenInput: {
+            label: string;
+            /** @default 30 */
+            days: number;
+            /**
+             * @default [
+             *       "submit",
+             *       "read"
+             *     ]
+             */
+            scopes: components["schemas"]["TokenScope"][];
+        };
+        TokenList: {
+            items: components["schemas"]["TokenMetadata"][];
+        };
+        IssuedToken: {
+            id: string;
+            token: string;
+        };
+        MetricHistory: {
+            series: string;
+            bucket_seconds: number;
+            retention_days: number;
+            /** Format: int64 */
+            from: number;
+            /** Format: int64 */
+            to: number;
+            items: {
+                /** Format: int64 */
+                minute: number;
+                source: string;
+                samples: number;
+                mean: number;
+                peak: number;
+            }[];
+        };
+        AdminStorage: {
+            /** Format: date-time */
+            sampled_at: string;
+            /** Format: int64 */
+            last_cleanup_at: number | null;
+            accounting: {
+                [key: string]: (number | boolean) | null;
+            };
+            disks: {
+                [key: string]: {
+                    [key: string]: unknown;
+                };
+            };
+        };
+        AdminAudit: {
+            next_cursor: string;
+            items: {
+                /** Format: int64 */
+                id: number;
+                actor_id: string;
+                subject_id: string;
+                action: string;
+                /** Format: int64 */
+                created_at: number;
+                detail?: {
+                    [key: string]: unknown;
+                };
+            }[];
+        };
+        AdminSelection: {
+            source_policy: string;
+            strategies: string[];
+        };
+        AdminTaskDetail: {
+            task: components["schemas"]["Task"];
+            owner_id: string;
+            requested_backend: string;
+            selection_reason: string;
+            staging_volume: string;
+            source_host: string;
+            retries: number;
+            /** Format: int64 */
+            started_at: number | null;
+            /** Format: int64 */
+            finished_at: number | null;
+        };
         TokenMetadata: {
             id: string;
             label: string;
             created_at: number;
             expires_at: number;
             revoked_at: number | null;
+            issued_by?: string;
+            /** Format: int64 */
+            last_used_at?: number;
+            /** @description Null identifies a token issued with the legacy permissions. */
+            scopes: components["schemas"]["TokenScope"][] | null;
         };
     };
     responses: never;
@@ -1029,6 +1294,33 @@ export interface operations {
             };
         };
     };
+    deleteOwnedFile: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description File removed from the user's inventory and queued for cleanup */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Read or archive is in progress */
+            409: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     getContent: {
         parameters: {
             query?: never;
@@ -1260,6 +1552,249 @@ export interface operations {
             };
         };
     };
+    personalQuota: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Owned file usage and remaining quota in bytes */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Quota"];
+                };
+            };
+        };
+    };
+    ownTokens: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Metadata for this account's tokens */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["TokenList"];
+                };
+            };
+        };
+    };
+    issueOwnToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": components["schemas"]["TokenInput"];
+            };
+        };
+        responses: {
+            /** @description One-time token secret */
+            201: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["IssuedToken"];
+                };
+            };
+        };
+    };
+    revokeOwnToken: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                tokenId: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Token revoked */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    adminHistory: {
+        parameters: {
+            query?: {
+                window?: "1h" | "24h" | "7d";
+                series?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Minute samples, source, mean and peak over the requested window */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["MetricHistory"];
+                };
+            };
+        };
+    };
+    adminStorage: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Disk data, quotas, staging accounting and last cleanup */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminStorage"];
+                };
+            };
+        };
+    };
+    adminAudit: {
+        parameters: {
+            query?: {
+                before?: string;
+            };
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Paginated audit metadata */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminAudit"];
+                };
+            };
+        };
+    };
+    adminSelection: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Engine selection and source processing rules */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminSelection"];
+                };
+            };
+        };
+    };
+    adminTaskDetail: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Task progress, selection, owner and storage metadata */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["AdminTaskDetail"];
+                };
+            };
+        };
+    };
+    adminUserStatus: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    disabled: boolean;
+                };
+            };
+        };
+        responses: {
+            /** @description User status saved */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    adminDownloaderSlots: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    slots: number;
+                };
+            };
+        };
+        responses: {
+            /** @description Application slot limit saved */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
     adminOverview: {
         parameters: {
             query?: never;
@@ -1324,7 +1859,12 @@ export interface operations {
     };
     adminQueue: {
         parameters: {
-            query?: never;
+            query?: {
+                user?: string;
+                backend?: string;
+                status?: string;
+                cursor?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;
@@ -1497,10 +2037,7 @@ export interface operations {
         };
         requestBody: {
             content: {
-                "application/json": {
-                    label: string;
-                    days?: number;
-                };
+                "application/json": components["schemas"]["TokenInput"];
             };
         };
         responses: {

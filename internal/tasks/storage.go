@@ -33,6 +33,7 @@ type fileEntry struct {
 	rel      string
 	created  int64
 	accessed int64
+	archive  bool
 }
 
 func (s Service) cleanAttempt(backend, attempt, volume, mapping string) error {
@@ -225,7 +226,7 @@ func copyPublishedFile(source, target *os.Root, sourcePath, rel string, expected
 func (s Service) file(ctx context.Context, owner, id string) (fileEntry, error) {
 	var f fileEntry
 	var size, expires int64
-	err := s.DB.QueryRowContext(ctx, `SELECT id,task_id,name,bytes,sha256,relative_path,created_at,last_access,last_access+CASE WHEN archive_id IS NULL THEN ? ELSE ? END FROM files WHERE owner_id=? AND id=?`, s.FileTTL, s.ZIPTTL, owner, id).Scan(&f.ID, &f.TaskID, &f.Name, &size, &f.Hash, &f.rel, &f.created, &f.accessed, &expires)
+	err := s.DB.QueryRowContext(ctx, `SELECT id,task_id,name,bytes,sha256,relative_path,created_at,last_access,archive_id IS NOT NULL,last_access+CASE WHEN archive_id IS NULL THEN ? ELSE ? END FROM files WHERE owner_id=? AND id=?`, s.FileTTL, s.ZIPTTL, owner, id).Scan(&f.ID, &f.TaskID, &f.Name, &size, &f.Hash, &f.rel, &f.created, &f.accessed, &f.archive, &expires)
 	f.Bytes = strconv.FormatInt(size, 10)
 	f.Expires = time.Unix(expires, 0).UTC().Format(time.RFC3339)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -235,6 +236,15 @@ func (s Service) file(ctx context.Context, owner, id string) (fileEntry, error) 
 }
 
 func (s Service) registerFiles(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/quota", s.authorized(func(w http.ResponseWriter, r *http.Request, p identity.Principal) error {
+		var used, limit, inFlight int64
+		if err := s.DB.QueryRowContext(r.Context(), `SELECT COALESCE((SELECT sum(bytes) FROM files WHERE owner_id=?),0),COALESCE((SELECT quota_bytes FROM user_policies WHERE user_id=?),?),(SELECT COALESCE(sum(reserved_bytes),0) FROM tasks WHERE owner_id=?)+(SELECT COALESCE(sum(reserved_bytes),0) FROM archives WHERE owner_id=?)`, p.ID, p.ID, s.QuotaBytes, p.ID, p.ID).Scan(&used, &limit, &inFlight); err != nil {
+			return err
+		}
+		httpapi.WriteJSON(w, 200, map[string]string{"used_bytes": strconv.FormatInt(used, 10), "quota_bytes": strconv.FormatInt(limit, 10), "reserved_bytes": strconv.FormatInt(inFlight, 10), "remaining_bytes": strconv.FormatInt(max(int64(0), limit-used-inFlight), 10)})
+		return nil
+	}))
+	mux.HandleFunc("DELETE /api/v1/files/{id}", s.authorized(s.removeOwnedFile))
 	mux.HandleFunc("GET /api/v1/files", s.authorized(func(w http.ResponseWriter, r *http.Request, p identity.Principal) error {
 		query := r.URL.Query()
 		taskID, cursor := query.Get("task_id"), query.Get("cursor")
@@ -288,6 +298,75 @@ func (s Service) registerFiles(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/files/{id}/content", s.authorized(s.content))
 }
 
+func (s Service) removeOwnedFile(w http.ResponseWriter, r *http.Request, p identity.Principal) error {
+	if !s.fileMu.TryLock() {
+		return httpapi.NewProblem(409, "file_busy", "A read or archive is in progress; retry later")
+	}
+	defer s.fileMu.Unlock()
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	if err := s.checkAttemptStorage(ssdVolume); err != nil {
+		return err
+	}
+	ctx := r.Context()
+	id := r.PathValue("id")
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var relative string
+	var busy bool
+	err = tx.QueryRowContext(ctx, `SELECT relative_path,EXISTS(SELECT 1 FROM archive_inputs i JOIN archives a ON a.id=i.archive_id WHERE i.file_id=f.id AND a.state IN ('queued','running')) FROM files f WHERE id=? AND owner_id=?`, id, p.ID).Scan(&relative, &busy)
+	if errors.Is(err, sql.ErrNoRows) {
+		return httpapi.NewProblem(404, "file_not_found", "File not found")
+	}
+	if err != nil {
+		return err
+	}
+	if busy {
+		return httpapi.NewProblem(409, "file_busy", "File is required by an active archive")
+	}
+	if _, err := tx.ExecContext(ctx, `DELETE FROM files WHERE id=? AND owner_id=?`, id, p.ID); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO file_cleanup(relative_path,file_id) VALUES(?,?)`, relative, id); err != nil {
+		return err
+	}
+	if err := writeAudit(r, tx, p.ID, "file_removed", id, nil); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	w.WriteHeader(204)
+	return nil
+}
+
+func (s Service) cleanupRemovedFile(ctx context.Context) error {
+	var relative string
+	err := s.DB.QueryRowContext(ctx, `SELECT relative_path FROM file_cleanup ORDER BY rowid LIMIT 1`).Scan(&relative)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if err := s.checkAttemptStorage(ssdVolume); err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(s.Persistent)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	if err := root.Remove(relative); err != nil && !errors.Is(err, os.ErrNotExist) {
+		return err
+	}
+	_, err = s.DB.ExecContext(ctx, `DELETE FROM file_cleanup WHERE relative_path=?`, relative)
+	return err
+}
+
 func (s Service) content(w http.ResponseWriter, r *http.Request, p identity.Principal) error {
 	s.fileMu.RLock()
 	defer s.fileMu.RUnlock()
@@ -312,6 +391,14 @@ func (s Service) content(w http.ResponseWriter, r *http.Request, p identity.Prin
 	w.Header().Set("ETag", `"`+f.Hash+`"`)
 	w.Header().Set("Cache-Control", "private, no-store")
 	writer := &downloadResponse{ResponseWriter: w}
+	if r.Method == http.MethodGet {
+		writer.onBytes = func(bytes uint64) {
+			s.traffic.retrieved.Add(bytes)
+			if f.archive {
+				s.traffic.archives.Add(bytes)
+			}
+		}
+	}
 	http.ServeContent(writer, r, f.Name, time.Unix(f.created, 0), content)
 	expect, _ := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64)
 	if r.Method == http.MethodGet && (writer.status == 200 || writer.status == 206) && !writer.failed && writer.bytes == expect && r.Context().Err() == nil {
@@ -334,9 +421,10 @@ func escapeFilename(filename string) string {
 
 type downloadResponse struct {
 	http.ResponseWriter
-	status int
-	bytes  int64
-	failed bool
+	status  int
+	bytes   int64
+	failed  bool
+	onBytes func(uint64)
 }
 
 func (w *downloadResponse) WriteHeader(status int) {
@@ -351,6 +439,9 @@ func (w *downloadResponse) Write(b []byte) (int, error) {
 	}
 	n, err := w.ResponseWriter.Write(b)
 	w.bytes += int64(n)
+	if w.onBytes != nil && n > 0 && (w.status == 200 || w.status == 206) {
+		w.onBytes(uint64(n))
+	}
 	w.failed = w.failed || err != nil
 	return n, err
 }
@@ -371,6 +462,16 @@ func (s Service) cleanupStaleAttempts(ctx context.Context) error {
 		_, _ = s.DB.ExecContext(ctx, `UPDATE staging_cleanup SET cleanup_after=? WHERE attempt_id=?`, time.Now().Add(time.Minute).Unix(), attempt)
 		return err
 	}
-	_, err = s.DB.ExecContext(ctx, `DELETE FROM staging_cleanup WHERE attempt_id=?`, attempt)
-	return err
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err = tx.ExecContext(ctx, `DELETE FROM staging_cleanup WHERE attempt_id=?`, attempt); err != nil {
+		return err
+	}
+	if _, err = tx.ExecContext(ctx, `INSERT INTO audit_events(action,subject_id,created_at) VALUES('staging_reclaimed',?,?)`, attempt, time.Now().Unix()); err != nil {
+		return err
+	}
+	return tx.Commit()
 }

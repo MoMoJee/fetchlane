@@ -7,7 +7,7 @@ test('E03 local sign-in and E18 disabled Baidu visibility', async ({ page }) => 
   await page.getByLabel('密码').fill('fixture-user-password');
   await page.getByRole('button', { name: '使用本地账号登录' }).click();
   await expect(page.getByRole('heading', { name: '下载任务' })).toBeVisible();
-  await page.getByRole('link', { name: '提交下载' }).click();
+  await page.getByRole('link', { name: '手选与参数' }).click();
   await expect(page.getByText('百度网盘 · 暂不可用')).toBeVisible();
   await page.getByLabel('来源类型').selectOption('baidu_share');
   await expect(page.getByRole('button', { name: '提交', exact: true })).toBeDisabled();
@@ -44,7 +44,7 @@ test('E05/E07/E13 browser download, native Range, and archive', async ({ page })
   await page.getByLabel('本地账号').fill('fixture-user');
   await page.getByLabel('密码').fill('fixture-user-password');
   await page.getByRole('button', { name: '使用本地账号登录' }).click();
-  await page.getByRole('link', { name: '提交下载' }).click();
+  await page.getByRole('link', { name: '手选与参数' }).click();
   await page.getByLabel('URL', { exact: true }).fill(`https://fetchlane-fixture.invalid/${test.info().project.name}/same.bin`);
   await page.getByRole('button', { name: '提交', exact: true }).click();
   await expect(page.getByRole('link', { name: '查看成品' })).toBeVisible({ timeout: 15_000 });
@@ -77,7 +77,7 @@ test('E08 downloader schema drives selectable options and submits typed values',
   await page.getByLabel('本地账号').fill('fixture-user');
   await page.getByLabel('密码').fill('fixture-user-password');
   await page.getByRole('button', { name: '使用本地账号登录' }).click();
-  await page.getByRole('link', { name: '提交下载' }).click();
+  await page.getByRole('link', { name: '手选与参数' }).click();
   await page.getByLabel('URL', { exact: true }).fill('https://fetchlane-fixture.invalid/options');
   await page.getByRole('combobox', { name: '下载器' }).selectOption('xunlei');
   await expect(page.getByLabel('分片并发数')).toHaveCount(0);
@@ -153,4 +153,22 @@ test('E05 desktop and mobile paste creates a task without a second action', asyn
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(width);
     await expect(page.getByRole('heading', {name:'下载任务'})).toBeVisible();
   }
+});
+
+test('E14 management history, storage and audit are usable at mobile width', async ({ page }) => {
+  await loginFromFixtureIP(page, '192.0.2.14');
+  await page.setViewportSize({ width:390, height:844 });
+  await page.goto('/login');
+  await page.getByLabel('本地账号').fill('fixture-admin');
+  await page.getByLabel('密码').fill('fixture-admin-password');
+  await page.getByRole('button', {name:'使用本地账号登录'}).click();
+  await page.getByRole('link', {name:'管理',exact:true}).click();
+  await expect(page.getByRole('heading', {name:'资源趋势'})).toBeVisible();
+  await expect(page.getByRole('combobox', {name:'窗口'})).toHaveValue('1h');
+  await page.getByRole('link', {name:'存储',exact:true}).click();
+  await expect(page.getByRole('heading', {name:'应用账本'})).toBeVisible();
+  await expect(page.getByRole('link', {name:'存储',exact:true})).toHaveAttribute('aria-current','page');
+  await page.getByRole('link', {name:'审计',exact:true}).click();
+  await expect(page.getByRole('heading', {name:'审计记录'})).toBeVisible();
+  expect(await page.evaluate(()=>document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
 });

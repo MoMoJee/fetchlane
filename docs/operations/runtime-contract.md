@@ -23,6 +23,16 @@
 
 管理员可经已验证的官方能力提供内部 HTTPS 或回环服务。`POST /transfer` 接收 `share_url`、`extraction_code`、`directory` 与按尝试 ID 稳定的 `Idempotency-Key`，仅可在获授权应用目录转存，返回完成转存的 `path`。`POST /cleanup` 接收同一任务目录并幂等处理。失败 JSON 保持百度 `errno`、`http_status` 和 `raw_message`。配套服务应保存已受理转存的关联并查询，避免重复提交。部署前使用独立目录实测官方接口或 CLI 权益，不自动回避百度拒绝。
 
+## 管理指标的只读输入
+
+`metrics.interface` 指定统计网口。网口字节、丢包和错误来自 procfs，链路速率来自 sysfs。`metrics.disks` 可分别设置 `root`、`raid` 和 `ssd`，每项提供 `mount_point` 和可选 `device`。`mount_point` 是当前服务挂载命名空间里可见的实际挂载点。`device` 是 `/proc/diskstats` 中要计量的设备名，逻辑卷可指定相应的设备映射名。挂载状态与容量用 mountinfo 和 statfs，设备读写与延迟由 diskstats 差值计算。地址或设备缺失时只展示可取得的数据。
+
+`metrics.downloader_cgroups` 按启用下载器配置可读 cgroup v2 目录，允许读取 `cpu.stat`、`cpu.max`、`memory.*`、`pids.*` 与 `cgroup.procs`。应用进程 CPU 和 RSS 使用本进程统计。aria2 网络量来自该 daemon 的只读 RPC。迅雷的逐任务速度使用原生任务字段，缺少独立后端网络计数时保持未提供。应用无需 Docker socket。通过宿主进程运行时可直接读取现有文件，容器化时让上述路径在进程命名空间以只读方式可见。
+
+默认每 5 秒采样，按分钟保存均值、峰值和样本数，留存 7 天，默认视窗 1 小时。超过 30 秒显示过期；阈值告警使用有效样本。`metrics.raid_low_available_bytes` 默认 200 GiB，设置 0 关闭该告警。SSD 水位沿用 `storage.ssd`，按实际存储状态显示暂停或等待恢复。`metrics.disks` 和 cgroup 配置为可选，省略时对应对象显示未提供。
+
+迁移 `0012_transfer_progress.sql` 写入进度遥测字段，`0013_admin_monitoring.sql` 写入历史、槽位、审计、Token 权限和清理队列。升级前用当前运行候选备份并验证，切换前确认旧版本无未对账作业。RC10 到 RC9 的回退用迁移前 SQLite 一致快照和对应二进制，回退窗口内新增任务与成品须由运维逐项对账。已有旧版 Token 保留原授权，新签发缺省为提交及查看取回。
+
 ## 初始化顺序
 
 1. 运维建独立运行目录与受管卷，确认服务身份写权限、真实挂载、数据库父目录、凭据注入，按能力是否就绪设置后端。先在受控窗口运行下列检查。
@@ -57,7 +67,7 @@ fetchlane serve --config "$FETCHLANE_CONFIG"
 | `downloaders.xunlei.raid_staging.local_root`、`remote_root` | 前者是 RAID 暂存根内由应用服务可写的独立子目录，后者是固定原版容器中的第二个受管映射。容器管理面板须按 `RealPath` 枚举该目录。继续使用同一面板、会话和下载槽位。 |
 | `downloaders.aria2.raid_staging.local_root`、`remote_root` | 两端指向同一 RAID 暂存子目录。应用必须可写，aria2 RPC 会以 `remote_root` 下自动生成的私有尝试目录设置 `dir`。继续使用同一 RPC 实例和槽位。 |
 
-启用 RAID 时，各下载器的原 `local_root` 要落在 `storage.ssd.path` 内。启动前以服务身份核对挂载、两个映射和配额，并确认原版迅雷能枚举第二个目录。省略 RAID 配置时继续使用单卷。只有可在准入来源上直接通过限时 HEAD 读取有效长度的 HTTP(S) 任务会自动选择 RAID。已知长度可由 SSD 容纳时优先 SSD；SSD 容量不足或处于水位暂停时，再从符合原有权限、能力与参数并配置 RAID 映射的下载器中选择。缺少长度时沿用 SSD，超过额度停止并清理。运行中始终沿用尝试记录的卷和目录映射。
+启用 RAID 时，各下载器的原 `local_root` 要落在 `storage.ssd.path` 内。启动前以服务身份核对挂载、两个映射和配额，并确认原版迅雷能枚举第二个目录。省略 RAID 配置时继续使用单卷。可由限时 HEAD 得到有效长度的 HTTP(S) 文件和能从元数据得到有效长度的 BT 种子，可按预算自动选择 RAID。已知长度可由 SSD 容纳时优先 SSD；SSD 容量不足或处于水位暂停时，再从符合原有权限、能力与参数并配置 RAID 映射的下载器中选择。缺少长度时沿用 SSD，超过额度停止并清理。运行中始终沿用尝试记录的卷和目录映射。
 
 切换前停止新派发并对账。若要改原有 SSD 根、停用 RAID 或改任一映射，先排空该映射的运行、待对账和待清理尝试。迁移 `0011_aria2_submit_fence.sql` 保守标记旧库可能已发出的 aria2 请求。升级前优先结清无法确认原生回执的任务。迁移 `0010_staging_volumes.sql` 将旧尝试和旧清理记录归入原 SSD 映射。以 RC6 回退时需要使用升级前备份和配置；清理新候选留下的 RAID 作业和目录后再切换，避免旧构建遗漏原生任务。原迁移 `0009_archive_reservations.sql` 保存 ZIP 预约。新构建统一用 LF 计算迁移校验值，并兼容旧构建记录的 LF 或 CRLF 校验值。
 
@@ -93,7 +103,7 @@ npm --prefix web run build
 mkdir -p dist
 commit=$(git rev-parse HEAD)
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
-  -ldflags "-X main.version=0.1.0-rc9 -X main.commit=$commit" \
+  -ldflags "-X main.version=0.1.0-rc10 -X main.commit=$commit" \
   -o dist/fetchlane-linux-amd64 ./cmd/fetchlane
 (cd dist && sha256sum fetchlane-linux-amd64 > SHA256SUMS)
 ```
@@ -112,5 +122,7 @@ curl -fsS -H "Authorization: Bearer $FETCHLANE_TOKEN" "$BASE_URL/api/v1/tasks/$T
 curl -fsS -D range.headers -H "Authorization: Bearer $FETCHLANE_TOKEN" \
   -H 'Range: bytes=0-1048575' -o range.part "$BASE_URL/api/v1/files/$FILE_ID/content"
 ```
+
+新版签发的 Token 如需创建及取消归档、取消任务或删除文件，应按需增加 `archives`、`cancel`、`delete` 权限。
 
 验证取消时应另建受控在途任务，对该任务使用 `POST /api/v1/tasks/$TASK_ID/cancel`，按 E01/E08 在后端和应用分别检查停止和残片。保持至少一个其他作业执行，核对未被误取消。执行超过 4 GiB 的测试、对账、性能比值和恢复时限时，按 [首版验收](../acceptance.md) 独立取证。

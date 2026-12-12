@@ -76,3 +76,27 @@ dd { margin: .15rem 0 .55rem; overflow-wrap: anywhere; }
   .list-heading { flex-wrap: wrap; }
   .workspace nav a { flex-grow: 1; text-align: center; }
 }
+.trend-panel { padding: 1rem; margin-bottom: 1rem; border: 1px solid var(--line); border-radius: .9rem; background: #f7fbfa; }
+.filter-bar { display: flex; flex-wrap: wrap; gap: .65rem; }
+.filter-bar label { flex: 1 1 8rem; }
+.record-list { padding: 0; list-style: none; }
+.record-list > li { border: 1px solid var(--line); border-radius: .75rem; padding: 1rem; background: #f8fcfb; }
+.login-panel { margin: clamp(1rem, 9vh, 6rem) auto; border-top: .28rem solid var(--primary); max-width: 30rem; }
+.login-panel .company { display: flex; width: 100%; }
+.login-panel form { margin-top: .8rem; }
+select { appearance: none; padding-right: 2rem; background-image: linear-gradient(45deg, transparent 48%, #4d6770 50%), linear-gradient(135deg, #4d6770 50%, transparent 52%); background-position: calc(100% - 14px) 52%, calc(100% - 9px) 52%; background-size: 5px 5px; background-repeat: no-repeat; }
+header { display: flex; justify-content: space-between; align-items: center; gap: .6rem; }
+header .account { margin: 0; min-width: 0; }
+header .account span { max-width: 11rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+header .account button { min-height: 2.15rem; padding: .3rem .65rem; font-size: .8rem; }
+.workspace nav a[aria-current="page"] { background: var(--primary); color: #fff; }
+.download-hero { padding-block: clamp(.85rem, 2.1vw, 1.5rem); }
+.protocol-line { margin: .65rem 0 0; color: var(--muted); font-size: .8rem; }
+.task-actions { margin-top: .55rem; }
+.task-actions .button { min-height: 2rem; padding-block: .23rem; font-size: .85rem; }
+@media (max-width: 36rem) {
+  header span:not(.account span) { display: none; }
+  header .account span { max-width: 6rem; }
+}
+header .account-link { font-size: .84rem; color: var(--primary); max-width: 7rem; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: block; }
+.token-scopes label { display: flex; gap: .45rem; align-items: center; }

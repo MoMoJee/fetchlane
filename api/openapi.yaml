@@ -355,6 +355,19 @@ paths:
         required: true
         schema:
           type: string
+    delete:
+      operationId: deleteOwnedFile
+      security: [{session: []}, {token: []}]
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema: {type: string}
+      responses:
+        '204':
+          description: File removed from the user's inventory and queued for cleanup
+        '409':
+          description: Read or archive is in progress
   /api/v1/files/{id}/content:
     get:
       operationId: getContent
@@ -559,6 +572,169 @@ paths:
         required: true
         schema:
           type: string
+  /api/v1/quota:
+    get:
+      operationId: personalQuota
+      security: [{session: []}, {token: []}]
+      responses:
+        '200':
+          description: Owned file usage and remaining quota in bytes
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Quota'
+  /api/v1/tokens:
+    get:
+      operationId: ownTokens
+      security: [{session: []}]
+      responses:
+        '200':
+          description: Metadata for this account's tokens
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/TokenList'
+    post:
+      operationId: issueOwnToken
+      security: [{session: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/TokenInput'
+      responses:
+        '201':
+          description: One-time token secret
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/IssuedToken'
+  /api/v1/tokens/{tokenId}:
+    parameters:
+    - in: path
+      name: tokenId
+      required: true
+      schema: {type: string}
+    delete:
+      operationId: revokeOwnToken
+      security: [{session: []}]
+      responses:
+        '204':
+          description: Token revoked
+  /api/v1/admin/history:
+    get:
+      operationId: adminHistory
+      security: [{session: []}]
+      parameters:
+      - in: query
+        name: window
+        schema: {type: string, enum: [1h, 24h, 7d], default: 1h}
+      - in: query
+        name: series
+        schema: {type: string, default: host.cpu_percent}
+      responses:
+        '200':
+          description: Minute samples, source, mean and peak over the requested window
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/MetricHistory'
+  /api/v1/admin/storage:
+    get:
+      operationId: adminStorage
+      security: [{session: []}]
+      responses:
+        '200':
+          description: Disk data, quotas, staging accounting and last cleanup
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminStorage'
+  /api/v1/admin/audit:
+    get:
+      operationId: adminAudit
+      security: [{session: []}]
+      parameters:
+      - in: query
+        name: before
+        schema: {type: string}
+      responses:
+        '200':
+          description: Paginated audit metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminAudit'
+  /api/v1/admin/selection:
+    get:
+      operationId: adminSelection
+      security: [{session: []}]
+      responses:
+        '200':
+          description: Engine selection and source processing rules
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminSelection'
+  /api/v1/admin/tasks/{id}:
+    parameters:
+    - in: path
+      name: id
+      required: true
+      schema: {type: string}
+    get:
+      operationId: adminTaskDetail
+      security: [{session: []}]
+      responses:
+        '200':
+          description: Task progress, selection, owner and storage metadata
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AdminTaskDetail'
+  /api/v1/admin/users/{id}/status:
+    parameters:
+    - in: path
+      name: id
+      required: true
+      schema: {type: string}
+    patch:
+      operationId: adminUserStatus
+      security: [{session: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [disabled]
+              properties:
+                disabled: {type: boolean}
+      responses:
+        '204':
+          description: User status saved
+  /api/v1/admin/downloaders/{id}/slots:
+    parameters:
+    - in: path
+      name: id
+      required: true
+      schema: {type: string}
+    patch:
+      operationId: adminDownloaderSlots
+      security: [{session: []}]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [slots]
+              properties:
+                slots: {type: integer, minimum: 1, maximum: 1024}
+      responses:
+        '204':
+          description: Application slot limit saved
   /api/v1/admin/overview:
     get:
       operationId: adminOverview
@@ -602,6 +778,19 @@ paths:
       operationId: adminQueue
       security:
       - session: []
+      parameters:
+      - in: query
+        name: user
+        schema: {type: string}
+      - in: query
+        name: backend
+        schema: {type: string}
+      - in: query
+        name: status
+        schema: {type: string}
+      - in: query
+        name: cursor
+        schema: {type: string}
       responses:
         '200':
           description: Success
@@ -774,14 +963,7 @@ paths:
         content:
           application/json:
             schema:
-              type: object
-              properties:
-                label:
-                  type: string
-                days:
-                  type: integer
-              required:
-              - label
+              $ref: '#/components/schemas/TokenInput'
   /api/v1/admin/users/{id}/tokens/{tokenId}:
     delete:
       operationId: revokeToken
@@ -922,6 +1104,9 @@ components:
           format: date-time
         revision:
           type: integer
+        primary_file_id:
+          type: string
+          description: The owned deliverable when the task has exactly one available file.
         title:
           type: string
         received_bytes:
@@ -1108,6 +1293,112 @@ components:
       - disabled
       - bytes
       - policy
+    Quota:
+      type: object
+      required: [used_bytes, quota_bytes, reserved_bytes, remaining_bytes]
+      properties:
+        used_bytes: {type: string}
+        quota_bytes: {type: string}
+        reserved_bytes: {type: string}
+        remaining_bytes: {type: string}
+    TokenScope:
+      type: string
+      enum: [submit, read, archives, cancel, delete]
+    TokenInput:
+      type: object
+      required: [label]
+      properties:
+        label: {type: string, minLength: 1, maxLength: 100}
+        days: {type: integer, minimum: 1, maximum: 90, default: 30}
+        scopes:
+          type: array
+          minItems: 1
+          uniqueItems: true
+          default: [submit, read]
+          items: {$ref: '#/components/schemas/TokenScope'}
+    TokenList:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items: {$ref: '#/components/schemas/TokenMetadata'}
+    IssuedToken:
+      type: object
+      required: [id, token]
+      properties:
+        id: {type: string}
+        token: {type: string}
+    MetricHistory:
+      type: object
+      required: [series, bucket_seconds, retention_days, from, to, items]
+      properties:
+        series: {type: string}
+        bucket_seconds: {type: integer}
+        retention_days: {type: integer}
+        from: {type: integer, format: int64}
+        to: {type: integer, format: int64}
+        items:
+          type: array
+          items:
+            type: object
+            required: [minute, source, samples, mean, peak]
+            properties:
+              minute: {type: integer, format: int64}
+              source: {type: string}
+              samples: {type: integer}
+              mean: {type: number}
+              peak: {type: number}
+    AdminStorage:
+      type: object
+      required: [sampled_at, last_cleanup_at, accounting, disks]
+      properties:
+        sampled_at: {type: string, format: date-time}
+        last_cleanup_at: {type: integer, format: int64, nullable: true}
+        accounting:
+          type: object
+          additionalProperties:
+            nullable: true
+            oneOf: [{type: integer, format: int64}, {type: boolean}]
+        disks:
+          type: object
+          additionalProperties: {type: object, additionalProperties: true}
+    AdminAudit:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        next_cursor: {type: string}
+        items:
+          type: array
+          items:
+            type: object
+            required: [id, actor_id, subject_id, action, created_at]
+            properties:
+              id: {type: integer, format: int64}
+              actor_id: {type: string}
+              subject_id: {type: string}
+              action: {type: string}
+              created_at: {type: integer, format: int64}
+              detail: {type: object, additionalProperties: true}
+    AdminSelection:
+      type: object
+      required: [source_policy, strategies]
+      properties:
+        source_policy: {type: string}
+        strategies: {type: array, items: {type: string}}
+    AdminTaskDetail:
+      type: object
+      required: [task, owner_id, requested_backend, selection_reason, staging_volume, source_host, retries, started_at, finished_at]
+      properties:
+        task: {$ref: '#/components/schemas/Task'}
+        owner_id: {type: string}
+        requested_backend: {type: string}
+        selection_reason: {type: string}
+        staging_volume: {type: string}
+        source_host: {type: string}
+        retries: {type: integer}
+        started_at: {type: integer, format: int64, nullable: true}
+        finished_at: {type: integer, format: int64, nullable: true}
     TokenMetadata:
       type: object
       properties:
@@ -1122,12 +1413,20 @@ components:
         revoked_at:
           type: integer
           nullable: true
+        issued_by: {type: string}
+        last_used_at: {type: integer, format: int64}
+        scopes:
+          description: Null identifies a token issued with the legacy permissions.
+          type: array
+          nullable: true
+          items: {$ref: '#/components/schemas/TokenScope'}
       required:
       - id
       - label
       - created_at
       - expires_at
       - revoked_at
+      - scopes
   securitySchemes:
     session:
       type: apiKey

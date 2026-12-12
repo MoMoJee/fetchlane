@@ -1,72 +1,13 @@
 package tasks
 
 import (
-	"context"
 	"errors"
 	"io/fs"
-	"net"
-	"net/netip"
-	"net/url"
 	"os"
 	"path/filepath"
 	"slices"
 	"strings"
-	"time"
-
-	"github.com/MoMoJee/fetchlane/internal/downloaders"
-	"github.com/MoMoJee/fetchlane/internal/httpapi"
 )
-
-func PublicURLPolicy(allowed []string) func(context.Context, downloaders.Source) error {
-	hosts := map[string]bool{}
-	for _, name := range allowed {
-		hosts[strings.TrimSuffix(strings.ToLower(name), ".")] = true
-	}
-	return func(ctx context.Context, source downloaders.Source) error {
-		if source.Kind != "url" && source.Kind != "baidu_share" {
-			return nil
-		}
-		u, err := url.Parse(source.URL)
-		if err != nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || (u.Port() != "" && !(u.Scheme == "https" && u.Port() == "443") && !(u.Scheme == "http" && u.Port() == "80")) {
-			return httpapi.NewProblem(403, "source_host", "Download address is outside the allowed policy")
-		}
-		host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
-		if source.Kind == "baidu_share" {
-			if host != "pan.baidu.com" && host != "yun.baidu.com" {
-				return httpapi.NewProblem(403, "source_host", "Baidu share must use an official Baidu Netdisk host")
-			}
-			return nil
-		}
-		if !hosts[host] {
-			return httpapi.NewProblem(403, "source_host", "Download host is outside the allowed source list")
-		}
-		bounded, cancel := context.WithTimeout(ctx, 5*time.Second)
-		defer cancel()
-		ips, err := net.DefaultResolver.LookupNetIP(bounded, "ip", u.Hostname())
-		if err != nil || len(ips) == 0 {
-			return httpapi.NewProblem(422, "source_resolution", "Download source could not be resolved")
-		}
-		for _, ip := range ips {
-			if !isPublic(ip) {
-				return httpapi.NewProblem(403, "source_address", "Download source resolved to a non-public address")
-			}
-		}
-		return nil
-	}
-}
-
-func isPublic(ip netip.Addr) bool {
-	ip = ip.Unmap()
-	if !ip.IsGlobalUnicast() || ip.IsPrivate() || ip.IsLoopback() || ip.IsLinkLocalUnicast() {
-		return false
-	}
-	for _, p := range []netip.Prefix{netip.MustParsePrefix("100.64.0.0/10"), netip.MustParsePrefix("192.0.0.0/24"), netip.MustParsePrefix("198.18.0.0/15"), netip.MustParsePrefix("64:ff9b::/96")} {
-		if p.Contains(ip) {
-			return false
-		}
-	}
-	return true
-}
 
 func (s Service) scratchUsage() (int64, error) {
 	used, err := s.measureStaging(ssdVolume)
