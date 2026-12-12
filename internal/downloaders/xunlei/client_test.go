@@ -190,3 +190,26 @@ func TestE08MagnetAndPausedEd2kNativeFields(t *testing.T) {
 		t.Fatal(r, err)
 	}
 }
+
+func TestNativeTaskErrorPreservesDetailAndCode(t *testing.T) {
+	for _, sample := range []struct{ params, wantCode, message string }{
+		{`{"error":"下载(9113)"}`, `9113`, "下载(9113)"},
+		{`{"error":"下载(9113)","error_code":"X-100"}`, `"X-100"`, "下载(9113)"},
+		{`{"error":"下载（9113）","error_code":0}`, `9113`, "下载（9113）"},
+		{`{"message":"失败"}`, `"xunlei_failed_without_code"`, "失败"},
+	} {
+		task := Task{Phase: "PHASE_TYPE_ERROR", Message: "失败"}
+		if err := json.Unmarshal([]byte(sample.params), &task.Params); err != nil {
+			t.Fatal(err)
+		}
+		item, err := (Adapter{Client: &Client{}}).jobObservation(task)
+		p, ok := err.(*httpapi.Problem)
+		if !ok || item.Phase != "failed" || p.RawMessage != sample.message {
+			t.Fatal(item, err)
+		}
+		code, err := json.Marshal(p.Code)
+		if err != nil || string(code) != sample.wantCode {
+			t.Fatal(string(code), err)
+		}
+	}
+}

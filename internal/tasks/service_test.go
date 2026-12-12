@@ -381,7 +381,7 @@ func TestE09ColdStartAndRecordedRate(t *testing.T) {
 		id, attempt string
 		size        int
 	}{{"a-history", "a-attempt", 10000}} {
-		if _, err := svc.DB.Exec(`INSERT INTO tasks(id,owner_id,source_json,attempt_id,state,backend,created_at,updated_at,started_at,finished_at,source_host,result_bytes) VALUES(?,?, '{}',?,'ready','a',?,?,?,?,?,?)`, row.id, user.ID, row.attempt, now-20, now-10, now-20, now-10, "example.invalid", row.size); err != nil {
+		if _, err := svc.DB.Exec(`INSERT INTO tasks(id,owner_id,source_json,attempt_id,state,backend,created_at,updated_at,started_at,finished_at,source_host,result_bytes) VALUES(?,?, '{"kind":"url","url":"https://example.invalid/file"}',?,'ready','a',?,?,?,?,?,?)`, row.id, user.ID, row.attempt, now-20, now-10, now-20, now-10, "example.invalid", row.size); err != nil {
 			t.Fatal(err)
 		}
 	}

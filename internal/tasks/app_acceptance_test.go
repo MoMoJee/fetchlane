@@ -187,7 +187,7 @@ func TestE09SmartUsesMeasuredRateAndRecentNativeFailures(t *testing.T) {
 			now := time.Now().Unix()
 			seed := func(id, backend, state, reason string, bytes, finished int64) {
 				t.Helper()
-				_, err := s.DB.Exec(`INSERT INTO tasks(id,owner_id,source_json,attempt_id,state,backend,source_host,reason,result_bytes,created_at,updated_at,started_at,finished_at) VALUES(?,?,'{}',?,?,?,'example.invalid',?,?,?,?,?,?)`, id, user.ID, id, state, backend, reason, bytes, finished-10, finished, finished-10, finished)
+				_, err := s.DB.Exec(`INSERT INTO tasks(id,owner_id,source_json,attempt_id,state,backend,source_host,reason,result_bytes,created_at,updated_at,started_at,finished_at) VALUES(?,?,'{"kind":"url","url":"https://example.invalid/file"}',?,?,?,'example.invalid',?,?,?,?,?,?)`, id, user.ID, id, state, backend, reason, bytes, finished-10, finished, finished-10, finished)
 				if err != nil {
 					t.Fatal(err)
 				}
@@ -210,4 +210,83 @@ func TestE09SmartUsesMeasuredRateAndRecentNativeFailures(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestE09PublicBTIgnoresHTTPAndSmallSamples(t *testing.T) {
+	s, f, _ := setup(t)
+	ctx := context.Background()
+	s.Engines = []Engine{
+		{ID: "aria2", Kinds: []string{"url", "torrent_url"}, Slots: 8, Adapter: f, Capability: aria2.Capability()},
+		{ID: "xunlei", Kinds: []string{"url", "torrent_url"}, Slots: 8, Adapter: f, Capability: downloaders.Capability{Protocols: []string{"https", "magnet", "torrent_url"}}},
+	}
+	user, err := s.Identity.CreateLocal(ctx, "bt-rate-user", "fixture-password", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	const hash = "a3b4136a174e30b121a6bb6ab75b577ea7eda5f3"
+	const magnet = "magnet:?xt=urn:btih:" + hash
+	const host = "example.invalid"
+	now := time.Now()
+	seed := func(id, backend, state, kind, link, derivedMagnet string, size int64, ago time.Duration) {
+		t.Helper()
+		raw, _ := json.Marshal(downloaders.Source{Kind: kind, URL: link})
+		ended := now.Add(-ago).Unix()
+		if _, err := s.DB.Exec(`INSERT INTO tasks(id,owner_id,source_json,attempt_id,state,backend,source_host,torrent_magnet,result_bytes,created_at,updated_at,started_at,finished_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)`, id, user.ID, raw, id, state, backend, host, derivedMagnet, size, ended-1, ended, ended-1, ended); err != nil {
+			t.Fatal(err)
+		}
+	}
+	seed("https-fast", "aria2", "ready", "url", "https://"+host+"/small", "", 128<<20, 8*time.Second)
+	seed("bt-small", "aria2", "ready", "url", magnet, "", 64<<20, 7*time.Second)
+	seed("ftp-large", "aria2", "ready", "url", "ftp://"+host+"/large", "", 4<<30, 6*time.Second)
+	seed("private-large", "aria2", "ready", "torrent_url", "https://"+host+"/private.torrent", "", 4<<30, 5*time.Second)
+	seed("https-fail-one", "xunlei", "failed", "url", "https://"+host+"/small", "", 0, 4*time.Second)
+	seed("https-fail-two", "xunlei", "failed", "url", "https://"+host+"/small", "", 0, 3*time.Second)
+	source := downloaders.Source{Kind: "torrent_url", URL: "https://" + host + "/linux.torrent"}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := newSelectionCohort(source, magnet, 4<<30).stats(ctx, tx, "aria2", now)
+	tx.Rollback()
+	if err != nil || got.rate != 0 || got.recent != 1 {
+		t.Fatalf("BT stats: %+v %v", got, err)
+	}
+	// Even a faster measured public BT alternative should not preempt healthy Xunlei.
+	seed("bt-large", "aria2", "ready", "url", magnet, "", 4<<30, 2*time.Second)
+	reserve := func(key string, inputSource downloaders.Source, choice string, size int64, chosen, why string) {
+		t.Helper()
+		input := createInput{Source: inputSource}
+		input.Selection.Mode = "smart"
+		if choice != "" {
+			input.Selection.Mode, input.Selection.Backend = "manual", choice
+		}
+		task, err := s.create(ctx, user.ID, key, input)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if isTorrent(inputSource) {
+			if _, err := s.DB.Exec(`UPDATE tasks SET torrent_magnet=?,source_bytes=? WHERE id=?`, magnet, size, task.ID); err != nil {
+				t.Fatal(err)
+			}
+		}
+		item := releasePending(t, s, task.ID)
+		checkReleaseReservation(t, s, &item, "")
+		var reason string
+		err = s.DB.QueryRow(`SELECT selection_reason FROM tasks WHERE id=?`, item.id).Scan(&reason)
+		if err != nil || item.backend != chosen || reason != why {
+			t.Fatal(item.backend, reason, err)
+		}
+		if _, err := s.DB.Exec(`UPDATE tasks SET state='cancelled',reserved_bytes=0 WHERE id=?`, item.id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The fixture stores only KiB/MiB sized files, while this reservation models a large torrent.
+	s.SSDBytes, s.PersistentBytes, s.QuotaBytes = 8<<30, 8<<30, 8<<30
+	reserve("public-torrent", source, "", 4<<30, "xunlei", "bt_xunlei_preferred")
+	paste := downloaders.Source{Kind: "url", URL: magnet}
+	reserve("pasted-magnet", paste, "", 0, "xunlei", "bt_xunlei_preferred")
+	reserve("manual-aria", paste, "aria2", 0, "aria2", "manual")
+	seed("bt-fail-one", "xunlei", "failed", "torrent_url", source.URL, magnet, 0, time.Second)
+	seed("bt-fail-two", "xunlei", "failed", "url", magnet, "", 0, 0)
+	reserve("degraded-torrent", source, "", 4<<30, "aria2", "measured_throughput")
 }

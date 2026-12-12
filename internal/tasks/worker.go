@@ -204,6 +204,7 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 		explore, degraded bool
 	}
 	var choices []candidate
+	cohort := newSelectionCohort(source, w.torrentMagnet, w.sourceBytes)
 	eligible, mapped := 0, 0
 	privateTorrentCandidate := false
 	for _, engine := range s.Engines {
@@ -222,9 +223,8 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 			continue
 		}
 		mapped++
-		var count, recent, inFlight int
-		host := sourceHost(source)
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(sum(state IN ('dispatching','running','reconciling','finalizing','cancel_requested')),0),COALESCE(sum(source_host=? AND started_at>=?),0),COALESCE(sum(source_host=? AND state IN ('dispatching','running','reconciling','finalizing','cancel_requested')),0) FROM tasks WHERE backend=?`, host, time.Now().Add(-24*time.Hour).Unix(), host, engine.ID).Scan(&count, &recent, &inFlight); err != nil {
+		var count int
+		if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM tasks WHERE backend=? AND state IN ('dispatching','running','reconciling','finalizing','cancel_requested')`, engine.ID).Scan(&count); err != nil {
 			return false, err
 		}
 		var limit int
@@ -235,18 +235,16 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 		if count >= limit {
 			continue
 		}
-		var rate float64
-		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(avg(1.0*result_bytes/max(1,finished_at-started_at)),0) FROM (SELECT result_bytes,finished_at,started_at FROM tasks WHERE backend=? AND source_host=? AND state='ready' AND result_bytes>0 AND finished_at>=? ORDER BY finished_at DESC LIMIT 12)`, engine.ID, host, time.Now().Add(-7*24*time.Hour).Unix()).Scan(&rate); err != nil {
-			return false, err
-		}
-		var recentFailures int
+		choice := candidate{id: engine.ID, load: float64(count) / float64(limit)}
 		if w.requested == "" {
-			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT state FROM tasks WHERE backend=? AND source_host=? AND updated_at>=? AND (state='ready' OR (state='failed' AND reason NOT IN ('user_quota','persistent_budget','ssd_budget','raid_budget'))) ORDER BY updated_at DESC, id DESC LIMIT 2) WHERE state='failed'`, engine.ID, host, time.Now().Add(-24*time.Hour).Unix()).Scan(&recentFailures); err != nil {
+			stats, err := cohort.stats(ctx, tx, engine.ID, time.Now())
+			if err != nil {
 				return false, err
 			}
+			choice.rate, choice.degraded = stats.rate, stats.failures == 2
+			choice.explore = (cohort.host != "" || cohort.protocol == publicBT) && stats.rate == 0 && stats.inFlight == 0 && stats.recent < 2
 		}
-		explore := w.requested == "" && host != "" && rate == 0 && inFlight == 0 && recent < 2
-		choices = append(choices, candidate{engine.ID, float64(count) / float64(limit), rate, explore, recentFailures == 2})
+		choices = append(choices, choice)
 	}
 	if len(choices) == 0 {
 		if eligible == 0 {
@@ -269,6 +267,9 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 		a, b := choices[i], choices[j]
 		if a.degraded != b.degraded {
 			return !a.degraded
+		}
+		if cohort.protocol == publicBT && !a.degraded && (a.id == "xunlei") != (b.id == "xunlei") {
+			return a.id == "xunlei"
 		}
 		// Prefer a cold Xunlei trial over other backend trials. A healthy backend
 		// with samples can still lose to a bounded exploration run.
@@ -303,6 +304,8 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 		selection = "manual"
 	case len(choices) == 1:
 		selection = "only_eligible"
+	case cohort.protocol == publicBT && choices[0].id == "xunlei" && !choices[0].degraded:
+		selection = "bt_xunlei_preferred"
 	case choices[0].explore:
 		selection = "cold_start"
 	case choices[0].rate > 0:

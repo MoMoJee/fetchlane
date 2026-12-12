@@ -96,7 +96,8 @@ func (a Adapter) Submit(ctx context.Context, attempt downloaders.Attempt) (downl
 	if !attemptID.MatchString(attempt.Folder) || attempt.ID != attempt.Folder {
 		return downloaders.Observation{}, &downloaders.Unsubmitted{Err: errors.New("invalid Xunlei attempt directory")}
 	}
-	raw, err := a.Client.Resolve(ctx, attempt.Source.URL)
+	source := downloaders.CanonicalBTIHMagnet(attempt.Source.URL)
+	raw, err := a.Client.Resolve(ctx, source)
 	if err != nil {
 		return downloaders.Observation{}, &downloaders.Unsubmitted{Err: err}
 	}
@@ -122,7 +123,7 @@ func (a Adapter) Submit(ctx context.Context, attempt downloaders.Attempt) (downl
 			return downloaders.Observation{}, &downloaders.Unsubmitted{Err: err, Cleanup: true}
 		}
 	}
-	native, err := a.Client.SubmitURL(ctx, folder.ID, attempt.Source.URL, resource)
+	native, err := a.Client.SubmitURL(ctx, folder.ID, source, resource)
 	if err != nil {
 		return downloaders.Observation{}, err
 	}
@@ -236,17 +237,15 @@ func (a Adapter) Query(ctx context.Context, id string) (downloaders.Observation,
 	return a.jobObservation(native)
 }
 
+var nativeErrorSuffix = regexp.MustCompile(`[(（]([0-9]+)[)）]\s*$`)
+
 func (a Adapter) jobObservation(native Task) (downloaders.Observation, error) {
 	o := observation(native)
 	if o.Phase != "failed" {
 		return o, nil
 	}
-	var nativeCode any = "xunlei_failed_without_code"
-	if code := native.Params["error_code"]; len(code) > 0 && string(code) != "null" {
-		nativeCode = code
-	}
 	var message string
-	for _, field := range []string{"error_description", "error_message", "message"} {
+	for _, field := range []string{"error", "error_description", "error_message", "message"} {
 		if json.Unmarshal(native.Params[field], &message) == nil && message != "" {
 			break
 		}
@@ -254,13 +253,23 @@ func (a Adapter) jobObservation(native Task) (downloaders.Observation, error) {
 	if message == "" {
 		message = native.Message
 	}
+	var nativeCode any = "xunlei_failed_without_code"
+	if code := native.Params["error_code"]; len(code) > 0 && string(code) != "null" && string(code) != "0" && string(code) != `"0"` {
+		nativeCode = code
+	} else if match := nativeErrorSuffix.FindStringSubmatch(message); len(match) == 2 {
+		if code, err := strconv.ParseInt(match[1], 10, 64); err == nil {
+			nativeCode = code
+		}
+	}
 	a.Client.mu.Lock()
 	token := a.Client.auth
 	a.Client.mu.Unlock()
 	if token != "" {
 		message = strings.ReplaceAll(message, token, "[redacted]")
 	}
-	message = strings.ReplaceAll(message, a.Client.password, "[redacted]")
+	if a.Client.password != "" {
+		message = strings.ReplaceAll(message, a.Client.password, "[redacted]")
+	}
 	return o, &httpapi.Problem{Status: 502, Code: nativeCode, Source: "xunlei", RawMessage: message}
 }
 

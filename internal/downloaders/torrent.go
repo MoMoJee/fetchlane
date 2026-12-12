@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/sha1"
+	"encoding/base32"
 	"encoding/base64"
 	"encoding/hex"
 	"io"
@@ -12,6 +13,7 @@ import (
 	"net/url"
 	"slices"
 	"strconv"
+	"strings"
 	"time"
 	"unicode/utf8"
 
@@ -139,7 +141,50 @@ func InspectPublicTorrent(encoded string) (magnet string, total int64) {
 			add(tracker.text)
 		}
 	}
-	return "magnet:?" + query.Encode(), total
+	return serializeBTIHMagnet(query), total
+}
+
+// CanonicalBTIHMagnet presents a BitTorrent v1 exact topic in the format expected
+// by engines that require a literal URN before the optional query parameters.
+func CanonicalBTIHMagnet(link string) string {
+	u, err := url.Parse(link)
+	if err != nil || u.Scheme != "magnet" || u.Host != "" || u.Path != "" || u.Fragment != "" {
+		return link
+	}
+	query, err := url.ParseQuery(u.RawQuery)
+	if err != nil {
+		return link
+	}
+	if canonical := serializeBTIHMagnet(query); canonical != "" {
+		return canonical
+	}
+	return link
+}
+
+func serializeBTIHMagnet(query url.Values) string {
+	for index, topic := range query["xt"] {
+		if !strings.HasPrefix(strings.ToLower(topic), "urn:btih:") {
+			continue
+		}
+		hash := topic[len("urn:btih:"):]
+		_, hexErr := hex.DecodeString(hash)
+		if len(hash) != 40 || hexErr != nil {
+			decoded, err := base32.StdEncoding.WithPadding(base32.NoPadding).DecodeString(strings.ToUpper(hash))
+			if err != nil || len(decoded) != sha1.Size {
+				continue
+			}
+			hash = hex.EncodeToString(decoded)
+		}
+		remaining := slices.Delete(query["xt"], index, index+1)
+		query["xt"] = remaining
+		suffix := query.Encode()
+		result := "magnet:?xt=urn:btih:" + strings.ToLower(hash)
+		if suffix != "" {
+			result += "&" + suffix
+		}
+		return result
+	}
+	return ""
 }
 
 type torrentValue struct {
