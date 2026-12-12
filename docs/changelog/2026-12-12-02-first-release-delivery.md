@@ -71,3 +71,5 @@ E14 同步修正整机线程和 FetchLane 进程线程的来源与页面位置�
 ## RC6 补齐全局满载诊断
 
 RC5 实机已达到 16 个在途任务，队列尾部的第 17 个任务缺少全局容量原因。检测到平台满载时，同一派发事务为当时全部排队任务标记 `platform_concurrency`，再结束本轮。定向测试验证高、低优先级等待项同时得到原因，完成或取消释放容量后仍优先派发高优先级任务。真实 aria2 场景待使用 RC6 复验。
+
+冻结应用提交 `4fa19f4721187cd5fe285c1e6a1162612df740e3` 已通过 Windows Go 集成与 vet、Linux Go 竞态及 Chromium 和 Firefox 的 10 项端到端测试。另按早期 RC5 `74b80e9` 记入真实 aria2 用户超额停止与清理、迅雷及平台复测和 0.85 秒隔离恢复。详见 [候选验收清单](../plan/first-release/candidate-acceptance.md)。
