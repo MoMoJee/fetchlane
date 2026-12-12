@@ -47,7 +47,7 @@ func (c *Client) session(ctx context.Context) (string, string, error) {
 	if c.auth != "" {
 		return c.auth, c.target, nil
 	}
-	body, err := c.request(ctx, http.MethodGet, "/", nil, nil, "", "", false)
+	body, err := c.request(ctx, http.MethodGet, "/", nil, nil, "")
 	if err != nil {
 		return "", "", err
 	}
@@ -56,7 +56,7 @@ func (c *Client) session(ctx context.Context) (string, string, error) {
 	if len(match) != 2 || json.Unmarshal(match[1], &token) != nil || token == "" || strings.ContainsAny(token, "\r\n") {
 		return "", "", httpapi.NewProblem(502, "xunlei_session_unavailable", "Xunlei panel did not provide a usable session")
 	}
-	body, err = c.request(ctx, http.MethodPost, "/device/info/watch", nil, map[string]string{}, token, "", false)
+	body, err = c.request(ctx, http.MethodPost, "/device/info/watch", nil, map[string]string{}, token)
 	if err != nil {
 		return "", "", err
 	}
@@ -78,12 +78,12 @@ func (c *Client) Refresh(ctx context.Context) error {
 	return err
 }
 
-func (c *Client) invoke(ctx context.Context, method, path string, query url.Values, input any, output any, nativeQueryAuth bool) error {
-	token, target, err := c.session(ctx)
+func (c *Client) invoke(ctx context.Context, method, path string, query url.Values, input any, output any) error {
+	token, _, err := c.session(ctx)
 	if err != nil {
 		return err
 	}
-	raw, err := c.request(ctx, method, path, query, input, token, target, nativeQueryAuth)
+	raw, err := c.request(ctx, method, path, query, input, token)
 	var p *httpapi.Problem
 	if errors.As(err, &p) && (p.HTTPStatus == 401 || p.HTTPStatus == 402 || p.HTTPStatus == 403) {
 		c.mu.Lock()
@@ -92,11 +92,11 @@ func (c *Client) invoke(ctx context.Context, method, path string, query url.Valu
 		}
 		c.mu.Unlock()
 		if method == http.MethodGet {
-			token, target, err = c.session(ctx)
+			token, _, err = c.session(ctx)
 			if err != nil {
 				return err
 			}
-			raw, err = c.request(ctx, method, path, query, input, token, target, nativeQueryAuth)
+			raw, err = c.request(ctx, method, path, query, input, token)
 		}
 	}
 	if err != nil {
@@ -108,18 +108,10 @@ func (c *Client) invoke(ctx context.Context, method, path string, query url.Valu
 	return nil
 }
 
-func (c *Client) request(ctx context.Context, method, path string, query url.Values, input any, token, target string, nativeQueryAuth bool) ([]byte, error) {
+func (c *Client) request(ctx context.Context, method, path string, query url.Values, input any, token string) ([]byte, error) {
 	u := *c.base
 	u.Path += path
-	params := make(url.Values, len(query)+2)
-	for key, values := range query {
-		params[key] = values
-	}
-	if nativeQueryAuth {
-		params.Set("pan_auth", token)
-		params.Set("device_space", target)
-	}
-	u.RawQuery = params.Encode()
+	u.RawQuery = query.Encode()
 	var reader io.Reader
 	if input != nil {
 		encoded, err := json.Marshal(input)

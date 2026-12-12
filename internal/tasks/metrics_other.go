@@ -9,3 +9,5 @@ func hostMetrics(string) map[string]any {
 func backendMetrics(string) map[string]any {
 	return map[string]any{"status": "missing", "reason": "cgroup collectors require Linux"}
 }
+
+func processMetrics() map[string]any { return nil }

@@ -64,8 +64,11 @@ func (s Service) registerAdmin(mux *http.ServeMux) {
 		}
 		var mem runtime.MemStats
 		runtime.ReadMemStats(&mem)
-		now, host, _ := s.readMetrics()
-		httpapi.WriteJSON(w, 200, map[string]any{"sampled_at": now, "queue": map[string]int{"queued": queued, "running": running, "failed": failures}, "storage": storage, "process": map[string]any{"pid": os.Getpid(), "go_goroutines": runtime.NumGoroutine(), "go_heap_bytes": strconv.FormatUint(mem.HeapAlloc, 10)}, "host": host, "downloaders": s.engineSummary(r)})
+		now, host, process, _ := s.readMetrics()
+		process["pid"] = os.Getpid()
+		process["go_goroutines"] = runtime.NumGoroutine()
+		process["go_heap_bytes"] = strconv.FormatUint(mem.HeapAlloc, 10)
+		httpapi.WriteJSON(w, 200, map[string]any{"sampled_at": now, "queue": map[string]int{"queued": queued, "running": running, "failed": failures}, "storage": storage, "process": process, "host": host, "downloaders": s.engineSummary(r)})
 		return nil
 	}))
 	mux.HandleFunc("GET /api/v1/admin/downloaders", s.admin(func(w http.ResponseWriter, r *http.Request, _ identity.Principal) error {
@@ -137,7 +140,7 @@ func (s Service) registerAdmin(mux *http.ServeMux) {
 
 func (s Service) engineSummary(r *http.Request) []map[string]any {
 	results := make([]map[string]any, 0, len(s.Engines))
-	_, _, metrics := s.readMetrics()
+	_, _, _, metrics := s.readMetrics()
 	for _, e := range s.Engines {
 		var slots int
 		_ = s.DB.QueryRowContext(r.Context(), `SELECT count(*) FROM tasks WHERE backend=? AND state IN ('running','dispatching','reconciling','cancel_requested','finalizing')`, e.ID).Scan(&slots)

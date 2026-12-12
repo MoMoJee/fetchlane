@@ -12,6 +12,7 @@ type metricSampler struct {
 	mu      sync.RWMutex
 	time    time.Time
 	host    map[string]any
+	process map[string]any
 	engines map[string]map[string]any
 }
 
@@ -25,6 +26,7 @@ func (s Service) sampleMetrics(ctx context.Context) {
 	for {
 		now := time.Now().UTC()
 		host := hostMetrics(s.MetricInterface)
+		process := processMetrics()
 		engines := map[string]map[string]any{}
 		for _, engine := range s.Engines {
 			engines[engine.ID] = backendMetrics(s.MetricCgroups[engine.ID])
@@ -47,7 +49,7 @@ func (s Service) sampleMetrics(ctx context.Context) {
 				delta(engine, s.metrics.engines[id], "cpu_usage_usec", "cpu_cores", elapsed*1e6)
 			}
 		}
-		s.metrics.time, s.metrics.host, s.metrics.engines = now, host, engines
+		s.metrics.time, s.metrics.host, s.metrics.process, s.metrics.engines = now, host, process, engines
 		s.metrics.mu.Unlock()
 		select {
 		case <-ctx.Done():
@@ -90,7 +92,7 @@ func cpuFields(sample map[string]any) []uint64 {
 	return fields
 }
 
-func (s Service) readMetrics() (time.Time, map[string]any, map[string]map[string]any) {
+func (s Service) readMetrics() (time.Time, map[string]any, map[string]any, map[string]map[string]any) {
 	s.metrics.mu.RLock()
 	defer s.metrics.mu.RUnlock()
 	host := maps.Clone(s.metrics.host)
@@ -103,11 +105,12 @@ func (s Service) readMetrics() (time.Time, map[string]any, map[string]map[string
 		interval = 5 * time.Second
 	}
 	expired := !s.metrics.time.IsZero() && time.Since(s.metrics.time) > interval*3
-	host = metricView(host, s.metrics.time, expired, []string{"cpu_percent", "process_count", "process_threads", "MemTotal_kib", "MemAvailable_kib", "receive_bytes_per_second", "send_bytes_per_second"})
+	host = metricView(host, s.metrics.time, expired, []string{"cpu_percent", "process_count", "host_threads", "MemTotal_kib", "MemAvailable_kib", "receive_bytes_per_second", "send_bytes_per_second"})
 	for _, engine := range s.Engines {
 		engines[engine.ID] = metricView(engines[engine.ID], s.metrics.time, expired, []string{"cpu_cores", "memory_bytes", "pids", "receive_bytes_per_second", "send_bytes_per_second"})
 	}
-	return s.metrics.time, host, engines
+	process := metricView(maps.Clone(s.metrics.process), s.metrics.time, expired, []string{"process_threads"})
+	return s.metrics.time, host, process, engines
 }
 
 func metricView(data map[string]any, sampled time.Time, stale bool, fields []string) map[string]any {

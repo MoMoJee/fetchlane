@@ -14,7 +14,7 @@
 | `database.path` | 服务身份可写的持久卷内 SQLite 文件，父目录须存在。SQLite 使用 WAL；运行期间使用应用备份命令取得一致快照。 |
 | `storage.ssd`、`storage.persistent` | 各含 `path`、`mount_point`、`budget_bytes`；可对 SSD 配置 `stop_at_bytes` 与 `resume_at_bytes`。卷目录须预建并可写。Linux 生产设置真实 `mount_point`，启动和就绪检查校验。迅雷/aria2 的下载根须映射到 SSD 受管目录。 |
 | `sources.allowed_hosts` | URL 下载器必须启用的确切主机名白名单，按已批准的公开来源设置。平台在提交和实际派发前检查 DNS 结果，拒绝私网或回环地址。迅雷和 aria2 自行建立连接及跟随重定向，运维须用后端出口策略控制每一跳，禁止访问内网、链路本地和管理入口。 |
-| `metrics.interface`、`interval_seconds`、`downloader_cgroups` | 由运维指定主机采样接口及间隔（应用缺省 5 秒）。`downloader_cgroups` 按下载器 ID 对应宿主 cgroup v2 目录，采集 CPU、内存和线程。缺失采样在总览标明。 |
+| `metrics.interface`、`interval_seconds`、`downloader_cgroups` | 由运维指定主机采样接口及间隔（应用缺省 5 秒）。`downloader_cgroups` 按下载器 ID 对应宿主 cgroup v2 目录，采集 CPU、内存和线程。整机 `host_threads` 取 Linux `/proc/loadavg` 第四列的分母（内核调度实体总数），应用 `process_threads` 单列取 `/proc/self/status` 的 `Threads`。主机网卡速率只用于整机。使用 host 网络且无独立流量采集的下载器，其上下行保持缺失。各字段区分有效、缺失与过期。 |
 | `downloaders.xunlei` | `enabled`、`panel_base`、`username_env`、`password_env`、`remote_root`、`local_root`、`slots`。`panel_base` 是固定原版面板的后端入口，自带管理路径；凭据只供适配器，从原版面板取得短期会话。`remote_root` 是原版面板能列出的专属下载子目录。`local_root` 是同一目录在 FetchLane 进程视角的绝对路径，省略时使用 `storage.ssd.path`。配置前预建该子目录。适配器遍历后端目录 ID 到严格路径，随后由 FetchLane 服务身份在本地受管根下预建任务目录，再通过面板查询精确路径绑定目录 ID。验收先核对引擎能写入、FetchLane 能读取和移除产物。已有迅雷任务保留在原目录。 |
 | `downloaders.baidu` | `enabled` 初次发布保持 `false`，Web/API 呈现暂不可用。真实验收后提供管理员目录 OAuth 得到的 `access_token_env`、获授权 `app_root`、符合要求的 `user_agent` 与 `slots`。启用分享时再配置 `share_broker` 与 `share_broker_token_env` 指向已授权的管理员端配套服务。权限不足时返回百度原始错误。官方 CLI 分享与转存能力只在独立目录验证后启用。 |
 | `downloaders.aria2` | 可选 `enabled`、`endpoint`、`secret_env`、`remote_root`、`slots`。RPC 在服务侧配置，管理接口仅限受控入口。 |
@@ -71,7 +71,7 @@ npm --prefix web run build
 mkdir -p dist
 commit=$(git rev-parse HEAD)
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
-  -ldflags "-X main.version=0.1.0-rc3 -X main.commit=$commit" \
+  -ldflags "-X main.version=0.1.0-rc4 -X main.commit=$commit" \
   -o dist/fetchlane-linux-amd64 ./cmd/fetchlane
 (cd dist && sha256sum fetchlane-linux-amd64 > SHA256SUMS)
 ```

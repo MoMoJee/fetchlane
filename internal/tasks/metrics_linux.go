@@ -8,7 +8,7 @@ import (
 )
 
 func hostMetrics(network string) map[string]any {
-	out := map[string]any{"source": "procfs", "network_status": "missing", "cpu_status": "missing", "memory_status": "missing", "threads_status": "missing"}
+	out := map[string]any{"source": "procfs", "network_status": "missing", "cpu_status": "missing", "memory_status": "missing"}
 	if raw, err := os.ReadFile("/proc/stat"); err == nil {
 		line, _, _ := strings.Cut(string(raw), "\n")
 		fields := strings.Fields(line)
@@ -29,15 +29,9 @@ func hostMetrics(network string) map[string]any {
 			}
 		}
 	}
-	if raw, err := os.ReadFile("/proc/self/status"); err == nil {
-		for _, line := range strings.Split(string(raw), "\n") {
-			key, val, ok := strings.Cut(line, ":")
-			if ok && key == "Threads" {
-				out["threads_status"] = "available"
-				if count, err := strconv.Atoi(strings.TrimSpace(val)); err == nil {
-					out["process_threads"] = count
-				}
-			}
+	if raw, err := os.ReadFile("/proc/loadavg"); err == nil {
+		if count, ok := loadavgThreadCount(string(raw)); ok {
+			out["host_threads"] = count
 		}
 	}
 	if raw, err := os.ReadFile("/proc/net/dev"); err == nil && network != "" {
@@ -62,6 +56,40 @@ func hostMetrics(network string) map[string]any {
 			}
 		}
 		out["process_count"] = count
+	}
+	return out
+}
+
+func loadavgThreadCount(raw string) (uint64, bool) {
+	fields := strings.Fields(raw)
+	if len(fields) < 5 {
+		return 0, false
+	}
+	running, total, ok := strings.Cut(fields[3], "/")
+	if !ok {
+		return 0, false
+	}
+	if _, err := strconv.ParseUint(running, 10, 64); err != nil {
+		return 0, false
+	}
+	count, err := strconv.ParseUint(total, 10, 64)
+	return count, err == nil
+}
+
+func processMetrics() map[string]any {
+	out := map[string]any{"source": "procfs"}
+	raw, err := os.ReadFile("/proc/self/status")
+	if err != nil {
+		return out
+	}
+	for _, line := range strings.Split(string(raw), "\n") {
+		key, value, ok := strings.Cut(line, ":")
+		if ok && key == "Threads" {
+			if count, err := strconv.ParseUint(strings.TrimSpace(value), 10, 64); err == nil {
+				out["process_threads"] = count
+			}
+			break
+		}
 	}
 	return out
 }

@@ -59,7 +59,7 @@ func (c *Client) Files(ctx context.Context, parent, kind string) ([]NativeFile, 
 			Files []NativeFile `json:"files"`
 			Next  string       `json:"next_page_token"`
 		}
-		if err := c.invoke(ctx, http.MethodGet, "/drive/v1/files", query, nil, &page, false); err != nil {
+		if err := c.invoke(ctx, http.MethodGet, "/drive/v1/files", query, nil, &page); err != nil {
 			return nil, err
 		}
 		result = append(result, page.Files...)
@@ -76,7 +76,7 @@ func (c *Client) Files(ctx context.Context, parent, kind string) ([]NativeFile, 
 
 func (c *Client) Resolve(ctx context.Context, source string) (json.RawMessage, error) {
 	var body json.RawMessage
-	err := c.invoke(ctx, http.MethodPost, "/drive/v1/resource/list", nil, map[string]any{"page_size": 1000, "urls": source}, &body, false)
+	err := c.invoke(ctx, http.MethodPost, "/drive/v1/resource/list", nil, map[string]any{"page_size": 1000, "urls": source}, &body)
 	return body, err
 }
 
@@ -93,7 +93,7 @@ func (c *Client) SubmitURL(ctx context.Context, folder, source string, r Resourc
 	var out struct {
 		Task Task `json:"task"`
 	}
-	err = c.invoke(ctx, http.MethodPost, "/drive/v1/task", nil, data, &out, false)
+	err = c.invoke(ctx, http.MethodPost, "/drive/v1/task", nil, data, &out)
 	if err == nil && out.Task.ID == "" {
 		err = httpapi.NewProblem(502, "xunlei_unconfirmed_submit", "Xunlei did not return a task ID")
 	}
@@ -113,7 +113,7 @@ func (c *Client) Tasks(ctx context.Context) ([]Task, error) {
 			Tasks []Task `json:"tasks"`
 			Next  string `json:"next_page_token"`
 		}
-		if err := c.invoke(ctx, http.MethodGet, "/drive/v1/tasks", query, nil, &page, false); err != nil {
+		if err := c.invoke(ctx, http.MethodGet, "/drive/v1/tasks", query, nil, &page); err != nil {
 			return nil, err
 		}
 		result = append(result, page.Tasks...)
@@ -150,7 +150,7 @@ func (c *Client) RequestCancel(ctx context.Context, id string) error {
 		return err
 	}
 	data := map[string]any{"space": space, "type": "user#download-url", "id": id, "set_params": map[string]string{"spec": `{"phase":"delete"}`}}
-	return c.invoke(ctx, http.MethodPost, "/method/patch/drive/v1/task", nil, data, nil, true)
+	return c.invoke(ctx, http.MethodPost, "/method/patch/drive/v1/task", nil, data, nil)
 }
 
 func nativeDecimal(value json.RawMessage, fallback string) string {

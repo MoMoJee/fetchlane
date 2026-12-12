@@ -20,6 +20,7 @@ import (
 func TestE01ObservedRequests(t *testing.T) {
 	var mutations int
 	var fenced atomic.Bool
+	var cancelled atomic.Bool
 	local := t.TempDir()
 	id := strings.Repeat("a", 32)
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -80,15 +81,27 @@ func TestE01ObservedRequests(t *testing.T) {
 			fmt.Fprint(w, `{"task":{"id":"job-a","phase":"PHASE_TYPE_PENDING","file_size":"297"}}`)
 		case "GET /panel/drive/v1/tasks":
 			if r.URL.Query().Get("page_token") == "next" {
+				if cancelled.Load() {
+					fmt.Fprint(w, `{"tasks":[]}`)
+					return
+				}
 				fmt.Fprint(w, `{"tasks":[{"id":"job-a","phase":"PHASE_TYPE_PENDING"}]}`)
 				return
 			}
 			fmt.Fprint(w, `{"tasks":[{"id":"other"}],"next_page_token":"next"}`)
 		case "POST /panel/method/patch/drive/v1/task":
-			spec, _ := body["set_params"].(map[string]any)
-			if body["id"] != "job-a" || spec["spec"] != `{"phase":"delete"}` || r.URL.Query().Get("pan_auth") != "fixture-session" || r.URL.Query().Get("device_space") != "disk" {
-				t.Error("cancel request mismatch")
+			if r.URL.RawQuery != "" {
+				w.WriteHeader(http.StatusPaymentRequired)
+				fmt.Fprint(w, `{"error_code":500,"error_description":"device_space_not_active"}`)
+				return
 			}
+			spec, _ := body["set_params"].(map[string]any)
+			if body["id"] != "job-a" || body["space"] != "disk" || body["type"] != "user#download-url" || spec["spec"] != `{"phase":"delete"}` {
+				t.Error("cancel request mismatch")
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			cancelled.Store(true)
 			fmt.Fprint(w, `{}`)
 		default:
 			t.Error(r.Method, r.URL.Path)
@@ -124,6 +137,12 @@ func TestE01ObservedRequests(t *testing.T) {
 	}
 	if err := c.RequestCancel(ctx, job.JobID); err != nil {
 		t.Fatal(err)
+	}
+	if _, err := c.TaskByID(ctx, job.JobID); !errors.Is(err, downloaders.ErrJobMissing) {
+		t.Fatal("cancelled job remained visible", err)
+	}
+	if _, err := c.TaskByID(ctx, "other"); err != nil {
+		t.Fatal("other job was affected", err)
 	}
 	if mutations != 1 {
 		t.Fatal(mutations)

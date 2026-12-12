@@ -470,20 +470,28 @@ func TestE12ZipExpiryRefreshAndReadProtection(t *testing.T) {
 
 func TestE14MissingStaleAndMeasuredZero(t *testing.T) {
 	s, _, _ := setup(t)
-	_, missing, _ := s.readMetrics()
-	if missing["status"] != "missing" || missing["cpu_percent"] != nil {
+	_, missing, process, _ := s.readMetrics()
+	if missing["status"] != "missing" || missing["cpu_percent"] != nil || process["process_threads"] != nil {
 		t.Fatal(missing)
 	}
 	s.metrics.time = time.Now()
-	s.metrics.host = map[string]any{"receive_bytes_per_second": float64(0)}
-	_, live, _ := s.readMetrics()
+	s.metrics.host = map[string]any{"receive_bytes_per_second": float64(0), "host_threads": uint64(321)}
+	s.metrics.process = map[string]any{"process_threads": uint64(17)}
+	s.metrics.engines = map[string]map[string]any{"fixture": {"pids": "7"}}
+	_, live, process, engines := s.readMetrics()
+	if live["host_threads"] != uint64(321) || live["process_threads"] != nil || process["process_threads"] != uint64(17) || process["host_threads"] != nil {
+		t.Fatal(live, process)
+	}
+	if fields := engines["fixture"]["field_status"].(map[string]string); fields["receive_bytes_per_second"] != "missing" || fields["send_bytes_per_second"] != "missing" || fields["pids"] != "available" {
+		t.Fatal(fields)
+	}
 	fields := live["field_status"].(map[string]string)
 	if fields["receive_bytes_per_second"] != "available" || fields["send_bytes_per_second"] != "missing" || live["receive_bytes_per_second"] != float64(0) {
 		t.Fatal(live)
 	}
 	s.metrics.time = time.Now().Add(-time.Hour)
-	_, stale, engines := s.readMetrics()
-	if stale["field_status"].(map[string]string)["receive_bytes_per_second"] != "stale" || engines["fixture"]["status"] != "missing" {
+	_, stale, process, engines := s.readMetrics()
+	if stale["field_status"].(map[string]string)["receive_bytes_per_second"] != "stale" || engines["fixture"]["status"] != "stale" || process["field_status"].(map[string]string)["process_threads"] != "stale" || engines["fixture"]["field_status"].(map[string]string)["receive_bytes_per_second"] != "missing" {
 		t.Fatal(stale, engines)
 	}
 }
@@ -544,5 +552,98 @@ func TestE11XunleiDispatchFenceAndFailedPreparationCleanup(t *testing.T) {
 	observed, _ = s.get(ctx, user.ID, item.ID)
 	if observed.State != "failed" {
 		t.Fatal(observed)
+	}
+}
+
+type cancellingFixture struct {
+	fixture
+	called bool
+	gone   bool
+}
+
+func (f *cancellingFixture) Query(_ context.Context, id string) (downloaders.Observation, error) {
+	if f.gone {
+		return downloaders.Observation{}, downloaders.ErrJobMissing
+	}
+	return downloaders.Observation{JobID: id, Phase: "running"}, nil
+}
+
+func (f *cancellingFixture) Cancel(_ context.Context, id string) error {
+	if id != "job-a" {
+		return fmt.Errorf("unexpected cancel target %s", id)
+	}
+	f.called = true
+	return nil
+}
+
+func TestE08CancellationWaitsForNativeRemovalBeforeCleanup(t *testing.T) {
+	ctx := context.Background()
+	svc, base, _ := setup(t)
+	backend := &cancellingFixture{fixture: *base}
+	svc.Engines = []Engine{{ID: "xunlei", Kinds: []string{"url"}, Slots: 2, Adapter: backend, Capability: downloaders.URLCapability()}}
+	user, err := svc.Identity.CreateLocal(ctx, "cancel-user", "fixture-password", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().Unix()
+	source := `{"kind":"url","url":"https://example.invalid/file"}`
+	attempts := []string{strings.Repeat("a", 32), strings.Repeat("b", 32)}
+	for i, attempt := range attempts {
+		suffix := string(rune('a' + i))
+		state := "running"
+		if i == 0 {
+			state = "cancel_requested"
+		}
+		_, err := svc.DB.ExecContext(ctx, `INSERT INTO tasks(id,owner_id,source_json,attempt_id,state,backend,job_id,created_at,updated_at,submit_started,reserved_bytes) VALUES (?,?,?,?,?,'xunlei',?,?,?,1,100)`, "task-"+suffix, user.ID, source, attempt, state, "job-"+suffix, now, now)
+		if err != nil {
+			t.Fatal(err)
+		}
+		dir := filepath.Join(svc.SSD, attempt)
+		if err := os.Mkdir(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "partial"), []byte("fixture"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	poll := func() {
+		t.Helper()
+		jobs, err := svc.pending(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, w := range jobs {
+			if w.id == "task-a" {
+				if err := svc.process(ctx, w); err != nil {
+					t.Fatal(err)
+				}
+				return
+			}
+		}
+		t.Fatal("cancelling job missing")
+	}
+	poll()
+	task, err := svc.get(ctx, user.ID, "task-a")
+	if err != nil || !backend.called || task.State != "cancel_requested" {
+		t.Fatal(task, err)
+	}
+	if _, err := os.Stat(filepath.Join(svc.SSD, attempts[0], "partial")); err != nil {
+		t.Fatal("cleanup ran before confirmation", err)
+	}
+	backend.gone = true
+	poll()
+	task, err = svc.get(ctx, user.ID, "task-a")
+	if err != nil || task.State != "cancelled" {
+		t.Fatal(task, err)
+	}
+	var reserved int64
+	if err := svc.DB.QueryRowContext(ctx, `SELECT reserved_bytes FROM tasks WHERE id='task-a'`).Scan(&reserved); err != nil || reserved != 0 {
+		t.Fatal(reserved, err)
+	}
+	if _, err := os.Stat(filepath.Join(svc.SSD, attempts[0])); !os.IsNotExist(err) {
+		t.Fatal("cancelled attempt was not cleaned", err)
+	}
+	if _, err := os.Stat(filepath.Join(svc.SSD, attempts[1], "partial")); err != nil {
+		t.Fatal("other attempt was affected", err)
 	}
 }
