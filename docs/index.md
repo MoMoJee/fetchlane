@@ -9,6 +9,7 @@
 | [默认配置](../config/defaults.json) | 应用默认值 | 已接入 |
 | [架构](architecture.md) | 数据流、适配器和调度设计 | 规划 |
 | [下载器能力表](downloader-capabilities.md) | 首版后端、声明能力与实测证据 | 已登记 RC12 单文件多路实测 |
+| [下载器后台账号](downloader-accounts.md) | 管理员页面、管理 API 和适配器接入 | 已完成本地验证 |
 | [迅雷适配器最小契约](xunlei-adapter-contract.md) | 平台接口、降级条件与现场验证 | 原版协议与现场结果已登记 |
 | [Web 面板](plan/first-release/web.md) | 下载、文件、打包、账号权限和管理图表 | [RC13 已部署](changelog/2026-12-12-03-web-redesign.md#正式发布) |
 | [开发](development.md) | 研发、验证和 Git 流程 | 实施中 |

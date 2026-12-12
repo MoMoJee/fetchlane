@@ -1541,3 +1541,14 @@ td:first-child {
     max-width: 165px;
   }
 }
+
+.downloader-account {
+  margin-block: 14px;
+  padding: 12px 16px;
+  border: 1px solid var(--line);
+  border-radius: var(--radius);
+}
+.downloader-account h3 { margin-top: 0; }
+.downloader-account-fields, .downloader-account-actions { display: flex; flex-wrap: wrap; gap: 8px 16px; }
+.downloader-account-fields div { display: grid; gap: 4px; }
+.downloader-account-fields dd { margin: 0; }

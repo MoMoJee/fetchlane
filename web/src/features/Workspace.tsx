@@ -1,3 +1,4 @@
+import { DownloaderAccount } from './DownloaderAccount';
 import { Retrieve } from './Retrieve';
 import { Gauge, OverviewCharts } from './Charts';
 import { Icon, FileIcon, Empty, Courier } from '../app/Artwork';
@@ -1390,6 +1391,7 @@ function Admin({ session }: { session: Session }) {
                 </p>
                 {item.available && <Gauge label="运行任务 / 槽位" value={item.running} max={item.slots} />}
                 {item.last_error && <IssueMessage issue={item.last_error} />}{' '}
+                <DownloaderAccount id={item.id} session={session} />
                 {item.telemetry && <DashboardFields fields={item.telemetry} />}
                 {item.available && item.configured_slots > 0 && (
                   <SlotForm

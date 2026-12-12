@@ -422,3 +422,42 @@ test('overview plots measured data, preserves gaps and links to the matching que
   await dashboard.getByRole('link', { name: /运行/ }).click();
   await expect(page.getByLabel('任务状态')).toHaveValue('active');
 });
+
+test('administrator verifies and reconnects a downloader account on mobile', async ({ page }) => {
+  await loginFromFixtureIP(page, '192.0.2.22');
+  await page.setViewportSize({ width: 390, height: 844 });
+  let verified = false;
+  let operations = 0;
+  await page.route('**/api/v1/admin/downloaders/xunlei/account', async route => {
+    await route.fulfill({ json: verified
+      ? { status: 'authorized', masked_identity: '例•••', membership: 'platinum', actions: ['reconnect'] }
+      : { status: 'unavailable', actions: ['reconnect'] },
+    });
+  });
+  await page.route('**/api/v1/admin/downloaders/xunlei/account/actions', async route => {
+    expect(route.request().method()).toBe('POST');
+    expect(route.request().headers()['x-csrf-token']).toBeTruthy();
+    expect(route.request().postDataJSON()).toEqual({ action: 'reconnect' });
+    operations++;
+    verified = operations === 2;
+    await route.fulfill({ status: verified ? 204 : 502 });
+  });
+  await page.goto('/login');
+  await page.getByLabel('本地账号').fill('fixture-admin');
+  await page.getByLabel('密码').fill('fixture-admin-password');
+  await page.getByRole('button', { name: '使用本地账号登录' }).click();
+  await page.getByRole('link', { name: '管理', exact: true }).click();
+  await page.getByRole('link', { name: '下载器', exact: true }).click();
+  const thunder = page.getByRole('region', { name: '迅雷后台账号' });
+  await expect(thunder.getByText('暂时无法查询', { exact: true })).toBeVisible();
+  await thunder.getByRole('button', { name: '重新连接' }).click();
+  await expect(thunder.getByRole('alert')).toHaveText('重新连接失败。请重试。');
+  await thunder.getByRole('button', { name: '重新连接' }).click();
+  await expect(thunder.getByText('已授权', { exact: true })).toBeVisible();
+  await expect(thunder.getByText('例•••')).toBeVisible();
+  await expect(thunder.getByText('白金会员')).toBeVisible();
+  const baidu = page.getByRole('region', { name: '百度网盘后台账号' });
+  await expect(baidu.getByText('未配置')).toBeVisible();
+  await expect(baidu.getByRole('button')).toHaveCount(0);
+  expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+});

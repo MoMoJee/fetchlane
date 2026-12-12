@@ -13,6 +13,8 @@ import (
 )
 
 func (s Service) registerManagement(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/admin/downloaders/{id}/account", s.admin(s.adminDownloaderAccount))
+	mux.HandleFunc("POST /api/v1/admin/downloaders/{id}/account/actions", s.admin(s.adminDownloaderAccountAction))
 	mux.HandleFunc("GET /api/v1/admin/history", s.admin(s.adminHistory))
 	mux.HandleFunc("GET /api/v1/admin/storage", s.admin(s.adminStorage))
 	mux.HandleFunc("GET /api/v1/admin/audit", s.admin(s.adminAudit))

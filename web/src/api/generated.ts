@@ -426,6 +426,42 @@ export interface paths {
         patch: operations["adminUserStatus"];
         trace?: never;
     };
+    "/api/v1/admin/downloaders/{id}/account": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get: operations["adminDownloaderAccount"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/downloaders/{id}/account/actions": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["adminDownloaderAccountAction"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/downloaders/{id}/slots": {
         parameters: {
             query?: never;
@@ -694,6 +730,20 @@ export interface components {
             options?: {
                 [key: string]: number | boolean;
             };
+        };
+        /** @enum {string} */
+        DownloaderAccountAction: "reconnect" | "refresh_authorization";
+        DownloaderAccount: {
+            /** @enum {string} */
+            status: "authorized" | "authorization_required" | "expired" | "unverified" | "unavailable" | "not_configured" | "not_applicable";
+            masked_identity?: string;
+            /** @enum {string} */
+            membership?: "standard" | "vip" | "platinum" | "super";
+            /** Format: date-time */
+            membership_expires_at?: string;
+            /** Format: date-time */
+            checked_at?: string;
+            actions: components["schemas"]["DownloaderAccountAction"][];
         };
         Downloader: {
             id: string;
@@ -1794,6 +1844,74 @@ export interface operations {
                     [name: string]: unknown;
                 };
                 content?: never;
+            };
+        };
+    };
+    adminDownloaderAccount: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Current downloader authorization and masked profile */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DownloaderAccount"];
+                };
+            };
+            /** @description Request rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    adminDownloaderAccountAction: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path: {
+                id: string;
+            };
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    action: components["schemas"]["DownloaderAccountAction"];
+                };
+            };
+        };
+        responses: {
+            /** @description Account action completed */
+            204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+            /** @description Request or account action rejected */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
             };
         };
     };

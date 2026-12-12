@@ -6,3 +6,4 @@
 | [2026-12-12-02-first-release-delivery](2026-12-12-02-first-release-delivery.md) | [按执行手册](first-release/index.md) 实现、验证和验收 FetchLane 首版 | in-progress | [计划与阶段记录](../changelog/2026-12-12-02-first-release-delivery.md) |
 | [2026-12-12-03-web-redesign](2026-12-12-03-web-redesign.md) | 重构 Web 面板与操作流程 | done | [重构与盲测](../changelog/2026-12-12-03-web-redesign.md) |
 | [2026-12-12-04-baidu-share](2026-12-12-04-baidu-share.md) | 百度网盘分享下载和后台账号管理 | in-progress | [百度适配记录](../changelog/2026-12-12-04-baidu-share.md) |
+| [2026-12-12-04-downloader-accounts](2026-12-12-04-downloader-accounts.md) | 管理员查询与操作下载器账号 | 本地验证完成，待联调 | [实现与验证](../changelog/2026-12-12-04-downloader-accounts.md) |

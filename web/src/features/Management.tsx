@@ -217,6 +217,7 @@ export function AdminAudit() {
     policy_updated: '用户策略更新',
     user_status_changed: '账号状态更新',
     downloader_slots_changed: '后端槽位变更',
+    downloader_account_action: '下载器账号操作',
     task_dispatched: '任务派发',
     task_failover: '任务自动改派',
     file_expired: '文件到期回收',

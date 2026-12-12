@@ -714,6 +714,58 @@ paths:
       responses:
         '204':
           description: User status saved
+  /api/v1/admin/downloaders/{id}/account:
+    parameters:
+    - in: path
+      name: id
+      required: true
+      schema: {type: string}
+    get:
+      operationId: adminDownloaderAccount
+      security: [{session: []}]
+      responses:
+        '200':
+          description: Current downloader authorization and masked profile
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DownloaderAccount'}
+        default:
+          description: Request rejected
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Problem'}
+  /api/v1/admin/downloaders/{id}/account/actions:
+    parameters:
+    - in: path
+      name: id
+      required: true
+      schema: {type: string}
+    post:
+      operationId: adminDownloaderAccountAction
+      security: [{session: []}]
+      parameters:
+      - in: header
+        name: X-CSRF-Token
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [action]
+              properties:
+                action: {$ref: '#/components/schemas/DownloaderAccountAction'}
+      responses:
+        '204':
+          description: Account action completed
+        default:
+          description: Request or account action rejected
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Problem'}
   /api/v1/admin/downloaders/{id}/slots:
     parameters:
     - in: path
@@ -1215,6 +1267,23 @@ components:
       required:
       - source
       - selection
+    DownloaderAccountAction:
+      type: string
+      enum: [reconnect, refresh_authorization]
+    DownloaderAccount:
+      type: object
+      required: [status, actions]
+      properties:
+        status:
+          type: string
+          enum: [authorized, authorization_required, expired, unverified, unavailable, not_configured, not_applicable]
+        masked_identity: {type: string}
+        membership: {type: string, enum: [standard, vip, platinum, super]}
+        membership_expires_at: {type: string, format: date-time}
+        checked_at: {type: string, format: date-time}
+        actions:
+          type: array
+          items: {$ref: '#/components/schemas/DownloaderAccountAction'}
     Downloader:
       type: object
       required: [id, source_kinds, protocols, available, parameters, parameter_mode]
