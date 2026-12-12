@@ -215,23 +215,32 @@ func (a Adapter) Query(ctx context.Context, id string) (downloaders.Observation,
 	if err != nil {
 		return downloaders.Observation{}, err
 	}
+	return a.jobObservation(native)
+}
+
+func (a Adapter) jobObservation(native Task) (downloaders.Observation, error) {
 	o := observation(native)
-	if o.Phase == "failed" {
-		var code json.RawMessage
-		if len(native.Params["error_code"]) > 0 {
-			code = native.Params["error_code"]
-		}
-		var message string
-		for _, field := range []string{"error_description", "error_message", "message"} {
-			if json.Unmarshal(native.Params[field], &message) == nil && message != "" {
-				break
-			}
-		}
-		if code != nil {
-			return o, &httpapi.Problem{Status: 502, Code: code, Source: "xunlei", RawMessage: message}
+	if o.Phase != "failed" {
+		return o, nil
+	}
+	var nativeCode any = "xunlei_failed_without_code"
+	if code := native.Params["error_code"]; len(code) > 0 && string(code) != "null" {
+		nativeCode = code
+	}
+	var message string
+	for _, field := range []string{"error_description", "error_message", "message"} {
+		if json.Unmarshal(native.Params[field], &message) == nil && message != "" {
+			break
 		}
 	}
-	return o, nil
+	a.Client.mu.Lock()
+	token := a.Client.auth
+	a.Client.mu.Unlock()
+	if token != "" {
+		message = strings.ReplaceAll(message, token, "[redacted]")
+	}
+	message = strings.ReplaceAll(message, a.Client.password, "[redacted]")
+	return o, &httpapi.Problem{Status: 502, Code: nativeCode, Source: "xunlei", RawMessage: message}
 }
 
 func (a Adapter) Cancel(ctx context.Context, id string) error { return a.Client.RequestCancel(ctx, id) }
@@ -273,7 +282,7 @@ func (a Adapter) Reconcile(ctx context.Context, attempt downloaders.Attempt) (do
 		return downloaders.Observation{}, httpapi.NewProblem(502, "xunlei_ambiguous_job", "Attempt directory is associated with multiple jobs")
 	}
 	for _, found := range jobs {
-		return observation(found), nil
+		return a.jobObservation(found)
 	}
 	return downloaders.Observation{}, downloaders.ErrJobMissing
 }

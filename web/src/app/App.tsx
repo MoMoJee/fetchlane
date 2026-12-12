@@ -1,16 +1,20 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useState, type FormEvent, type ReactNode } from 'react';
+import { useEffect, useState, type FormEvent, type ReactNode } from 'react';
 import { Link, Navigate, Route, Routes, useLocation, useNavigate } from 'react-router';
 import { Workspace } from "../features/Workspace";
-import { ApiError, api, readBuild, type Session } from '../api/client';
+import { ApiError, api, readBuild, sessionExpiredEvent, type Issue, type Session } from '../api/client';
 
 export function ErrorMessage({ error }: { error: unknown }) {
   if (!(error instanceof ApiError)) return <p role="alert">连接失败，请重试。</p>;
+  return <IssueMessage issue={error.issue} status={error.status} />;
+}
+
+export function IssueMessage({ issue, status }: { issue: Issue; status?: number }) {
   return <p role="alert">
-    {error.issue.code == null ? `HTTP ${error.status}` : `错误码 ${String(error.issue.code)}`}
-    {error.issue.errno != null && ` · errno ${String(error.issue.errno)}`}
-    {error.issue.http_status != null && ` · HTTP ${String(error.issue.http_status)}`}
-    {error.issue.raw_message && <><br />{error.issue.raw_message}</>}
+    {issue.code != null ? `错误码 ${String(issue.code)}` : status != null ? `HTTP ${status}` : '操作失败'}
+    {issue.errno != null && ` · errno ${String(issue.errno)}`}
+    {issue.http_status != null && ` · HTTP ${String(issue.http_status)}`}
+    {issue.raw_message && <><br />{issue.raw_message}</>}
   </p>;
 }
 
@@ -85,16 +89,28 @@ function TasksHome({session}: {session: Session}) {
       navigate('/login',{replace:true});
     } catch (problem) { setError(problem); }
   }
-  return <><aside className="account"><span>{session.user.display_name}</span> <button onClick={logout}>退出登录</button></aside>{error != null && <ErrorMessage error={error} />}<Workspace session={session} /></>;
+  return <><aside className="account"><span>{session.user.display_name}</span> <button onClick={logout}>退出登录</button></aside>{error != null && <ErrorMessage error={error} />}<Workspace key={session.user.id} session={session} /></>;
 }
 
 export function App() {
+  const client = useQueryClient();
+  const { pathname, search } = useLocation();
+  const navigate = useNavigate();
+  useEffect(() => {
+    if (pathname === '/login') return;
+    function returnToLogin() {
+      client.clear();
+      navigate(`/login?return=${encodeURIComponent(safeReturn(pathname + search))}`, { replace: true });
+    }
+    window.addEventListener(sessionExpiredEvent, returnToLogin);
+    return () => window.removeEventListener(sessionExpiredEvent, returnToLogin);
+  }, [client, navigate, pathname, search]);
   return <>
     <header><Link to="/">FetchLane <span>荟下载</span></Link></header>
     <main><Routes>
       <Route path="/" element={<Navigate to="/tasks" replace />} />
       <Route path="/login" element={<Login />} />
-      {['/tasks','/tasks/new','/tasks/:id','/files','/archives','/archives/:id','/admin','/admin/*'].map(path => <Route key={path} path={path} element={<Protected>{(session) => <TasksHome session={session} />}</Protected>} />)}
+      {['/tasks','/tasks/new','/tasks/:id','/files','/archives','/archives/:id','/admin','/admin/downloaders','/admin/queue','/admin/users','/admin/users/:id'].map(path => <Route key={path} path={path} element={<Protected>{(session) => <TasksHome session={session} />}</Protected>} />)}
       <Route path="*" element={<section className="panel"><h1>页面未找到</h1><Link to="/login">返回登录</Link></section>} />
     </Routes></main>
   </>;

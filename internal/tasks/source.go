@@ -23,11 +23,21 @@ func PublicURLPolicy(allowed []string) func(context.Context, downloaders.Source)
 		hosts[strings.TrimSuffix(strings.ToLower(name), ".")] = true
 	}
 	return func(ctx context.Context, source downloaders.Source) error {
-		if source.Kind != "url" {
+		if source.Kind != "url" && source.Kind != "baidu_share" {
 			return nil
 		}
 		u, err := url.Parse(source.URL)
-		if err != nil || !hosts[strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")] || (u.Port() != "" && !(u.Scheme == "https" && u.Port() == "443") && !(u.Scheme == "http" && u.Port() == "80")) {
+		if err != nil || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || (u.Port() != "" && !(u.Scheme == "https" && u.Port() == "443") && !(u.Scheme == "http" && u.Port() == "80")) {
+			return httpapi.NewProblem(403, "source_host", "Download address is outside the allowed policy")
+		}
+		host := strings.TrimSuffix(strings.ToLower(u.Hostname()), ".")
+		if source.Kind == "baidu_share" {
+			if host != "pan.baidu.com" && host != "yun.baidu.com" {
+				return httpapi.NewProblem(403, "source_host", "Baidu share must use an official Baidu Netdisk host")
+			}
+			return nil
+		}
+		if !hosts[host] {
 			return httpapi.NewProblem(403, "source_host", "Download host is outside the allowed source list")
 		}
 		bounded, cancel := context.WithTimeout(ctx, 5*time.Second)

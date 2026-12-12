@@ -194,9 +194,9 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 		return false, err
 	}
 	type candidate struct {
-		id         string
-		load, rate float64
-		explore    bool
+		id                string
+		load, rate        float64
+		explore, degraded bool
 	}
 	var choices []candidate
 	eligible, mapped := 0, 0
@@ -224,8 +224,14 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(avg(1.0*result_bytes/max(1,finished_at-started_at)),0) FROM (SELECT result_bytes,finished_at,started_at FROM tasks WHERE backend=? AND source_host=? AND state='ready' AND result_bytes>0 AND finished_at>=? ORDER BY finished_at DESC LIMIT 12)`, engine.ID, host, time.Now().Add(-7*24*time.Hour).Unix()).Scan(&rate); err != nil {
 			return false, err
 		}
+		var recentFailures int
+		if w.requested == "" {
+			if err := tx.QueryRowContext(ctx, `SELECT count(*) FROM (SELECT state FROM tasks WHERE backend=? AND source_host=? AND updated_at>=? AND (state='ready' OR (state='failed' AND reason NOT IN ('user_quota','persistent_budget','ssd_budget','raid_budget'))) ORDER BY updated_at DESC, id DESC LIMIT 2) WHERE state='failed'`, engine.ID, host, time.Now().Add(-24*time.Hour).Unix()).Scan(&recentFailures); err != nil {
+				return false, err
+			}
+		}
 		explore := w.requested == "" && host != "" && rate == 0 && inFlight == 0 && recent < 2
-		choices = append(choices, candidate{engine.ID, float64(count) / float64(engine.Slots), rate, explore})
+		choices = append(choices, candidate{engine.ID, float64(count) / float64(engine.Slots), rate, explore, recentFailures == 2})
 	}
 	if len(choices) == 0 {
 		if eligible == 0 {
@@ -238,13 +244,30 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	}
 	sort.Slice(choices, func(i, j int) bool {
 		a, b := choices[i], choices[j]
+		if a.degraded != b.degraded {
+			return !a.degraded
+		}
+		// Prefer a cold Xunlei trial over other backend trials. A healthy backend
+		// with samples can still lose to a bounded exploration run.
 		if a.explore != b.explore {
 			return a.explore
 		}
-		// Capacity first for unknown-only choices; measured throughput discounts a busy engine.
+		if a.explore && (a.id == "xunlei") != (b.id == "xunlei") {
+			return a.id == "xunlei"
+		}
 		aScore, bScore := a.rate/(1+a.load), b.rate/(1+b.load)
+		// Let comparable measured results favor Xunlei without hiding a clear gap.
+		if a.id == "xunlei" {
+			aScore *= 1.25
+		}
+		if b.id == "xunlei" {
+			bScore *= 1.25
+		}
 		if aScore != bScore {
 			return aScore > bScore
+		}
+		if (a.id == "xunlei") != (b.id == "xunlei") {
+			return a.id == "xunlei"
 		}
 		if a.load != b.load {
 			return a.load < b.load
@@ -308,7 +331,7 @@ func (s Service) process(ctx context.Context, w work) error {
 		return err
 	}
 	attempt := downloaders.Attempt{ID: w.attempt, TaskID: w.id, Folder: w.attempt, Source: source, Options: options}
-	if w.backend == "xunlei" {
+	if w.backend == "xunlei" || w.backend == "aria2" {
 		attempt.BeforeSubmit = func(ctx context.Context) error {
 			result, err := s.DB.ExecContext(ctx, `UPDATE tasks SET submit_started=1 WHERE id=? AND attempt_id=? AND state='dispatching' AND submit_started=0`, w.id, w.attempt)
 			if err != nil {
@@ -319,7 +342,7 @@ func (s Service) process(ctx context.Context, w work) error {
 				return err
 			}
 			if n != 1 {
-				return httpapi.NewProblem(409, "submission_superseded", "Xunlei dispatch is no longer active")
+				return httpapi.NewProblem(409, "submission_superseded", "Downloader dispatch is no longer active")
 			}
 			return nil
 		}
@@ -349,10 +372,10 @@ func (s Service) process(ctx context.Context, w work) error {
 	}
 	if w.job == "" {
 		o, err := adapter.Reconcile(ctx, attempt)
-		if err != nil {
-			return err
+		if err != nil && o.Phase != "failed" {
+			return s.recordDiagnostic(ctx, w, err)
 		}
-		return s.observe(ctx, w, o, nil)
+		return s.observe(ctx, w, o, err)
 	}
 	if w.state == "finalizing" {
 		if err := s.checkAttemptStorage(w.volume); err != nil {
@@ -390,7 +413,7 @@ func (s Service) process(ctx context.Context, w work) error {
 			return err
 		}
 		if err != nil {
-			return err
+			return s.recordDiagnostic(ctx, w, err)
 		}
 		if err := adapter.Cancel(ctx, w.job); err != nil {
 			return s.recordDiagnostic(ctx, w, err)

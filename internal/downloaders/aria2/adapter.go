@@ -56,13 +56,13 @@ func Capability() downloaders.Capability {
 }
 
 type item struct {
-	GID       string `json:"gid"`
-	Status    string `json:"status"`
-	Completed string `json:"completedLength"`
-	Total     string `json:"totalLength"`
-	ErrorCode string `json:"errorCode"`
-	ErrorText string `json:"errorMessage"`
-	Directory string `json:"dir"`
+	GID       string          `json:"gid"`
+	Status    string          `json:"status"`
+	Completed string          `json:"completedLength"`
+	Total     string          `json:"totalLength"`
+	ErrorCode json.RawMessage `json:"errorCode"`
+	ErrorText string          `json:"errorMessage"`
+	Directory string          `json:"dir"`
 	Files     []struct {
 		Path     string `json:"path"`
 		Length   string `json:"length"`
@@ -118,6 +118,11 @@ func (a Adapter) Submit(ctx context.Context, attempt downloaders.Attempt) (downl
 	}
 	opts["gid"], opts["dir"] = gid, path.Join(a.root, attempt.Folder)
 	opts["allow-overwrite"], opts["auto-file-renaming"] = "false", "false"
+	if attempt.BeforeSubmit != nil {
+		if err := attempt.BeforeSubmit(ctx); err != nil {
+			return downloaders.Observation{}, &downloaders.Unsubmitted{Err: err}
+		}
+	}
 	err = a.call(ctx, "addUri", []any{[]string{attempt.Source.URL}, opts}, &actual)
 	if err != nil {
 		return downloaders.Observation{}, err
@@ -146,7 +151,11 @@ func (a Adapter) Query(ctx context.Context, id string) (downloaders.Observation,
 		out.Phase = "cancelled"
 	case "error":
 		out.Phase = "failed"
-		return out, &httpapi.Problem{Status: 502, Code: n.ErrorCode, Source: "aria2", RawMessage: n.ErrorText}
+		var code any = n.ErrorCode
+		if len(n.ErrorCode) == 0 || string(n.ErrorCode) == "null" {
+			code = "aria2_failed_without_code"
+		}
+		return out, &httpapi.Problem{Status: 502, Code: code, Source: "aria2", RawMessage: strings.ReplaceAll(n.ErrorText, a.secret, "[redacted]")}
 	}
 	return out, nil
 }

@@ -948,7 +948,12 @@ export interface operations {
     };
     files: {
         parameters: {
-            query?: never;
+            query?: {
+                /** @description Cursor returned from the previous page of files. */
+                cursor?: string;
+                /** @description List deliverables for the specified owned task. Excludes generated archives. */
+                task_id?: string;
+            };
             header?: never;
             path?: never;
             cookie?: never;

@@ -92,3 +92,43 @@ test('E08 downloader schema drives selectable options and submits typed values',
   await page.getByRole('button', { name: '提交', exact: true }).click();
   expect((await posted).postDataJSON().options).toEqual({ split: 4, resume: false });
 });
+
+// These additional login flows share the real fixture server with the base suite.
+// The test proxy gives each flow its own client IP without relaxing the server limit.
+async function loginFromFixtureIP(page: import('@playwright/test').Page, ip: string) {
+  await page.route('**/api/v1/session/local', route => route.continue({ headers: { ...route.request().headers(), 'x-real-ip': ip } }));
+}
+
+test('E03 returns to the same workspace path after session expiry', async ({ page }) => {
+  await loginFromFixtureIP(page, '192.0.2.11');
+  await page.goto('/login');
+  await page.getByLabel('本地账号').fill('fixture-user');
+  await page.getByLabel('密码').fill('fixture-user-password');
+  await page.getByRole('button', { name: '使用本地账号登录' }).click();
+  await expect(page.getByRole('heading', { name: '下载任务' })).toBeVisible();
+  await page.route('**/api/v1/files?**', route => route.fulfill({ status: 401, json: { code: 'unauthenticated' } }), { times: 1 });
+  await page.getByRole('link', { name: '成品', exact: true }).click();
+  await expect(page).toHaveURL(/\/login\?return=%2Ffiles$/);
+  await page.getByLabel('本地账号').fill('fixture-user');
+  await page.getByLabel('密码').fill('fixture-user-password');
+  await page.getByRole('button', { name: '使用本地账号登录' }).click();
+  await expect(page).toHaveURL(/\/files$/);
+  await expect(page.getByRole('heading', { name: '成品' })).toBeVisible();
+});
+
+test('E17 renders the full native errno and raw text as text', async ({ page }) => {
+  await loginFromFixtureIP(page, '192.0.2.12');
+  await page.goto('/login');
+  await page.getByLabel('本地账号').fill('fixture-user');
+  await page.getByLabel('密码').fill('fixture-user-password');
+  await page.getByRole('button', { name: '使用本地账号登录' }).click();
+  await expect(page.getByRole('heading', { name: '下载任务' })).toBeVisible();
+  await page.route('**/api/v1/tasks/native-error', route => route.fulfill({ contentType: 'application/json', body: '{"id":"native-error","status":"failed","progress":0,"error":{"code":9007199254740993,"errno":-310,"http_status":402,"raw_message":"<b>native error</b>"}}' }));
+  await page.goto('/tasks/native-error');
+  const issue = page.getByRole('alert');
+  await expect(issue).toContainText('9007199254740993');
+  await expect(issue).toContainText('errno -310');
+  await expect(issue).toContainText('HTTP 402');
+  await expect(issue).toContainText('<b>native error</b>');
+  await expect(issue.locator('b')).toHaveCount(0);
+});

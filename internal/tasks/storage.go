@@ -215,7 +215,20 @@ func (s Service) file(ctx context.Context, owner, id string) (fileEntry, error) 
 
 func (s Service) registerFiles(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/files", s.authorized(func(w http.ResponseWriter, r *http.Request, p identity.Principal) error {
-		rows, err := s.DB.QueryContext(r.Context(), `SELECT id,task_id,name,bytes,sha256,last_access+CASE WHEN archive_id IS NULL THEN ? ELSE ? END FROM files WHERE owner_id=? ORDER BY created_at DESC,id DESC LIMIT 100`, s.FileTTL, s.ZIPTTL, p.ID)
+		query := r.URL.Query()
+		taskID, cursor := query.Get("task_id"), query.Get("cursor")
+		var cutoff int64
+		var cursorID string
+		if cursor != "" {
+			timestamp, id, ok := strings.Cut(cursor, ".")
+			var err error
+			cutoff, err = strconv.ParseInt(timestamp, 10, 64)
+			if !ok || err != nil || cutoff < 0 || !opaqueID.MatchString(id) {
+				return httpapi.NewProblem(400, "file_cursor", "Invalid file list cursor")
+			}
+			cursorID = id
+		}
+		rows, err := s.DB.QueryContext(r.Context(), `SELECT id,task_id,name,bytes,sha256,created_at,last_access+CASE WHEN archive_id IS NULL THEN ? ELSE ? END FROM files WHERE owner_id=? AND (?='' OR (task_id=? AND archive_id IS NULL)) AND (?='' OR (created_at,id)<(?,?)) ORDER BY created_at DESC,id DESC LIMIT 101`, s.FileTTL, s.ZIPTTL, p.ID, taskID, taskID, cursor, cutoff, cursorID)
 		if err != nil {
 			return err
 		}
@@ -224,7 +237,7 @@ func (s Service) registerFiles(mux *http.ServeMux) {
 		for rows.Next() {
 			var f fileEntry
 			var bytes, expires int64
-			if err := rows.Scan(&f.ID, &f.TaskID, &f.Name, &bytes, &f.Hash, &expires); err != nil {
+			if err := rows.Scan(&f.ID, &f.TaskID, &f.Name, &bytes, &f.Hash, &f.created, &expires); err != nil {
 				return err
 			}
 			f.Bytes = strconv.FormatInt(bytes, 10)
@@ -234,7 +247,13 @@ func (s Service) registerFiles(mux *http.ServeMux) {
 		if err := rows.Err(); err != nil {
 			return err
 		}
-		httpapi.WriteJSON(w, 200, map[string]any{"items": result})
+		next := ""
+		if len(result) > 100 {
+			result = result[:100]
+			last := result[len(result)-1]
+			next = strconv.FormatInt(last.created, 10) + "." + last.ID
+		}
+		httpapi.WriteJSON(w, 200, map[string]any{"items": result, "next_cursor": next})
 		return nil
 	}))
 	mux.HandleFunc("GET /api/v1/files/{id}", s.authorized(func(w http.ResponseWriter, r *http.Request, p identity.Principal) error {

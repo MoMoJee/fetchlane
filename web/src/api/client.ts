@@ -10,6 +10,8 @@ export class ApiError extends Error {
   }
 }
 
+export const sessionExpiredEvent = 'fetchlane:session-expired';
+
 export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
   const headers = new Headers(options.headers);
   headers.set('Accept', 'application/json');
@@ -22,6 +24,9 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
       const parsed = parse(raw);
       if (parsed && typeof parsed === 'object') issue = parsed as Issue;
     } catch { /* Non-JSON transport errors retain the HTTP status. */ }
+    if (response.status === 401 && path !== '/api/v1/session/local' && typeof window !== 'undefined') {
+      window.dispatchEvent(new Event(sessionExpiredEvent));
+    }
     throw new ApiError(response.status, issue);
   }
   if (response.status === 204) return undefined as T;

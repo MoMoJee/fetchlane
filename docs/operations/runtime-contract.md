@@ -13,7 +13,7 @@
 | `identity.oidc.issuer`、`client_id`、`client_secret_env` | 已注册的组织 OIDC issuer 与应用标识。客户端需要密码时通过环境引用注入。回调固定为 `server.origin` 拼接 `/auth/oidc/callback`。启用 Authorization Code、S256 PKCE 与 `openid profile`。 |
 | `database.path` | 服务身份可写的持久卷内 SQLite 文件，父目录须存在。SQLite 使用 WAL；运行期间使用应用备份命令取得一致快照。 |
 | `storage.ssd`、`storage.persistent` | 各含 `path`、`mount_point`、`budget_bytes`；可对 SSD 配置 `stop_at_bytes` 与 `resume_at_bytes`。卷目录须预建并可写。Linux 生产设置真实 `mount_point`，启动和就绪检查校验。迅雷/aria2 的下载根须映射到 SSD 受管目录。 |
-| `sources.allowed_hosts` | URL 下载器必须启用的确切主机名白名单，按已批准的公开来源设置。平台在提交和实际派发前检查 DNS 结果，拒绝私网或回环地址。迅雷和 aria2 自行建立连接及跟随重定向，运维须用后端出口策略控制每一跳，禁止访问内网、链路本地和管理入口。 |
+| `sources.allowed_hosts` | URL 下载器必须启用的确切主机名白名单，按已批准的公开来源设置。平台在提交和实际派发前检查 DNS 结果，拒绝私网或回环地址。迅雷和 aria2 自行建立连接及跟随重定向，运维须用后端出口策略控制每一跳，禁止访问内网、链路本地和管理入口。百度分享仅接受官方网盘域名，真实授权延期时保持禁派发。 |
 | `metrics.interface`、`interval_seconds`、`downloader_cgroups` | 由运维指定主机采样接口及间隔（应用缺省 5 秒）。`downloader_cgroups` 按下载器 ID 对应宿主 cgroup v2 目录，采集 CPU、内存和线程。整机 `host_threads` 取 Linux `/proc/loadavg` 第四列的分母（内核调度实体总数），应用 `process_threads` 单列取 `/proc/self/status` 的 `Threads`。主机网卡速率只用于整机。使用 host 网络且无独立流量采集的下载器，其上下行保持缺失。各字段区分有效、缺失与过期。 |
 | `downloaders.xunlei` | `enabled`、`panel_base`、`username_env`、`password_env`、`remote_root`、`local_root`、`slots`。`panel_base` 是固定原版面板的后端入口，自带管理路径；凭据只供适配器，从原版面板取得短期会话。`remote_root` 是原版面板能列出的专属下载子目录。`local_root` 是同一目录在 FetchLane 进程视角的绝对路径，省略时使用 `storage.ssd.path`。配置前预建该子目录。适配器遍历后端目录 ID 到严格路径，随后由 FetchLane 服务身份在本地受管根下预建任务目录，再通过面板查询精确路径绑定目录 ID。验收先核对引擎能写入、FetchLane 能读取和移除产物。已有迅雷任务保留在原目录。 |
 | `downloaders.baidu` | `enabled` 初次发布保持 `false`，Web/API 呈现暂不可用。真实验收后提供管理员目录 OAuth 得到的 `access_token_env`、获授权 `app_root`、符合要求的 `user_agent` 与 `slots`。启用分享时再配置 `share_broker` 与 `share_broker_token_env` 指向已授权的管理员端配套服务。权限不足时返回百度原始错误。官方 CLI 分享与转存能力只在独立目录验证后启用。 |
@@ -59,7 +59,7 @@ fetchlane serve --config "$FETCHLANE_CONFIG"
 
 启用 RAID 时，各下载器的原 `local_root` 要落在 `storage.ssd.path` 内。启动前以服务身份核对挂载、两个映射和配额，并确认原版迅雷能枚举第二个目录。省略 RAID 配置时继续使用单卷。只有可在准入来源上直接通过限时 HEAD 读取有效长度的 HTTP(S) 任务会自动选择 RAID。已知长度可由 SSD 容纳时优先 SSD；SSD 容量不足或处于水位暂停时，再从符合原有权限、能力与参数并配置 RAID 映射的下载器中选择。缺少长度时沿用 SSD，超过额度停止并清理。运行中始终沿用尝试记录的卷和目录映射。
 
-切换前停止新派发并对账。若要改原有 SSD 根、停用 RAID 或改任一映射，先排空该映射的运行、待对账和待清理尝试。新候选迁移 `0010_staging_volumes.sql` 将旧尝试和旧清理记录归入原 SSD 映射。以 RC6 回退时需要使用升级前备份和配置；清理新候选留下的 RAID 作业和目录后再切换，避免旧构建遗漏原生任务。原迁移 `0009_archive_reservations.sql` 保存 ZIP 预约。新构建统一用 LF 计算迁移校验值，并兼容旧构建记录的 LF 或 CRLF 校验值。
+切换前停止新派发并对账。若要改原有 SSD 根、停用 RAID 或改任一映射，先排空该映射的运行、待对账和待清理尝试。迁移 `0011_aria2_submit_fence.sql` 保守标记旧库可能已发出的 aria2 请求。升级前优先结清无法确认原生回执的任务。迁移 `0010_staging_volumes.sql` 将旧尝试和旧清理记录归入原 SSD 映射。以 RC6 回退时需要使用升级前备份和配置；清理新候选留下的 RAID 作业和目录后再切换，避免旧构建遗漏原生任务。原迁移 `0009_archive_reservations.sql` 保存 ZIP 预约。新构建统一用 LF 计算迁移校验值，并兼容旧构建记录的 LF 或 CRLF 校验值。
 
 ### E10 和 E11 双卷现场复验
 
@@ -93,7 +93,7 @@ npm --prefix web run build
 mkdir -p dist
 commit=$(git rev-parse HEAD)
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
-  -ldflags "-X main.version=0.1.0-rc7 -X main.commit=$commit" \
+  -ldflags "-X main.version=0.1.0-rc8 -X main.commit=$commit" \
   -o dist/fetchlane-linux-amd64 ./cmd/fetchlane
 (cd dist && sha256sum fetchlane-linux-amd64 > SHA256SUMS)
 ```

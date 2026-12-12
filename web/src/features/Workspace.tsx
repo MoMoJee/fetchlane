@@ -1,14 +1,14 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import { useRef, useState, type FormEvent } from 'react';
-import { Link, useLocation, useNavigate } from 'react-router';
+import { Link, useLocation, useNavigate, useSearchParams } from 'react-router';
 import type { components } from '../api/generated';
-import { api, type Session } from '../api/client';
-import { ErrorMessage } from '../app/App';
+import { ApiError, api, type Issue, type Session } from '../api/client';
+import { ErrorMessage, IssueMessage } from '../app/App';
 
 type Engine = components['schemas']['Downloader'];
 type Parameter = components['schemas']['DownloaderParameter'];
 const parameterNames: Record<string,string> = {split:'分片并发数',connections_per_server:'单服务器连接数',min_split_bytes:'最小分片字节数',max_download_bytes_per_second:'下载限速（0 为不限速）',connect_timeout_seconds:'连接超时（秒）',transfer_timeout_seconds:'传输超时（秒）',max_tries:'最大尝试次数',resume:'断点续传'};
-type Task = { id: string; status: string; progress: number; created_at: string; downloader_id?: string; queue_reason?: string; error?: { code?: unknown; raw_message?: string; http_status?: unknown; errno?: unknown } };
+type Task = { id: string; status: string; progress: number; created_at: string; downloader_id?: string; queue_reason?: string; error?: Issue };
 type FileItem = components['schemas']['File'];
 const stateNames: Record<string,string> = { queued:'排队',dispatching:'派发中',running:'下载中',reconciling:'待对账',finalizing:'移交中',ready:'已完成',failed:'失败',cancel_requested:'取消中',cancelled:'已取消' };
 const waitingNames: Record<string,string> = {user_quota:'用户配额不足',platform_concurrency:'平台并发已满',user_concurrency:'用户并发已满',ssd_watermark:'SSD 到达水位',ssd_budget:'SSD 暂存预算不足',raid_budget:'RAID 暂存预算不足',raid_unavailable:'下载器未接入 RAID 暂存',persistent_budget:'持久卷预算不足',downloader_capacity:'下载器槽位已满',no_eligible_downloader:'没有可用后端',storage_unavailable:'存储卷不可用'};
@@ -21,7 +21,7 @@ export function Workspace({session}: {session:Session}) {
    <Link to="/tasks">任务</Link><Link to="/files">成品</Link><Link to="/archives">归档</Link>
    {session.user.role==='admin' && <Link to="/admin">管理</Link>}
  </nav>
- {pathname==='/tasks/new' ? <NewTask session={session}/> : pathname.startsWith('/tasks/') ? <TaskDetail session={session} id={pathname.slice(7)}/> : pathname==='/files' ? <Files session={session}/> : pathname.startsWith('/archives') ? <Archives session={session}/> : pathname.startsWith('/admin') ? <Admin session={session}/> : <TaskList/>}
+ {pathname==='/tasks/new' ? <NewTask session={session}/> : pathname.startsWith('/tasks/') ? <TaskDetail key={pathname} session={session} id={pathname.slice(7)}/> : pathname==='/files' ? <Files session={session}/> : pathname.startsWith('/archives') ? <Archives session={session}/> : pathname.startsWith('/admin') ? <Admin session={session}/> : <TaskList/>}
  </div>;
 }
 
@@ -115,31 +115,57 @@ function TaskDetail({session,id}:{session:Session;id:string}){
  return <section className="panel"><h1>任务详情</h1>{task.isPending&&<p>正在读取任务…</p>}{task.isError&&<ErrorMessage error={task.error}/>}
  {t&&<><p>{stateNames[t.status]??t.status} · {engineNames[t.downloader_id??'']??t.downloader_id}</p><progress aria-label="下载进度" value={t.progress} max="100"/>
  {t.queue_reason&&<p>{waitingNames[t.queue_reason]??t.queue_reason}</p>}
- {t.error?.code!=null&&<p role="alert">{String(t.error.code)} {t.error.http_status!=null?`· HTTP ${String(t.error.http_status)}`:''}<br/>{t.error.raw_message}</p>}
- {t.status==='ready'?<p><Link to="/files">查看成品</Link></p>:['cancelled','failed'].includes(t.status)?<button disabled={busy} onClick={()=>void mutate('retry')}>重试</button>:<button disabled={busy||t.status==='cancel_requested'} onClick={()=>void mutate('cancel')}>取消</button>}</>}
+ {t.error&&<IssueMessage issue={t.error}/>}
+ {t.status==='ready'?<p><Link to={`/files?task_id=${encodeURIComponent(id)}`}>查看成品</Link></p>:['cancelled','failed'].includes(t.status)?<button disabled={busy} onClick={()=>void mutate('retry')}>重试</button>:<button disabled={busy||t.status==='cancel_requested'} onClick={()=>void mutate('cancel')}>取消</button>}</>}
  {error!=null&&<ErrorMessage error={error}/>}</section>;
 }
 
-function Files({session}: {session:Session}){
- const files=useQuery({queryKey:['files'],queryFn:({signal})=>api<{items:FileItem[]}>('/api/v1/files',{signal})});
- const [ids,setIDs]=useState<string[]>([]);
- const [error,setError]=useState<unknown>();
- const navigate=useNavigate();
- async function archive(){try{const a=await api<{id:string}>('/api/v1/archives',{method:'POST',headers:{'X-CSRF-Token':session.csrf,'Idempotency-Key':crypto.randomUUID()},body:JSON.stringify({file_ids:ids})});navigate(`/archives/${a.id}`);}catch(problem){setError(problem);}}
- return <section className="panel wide"><h1>成品</h1>{files.isError&&<ErrorMessage error={files.error}/>}{files.isPending&&<p>正在读取成品…</p>}
- {files.data?.items.length===0&&<p>暂无成品。</p>}{error!=null&&<ErrorMessage error={error}/>}
- <ul>{files.data?.items.map(f=><li key={f.id}><input aria-label={`选择 ${f.name}`} type="checkbox" checked={ids.includes(f.id)} onChange={e=>setIDs(e.target.checked?[...ids,f.id]:ids.filter(id=>id!==f.id))}/><a href={`/api/v1/files/${f.id}/content`}>{f.name}</a> · {f.bytes} B · 到期 {new Date(f.expires_at).toLocaleString()}</li>)}</ul>
- <button disabled={!ids.length} onClick={()=>void archive()}>创建 ZIP</button></section>;
+function Files({session}: {session:Session}) {
+ const [search] = useSearchParams();
+ return <FileList key={search.get('task_id') ?? ''} session={session} taskID={search.get('task_id') ?? ''} />;
 }
 
-type Archive={id:string;status:string;file_id?:string;expires_at?:string;error?:{code?:unknown;raw_message?:string}};
+function FileList({session, taskID}: {session:Session; taskID:string}) {
+ const [cursor, setCursor] = useState('');
+ const [ids, setIDs] = useState<string[]>([]);
+ const [error, setError] = useState<unknown>();
+ const [busy, setBusy] = useState(false);
+ const submission = useRef({ body: '', key: '', inFlight: false });
+ const navigate = useNavigate();
+ const params = new URLSearchParams({ cursor, task_id: taskID });
+ const files = useQuery({ queryKey: ['files', taskID, cursor], queryFn: ({signal}) => api<{items:FileItem[]; next_cursor?:string}>(`/api/v1/files?${params}`, {signal}) });
+ async function archive() {
+   if (submission.current.inFlight || ids.length === 0 || ids.length > 200) return;
+   const body = JSON.stringify({file_ids: ids});
+   if (submission.current.body !== body) submission.current = {body, key:crypto.randomUUID(), inFlight:false};
+   submission.current.inFlight = true;
+   setBusy(true);
+   setError(undefined);
+   try {
+     const a = await api<{id:string}>('/api/v1/archives', { method:'POST', headers:{'X-CSRF-Token':session.csrf,'Idempotency-Key':submission.current.key}, body });
+     navigate(`/archives/${a.id}`);
+   } catch (problem) { setError(problem); }
+   finally { submission.current.inFlight = false; setBusy(false); }
+ }
+ return <section className="panel wide"><h1>成品</h1>
+ {taskID && <p><Link to="/files">查看全部成品</Link> · <Link to={`/tasks/${encodeURIComponent(taskID)}`}>返回任务</Link></p>}
+ {files.isError && <ErrorMessage error={files.error}/>}{files.isPending && <p role="status">正在读取成品…</p>}
+ {files.data?.items.length === 0 && <p>暂无成品。</p>}{error != null && <ErrorMessage error={error}/>}
+ <ul>{files.data?.items.map(f => <li key={f.id}><input aria-label={`选择 ${f.name}`} type="checkbox" checked={ids.includes(f.id)} disabled={busy || (ids.length >= 200 && !ids.includes(f.id))} onChange={e => setIDs(e.target.checked ? [...ids,f.id] : ids.filter(id => id !== f.id))}/><a href={`/api/v1/files/${f.id}/content`}>{f.name}</a> · {f.bytes} B · 到期 {new Date(f.expires_at).toLocaleString()}</li>)}</ul>
+ {cursor && <button onClick={() => setCursor('')}>返回第一页</button>}
+ {files.data?.next_cursor && <button onClick={() => setCursor(files.data?.next_cursor ?? '')}>下一页</button>}
+ <p role="status">已选 {ids.length} 个文件</p><button disabled={!ids.length || busy} onClick={() => setIDs([])}>清空选择</button>
+ <button disabled={!ids.length || busy} onClick={() => void archive()}>{busy ? '正在提交…' : '创建 ZIP'}</button></section>;
+}
+
+type Archive={id:string;status:string;file_id?:string;expires_at?:string;error?:Issue};
 function Archives({session}: {session:Session}){
  const id=useLocation().pathname.split('/')[2];
  const client=useQueryClient();
- const query=useQuery({queryKey:['archives',id],queryFn:async({signal})=>id?{items:[await api<Archive>(`/api/v1/archives/${id}`,{signal})]}:api<{items:Archive[]}>('/api/v1/archives',{signal}),refetchInterval:4000});
+ const query=useQuery({queryKey:['archives',id],queryFn:async({signal})=>id?{items:[await api<Archive>(`/api/v1/archives/${id}`,{signal})]}:api<{items:Archive[]}>('/api/v1/archives',{signal}),refetchInterval:state=>id && state.state.data?.items.every(item=>['ready','failed','cancelled'].includes(item.status))?false:4000});
  const [error,setError]=useState<unknown>();
  async function cancel(id:string){try{await api(`/api/v1/archives/${id}/cancel`,{method:'POST',headers:{'X-CSRF-Token':session.csrf}});void client.invalidateQueries({queryKey:['archives']});}catch(problem){setError(problem);}}
- return <section className="panel wide"><h1>归档</h1>{query.isError&&<ErrorMessage error={query.error}/>}{error!=null&&<ErrorMessage error={error}/>}<ul>{query.data?.items.map(a=><li key={a.id}><Link to={`/archives/${a.id}`}>{a.id.slice(0,8)}</Link> · {stateNames[a.status]??a.status} {a.file_id&&<a href={`/api/v1/files/${a.file_id}/content`}>取回 ZIP</a>} {a.expires_at&&`· 到期 ${new Date(a.expires_at).toLocaleString()}`} {['queued','running'].includes(a.status)&&<button onClick={()=>void cancel(a.id)}>取消</button>}{a.error?.code!=null&&<p role="alert">{String(a.error.code)} {a.error.raw_message}</p>}</li>)}</ul>{query.data?.items.length===0&&<p>暂无归档。</p>}</section>;
+ return <section className="panel wide"><h1>归档</h1>{query.isError&&<ErrorMessage error={query.error}/>}{error!=null&&<ErrorMessage error={error}/>}<ul>{query.data?.items.map(a=><li key={a.id}><Link to={`/archives/${a.id}`}>{a.id.slice(0,8)}</Link> · {stateNames[a.status]??a.status} {a.file_id&&<a href={`/api/v1/files/${a.file_id}/content`}>取回 ZIP</a>} {a.expires_at&&`· 到期 ${new Date(a.expires_at).toLocaleString()}`} {['queued','running'].includes(a.status)&&<button onClick={()=>void cancel(a.id)}>取消</button>}{a.error&&<IssueMessage issue={a.error}/>}</li>)}</ul>{query.data?.items.length===0&&<p>暂无归档。</p>}</section>;
 }
 
 type Policy = { quota_bytes:string; max_running:number; priority:number; downloaders:string[]|null; version:number };
@@ -166,10 +192,13 @@ function Admin({session}: {session:Session}){
  if(!admin)return <section className="panel"><h1>管理</h1><p role="alert">需要管理员权限。</p></section>;
  return <section className="panel wide"><h1>管理总览</h1><nav aria-label="管理区"><Link to="/admin">资源</Link><Link to="/admin/downloaders">下载器</Link><Link to="/admin/queue">队列</Link><Link to="/admin/users">用户</Link></nav>
  {((!tab||tab==='downloaders')&&query.isError)&&<ErrorMessage error={query.error}/>}
+ {((!tab||tab==='downloaders')&&query.isPending)&&<p role="status">正在读取管理数据…</p>}
+ {tab==='queue'&&(queue.isPending?<p role="status">正在读取队列…</p>:queue.data?.items.length===0&&<p>暂无任务。</p>)}
+ {tab==='users'&&!userId&&(users.isPending?<p role="status">正在读取用户…</p>:users.data?.items.length===0&&<p>暂无用户。</p>)}
  {!tab&&query.data&&<><p>采集于 {new Date(query.data.sampled_at).toLocaleString()}</p><div className="metrics"><section><h2>队列</h2><DashboardFields fields={query.data.queue}/></section><section><h2>存储</h2><DashboardFields fields={query.data.storage}/></section><section><h2>主机</h2><DashboardFields fields={query.data.host}/></section><section><h2>应用进程</h2><DashboardFields fields={query.data.process}/></section></div></>}
  {tab==='downloaders'&&<ul>{query.data?.downloaders.map(item=><li key={item.id}>{engineNames[item.id]??item.id} · {item.available?'已启用':'暂不可用'} · {item.running}/{item.slots} · {item.telemetry_status==='missing'?'细分指标未采集':item.telemetry_status==='stale'?'采集过期':'已采集'}{item.telemetry&&<DashboardFields fields={item.telemetry}/>}</li>)}</ul>}
  {tab==='queue'&&(queue.isError?<ErrorMessage error={queue.error}/>:<ul>{queue.data?.items.map(t=><li key={t.id}><strong>{t.id.slice(0,8)}</strong> · {stateNames[t.status]??t.status} · {t.downloader_id} {t.queue_reason&&<p>{waitingNames[t.queue_reason]??t.queue_reason}</p>}
- {t.error?.code!=null&&<p role="alert">{String(t.error.code)} {t.error.raw_message}</p>}</li>)}</ul>)}
+ {t.error&&<IssueMessage issue={t.error}/>}</li>)}</ul>)}
  {tab==='users'&&(userId?<UserSettings key={userId} session={session} id={userId}/>:users.isError?<ErrorMessage error={users.error}/>:<ul>{users.data?.items.map(u=><li key={u.id}><Link to={`/admin/users/${u.id}`}>{u.display_name}</Link> · {u.role} · {u.bytes} B</li>)}</ul>)}
  </section>;
 }
@@ -179,17 +208,25 @@ function UserSettings({session,id}: {session:Session;id:string}){
  const [error,setError]=useState<unknown>();
  const [token,setToken]=useState<{id:string;token:string}>();
  const [busy,setBusy]=useState(false);
+ const [feedback,setFeedback]=useState('');
  const user=useQuery({queryKey:['admin-user',id],queryFn:({signal})=>api<Profile>(`/api/v1/admin/users/${id}`,{signal})});
  const route=`/api/v1/admin/users/${id}/tokens`;
  const tokens=useQuery({queryKey:['tokens',id],queryFn:({signal})=>api<{items:Token[]}>(route,{signal})});
  async function action(method:string,url:string,body?:unknown){
   if(busy)return;
-  setBusy(true);setError(undefined);
+  setBusy(true);setError(undefined);setFeedback('');
   try{
    if(url===route&&method==='POST')setToken(await api<{id:string;token:string}>(url,{method,headers:{'X-CSRF-Token':session.csrf},body:JSON.stringify(body)}));
    else await api(url,{method,headers:{'X-CSRF-Token':session.csrf},body:body?JSON.stringify(body):undefined});
-   await Promise.all([client.invalidateQueries({queryKey:['admin-user',id]}),client.invalidateQueries({queryKey:['tokens',id]})]);
-  } catch(problem){setError(problem);} finally{setBusy(false);}
+   await Promise.all([client.invalidateQueries({queryKey:['admin-user',id]}),client.invalidateQueries({queryKey:['admin-users']}),client.invalidateQueries({queryKey:['tokens',id]})]);
+   if(method==='PATCH')setFeedback('策略已保存。');
+  } catch(problem){
+   setError(problem);
+   if(method==='PATCH'&&problem instanceof ApiError&&problem.status===409) {
+    await client.invalidateQueries({queryKey:['admin-user',id]});
+    setFeedback('已重新读取策略，请核对后重试。');
+   }
+  } finally{setBusy(false);}
  }
  function exportToken(){
   if(!token)return;
@@ -199,10 +236,10 @@ function UserSettings({session,id}: {session:Session;id:string}){
  if(user.isError)return <ErrorMessage error={user.error}/>;
  if(!user.data)return <p>正在读取用户…</p>;
  const {policy}=user.data;
- return <><h2>{user.data.display_name}</h2><p>用量 {user.data.bytes} B</p>{error!=null&&<ErrorMessage error={error}/>}
- <form key={policy.version} onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);const entries=String(f.get('engines')).trim();void action('PATCH',`/api/v1/admin/users/${id}/policy`,{quota_bytes:f.get('quota'),max_running:Number(f.get('concurrency')),priority:Number(f.get('priority')),downloaders:entries?entries.split(',').map(v=>v.trim()):null,version:policy.version});}}>
+ return <><h2>{user.data.display_name}</h2><p>用量 {user.data.bytes} B</p>{error!=null&&<ErrorMessage error={error}/>} {feedback&&<p role="status">{feedback}</p>}
+ <form key={policy.version} onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);const entries=String(f.get('engines')).trim();void action('PATCH',`/api/v1/admin/users/${id}/policy`,{quota_bytes:f.get('quota'),max_running:Number(f.get('concurrency')),priority:Number(f.get('priority')),downloaders:f.get('engine_policy')==='all'?null:entries.split(',').map(v=>v.trim()).filter(Boolean),version:policy.version});}}>
  <label>配额（字节）<input name="quota" inputMode="numeric" defaultValue={policy.quota_bytes} required/></label><label>运行任务上限<input name="concurrency" type="number" min="1" defaultValue={policy.max_running} required/></label>
- <label>优先级<input name="priority" type="number" min="0" max="100" defaultValue={policy.priority} required/></label><label>下载器限制（逗号分隔，空为全部）<input name="engines" defaultValue={policy.downloaders?.join(',')??''}/></label><button disabled={busy}>保存策略</button></form>
+ <label>优先级<input name="priority" type="number" min="0" max="100" defaultValue={policy.priority} required/></label><label>下载器权限<select name="engine_policy" defaultValue={policy.downloaders===null?'all':'selected'}><option value="all">允许全部</option><option value="selected">仅允许所列下载器</option></select></label><label>允许的下载器 ID（逗号分隔）<input name="engines" defaultValue={policy.downloaders?.join(',')??''}/></label><button disabled={busy}>{busy?'正在保存…':'保存策略'}</button></form>
  <h2>API Token</h2><form onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);void action('POST',route,{label:f.get('label'),days:Number(f.get('days'))});}}><label>用途<input name="label" required maxLength={100}/></label><label>有效期（天）<input name="days" type="number" min="1" max="90" defaultValue="30" required/></label><button disabled={busy}>签发</button></form>
  {token&&<div role="region" aria-label="一次性 Token"><p>请在关闭前保存 Token。</p><input aria-label="Token 明文" readOnly value={token.token}/><button onClick={exportToken}>导出 JSON</button> <button onClick={()=>setToken(undefined)}>关闭</button></div>}
  {tokens.isError&&<ErrorMessage error={tokens.error}/>}<ul>{tokens.data?.items.map(t=><li key={t.id}>{t.label} · {new Date(t.expires_at*1000).toLocaleDateString()} · {t.revoked_at?'已撤销':<button disabled={busy} onClick={()=>void action('DELETE',`${route}/${t.id}`)}>撤销</button>}</li>)}</ul></>;

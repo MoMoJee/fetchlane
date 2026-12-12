@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/subtle"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"net/url"
 	"strings"
@@ -84,11 +85,7 @@ func (o *OIDCProvider) register(mux *http.ServeMux, s Service) {
 		defer cancel()
 		token, err := o.config.Exchange(ctx, q.Get("code"), oauth2.VerifierOption(pending[0]))
 		if err != nil {
-			if e, ok := err.(*oauth2.RetrieveError); ok && e.ErrorCode != "" {
-				httpapi.WriteError(w, &httpapi.Problem{Status: 403, Code: e.ErrorCode, Source: "oidc", HTTPStatus: responseStatus(e), RawMessage: e.ErrorDescription})
-			} else {
-				httpapi.WriteError(w, httpapi.NewProblem(502, "oidc_exchange", "Identity provider token exchange failed"))
-			}
+			httpapi.WriteError(w, oidcExchangeProblem(err))
 			return
 		}
 		raw, _ := token.Extra("id_token").(string)
@@ -114,9 +111,22 @@ func (o *OIDCProvider) register(mux *http.ServeMux, s Service) {
 	})
 }
 
-func responseStatus(e *oauth2.RetrieveError) int {
-	if e.Response == nil {
-		return 0
+func oidcExchangeProblem(err error) *httpapi.Problem {
+	var retrieve *oauth2.RetrieveError
+	if !errors.As(err, &retrieve) {
+		return httpapi.NewProblem(502, "oidc_exchange", "Identity provider token exchange failed")
 	}
-	return e.Response.StatusCode
+	problem := &httpapi.Problem{Status: 403, Source: "oidc", RawMessage: retrieve.ErrorDescription}
+	if retrieve.Response != nil {
+		problem.HTTPStatus = retrieve.Response.StatusCode
+	}
+	if retrieve.ErrorCode != "" {
+		problem.Code = retrieve.ErrorCode
+	} else if problem.HTTPStatus >= 400 {
+		problem.Status, problem.Code = 502, problem.HTTPStatus
+		problem.RawMessage = http.StatusText(problem.HTTPStatus)
+	} else {
+		return httpapi.NewProblem(502, "oidc_exchange", "Identity provider token exchange failed")
+	}
+	return problem
 }

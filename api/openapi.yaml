@@ -297,6 +297,17 @@ paths:
       security:
       - session: []
       - token: []
+      parameters:
+      - in: query
+        name: cursor
+        description: Cursor returned from the previous page of files.
+        schema:
+          type: string
+      - in: query
+        name: task_id
+        description: List deliverables for the specified owned task. Excludes generated archives.
+        schema:
+          type: string
       responses:
         '200':
           description: Success

@@ -13,7 +13,7 @@ const content = join(root, 'content');
 mkdirSync(ssd);
 mkdirSync(content);
 writeFileSync(configFile, JSON.stringify({
-  server: { listen: '127.0.0.1:8091', origin: 'http://127.0.0.1:8091' },
+  server: { listen: '127.0.0.1:8091', origin: 'http://127.0.0.1:8091', trusted_proxies: ['127.0.0.1/32'] },
   database: { path: db },
   storage: { ssd: { path: ssd, budget_bytes: 10485760 }, persistent: { path: content, budget_bytes: 10485760 } },
 }));
