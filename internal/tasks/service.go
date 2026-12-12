@@ -34,6 +34,7 @@ type Engine struct {
 	Kinds                         []string
 	Slots                         int
 	Adapter                       downloaders.Adapter
+	Account                       downloaders.AccountProvider
 }
 type Service struct {
 	DB                                               *sql.DB

@@ -210,17 +210,16 @@ func (s Settings) validate() error {
 		return fmt.Errorf("enabled Xunlei requires panel, remote root, slots and both credential references")
 	}
 	b := s.Downloaders.Baidu
-	if b.Enabled {
-		if b.Slots < 1 {
-			return fmt.Errorf("enabled Baidu requires at least one slot")
+	if b.CLIPath != "" || b.CLIConfig != "" {
+		if !filepath.IsAbs(b.CLIPath) || !filepath.IsAbs(b.CLIConfig) || b.AppRoot != "/apps/bdpan/FetchLane/inbox" || b.ShareBroker != "" {
+			return fmt.Errorf("Baidu CLI requires absolute executable and config paths, the FetchLane inbox, and no share broker")
 		}
-		if b.CLIPath != "" {
-			if !filepath.IsAbs(b.CLIPath) || !filepath.IsAbs(b.CLIConfig) || b.AppRoot != "/apps/bdpan/FetchLane/inbox" || b.ShareBroker != "" {
-				return fmt.Errorf("Baidu CLI requires absolute executable and config paths, the FetchLane inbox, and no share broker")
-			}
-		} else if b.AppRoot == "" || b.UserAgent == "" || os.Getenv(b.AccessTokenEnv) == "" {
-			return fmt.Errorf("enabled Baidu requires app root, User-Agent and OAuth credential reference")
-		}
+	}
+	if b.Enabled && b.Slots < 1 {
+		return fmt.Errorf("enabled Baidu requires at least one slot")
+	}
+	if b.Enabled && b.CLIPath == "" && (b.AppRoot == "" || b.UserAgent == "" || os.Getenv(b.AccessTokenEnv) == "") {
+		return fmt.Errorf("enabled Baidu requires app root, User-Agent and OAuth credential reference")
 	}
 	a := s.Downloaders.Aria2
 	if a.Enabled && (a.Endpoint == "" || a.RemoteRoot == "" || a.Slots < 1 || os.Getenv(a.SecretEnv) == "") {

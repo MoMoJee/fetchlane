@@ -3,6 +3,7 @@ package tasks
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"slices"
 	"strings"
@@ -35,9 +36,17 @@ func (s Service) accountEngine(id string) (Engine, bool) {
 	return Engine{}, false
 }
 
-func accountActions(adapter downloaders.Adapter) []downloaders.AccountAction {
+func accountProvider(engine Engine) downloaders.AccountProvider {
+	if engine.Account != nil {
+		return engine.Account
+	}
+	provider, _ := engine.Adapter.(downloaders.AccountProvider)
+	return provider
+}
+
+func accountActions(provider downloaders.AccountProvider) []downloaders.AccountAction {
 	out := []downloaders.AccountAction{}
-	operator, ok := adapter.(downloaders.AccountOperator)
+	operator, ok := provider.(downloaders.AccountOperator)
 	if !ok {
 		return out
 	}
@@ -55,10 +64,11 @@ func (s Service) adminDownloaderAccount(w http.ResponseWriter, r *http.Request, 
 	if !ok {
 		return httpapi.NewProblem(404, "downloader_not_found", "Downloader not found")
 	}
-	view := downloaderAccount{State: "not_configured", Actions: accountActions(engine.Adapter)}
+	provider := accountProvider(engine)
+	view := downloaderAccount{State: "not_configured", Actions: accountActions(provider)}
 	if engine.ID == "aria2" {
 		view.State = "not_applicable"
-	} else if provider, ok := engine.Adapter.(downloaders.AccountProvider); ok {
+	} else if provider != nil {
 		ctx, cancel := context.WithTimeout(r.Context(), 8*time.Second)
 		defer cancel()
 		info, err := provider.AccountStatus(ctx)
@@ -113,8 +123,9 @@ func (s Service) adminDownloaderAccountAction(w http.ResponseWriter, r *http.Req
 	if err := httpapi.ReadJSON(w, r, &input); err != nil {
 		return httpapi.NewProblem(400, "invalid_account_action", "Invalid downloader account action")
 	}
-	operator, ok := engine.Adapter.(downloaders.AccountOperator)
-	if !ok || !slices.Contains(accountActions(engine.Adapter), input.Action) {
+	provider := accountProvider(engine)
+	operator, ok := provider.(downloaders.AccountOperator)
+	if !ok || !slices.Contains(accountActions(provider), input.Action) {
 		return httpapi.NewProblem(409, "unsupported_account_action", "The downloader does not provide this account action")
 	}
 	// Persist the request before invoking the provider, and record its result
@@ -143,6 +154,10 @@ func (s Service) adminDownloaderAccountAction(w http.ResponseWriter, r *http.Req
 		return err
 	}
 	if outcome == "failed" {
+		var problem *httpapi.Problem
+		if errors.As(err, &problem) {
+			return problem
+		}
 		return httpapi.NewProblem(502, "downloader_account_action_failed", "Downloader account action failed")
 	}
 	w.Header().Set("Cache-Control", "no-store")

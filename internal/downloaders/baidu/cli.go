@@ -140,7 +140,7 @@ func cliProblem(code, errno json.RawMessage, status int, state cliState, message
 		primary = errno
 	} else {
 		errno = nil
-		if state.Status != "" {
+		if len(code) == 0 && state.Status != "" {
 			primary = state.Status
 		}
 	}
