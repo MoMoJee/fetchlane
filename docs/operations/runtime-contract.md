@@ -46,6 +46,14 @@ fetchlane serve --config "$FETCHLANE_CONFIG"
 3. 从受控入口验证 `/healthz`、`/readyz` 和 `/api/v1/version`，然后验证本地登录、公司入口回调、后端能力、SSD 暂存和持久卷。应用阶段进度及可用能力以 [执行手册](../plan/first-release/index.md) 为准。
 
 
+## 空间预算与卷切换
+
+应用使用 `storage.ssd.budget_bytes` 约束所有下载器受管暂存目录和 ZIP 暂存的合计。原版迅雷与 aria2 自行写文件。应用拒绝超预算扩额，记录原生作业并请求停止，确认停止后清理。要在任意写入时点保持物理上限，运维须为受管暂存路径配置专用卷容量或文件系统配额。若多个路径共用一个限额，应验证它们属于同一额度组。为 SQLite、临时文件与文件系统元数据保留空间。持久卷的业务总额度同时计入成品、归档与各自的在途预约。
+
+SSD 映射或应急 RAID 暂存改动前先停止新任务，让旧路径上的任务结束并完成对账和预留释放。将 `storage.ssd.path`、`mount_point` 和暂存预算指向受控卷，将启用的外置后端 `local_root` 和 `remote_root` 配成同一个专属目录。若临时使用 RAID，单独设置可执行的暂存配额，并为 RAID 持久区保留约定额度。当前版本以一个暂存预算合计各后端目录，运行中的原生任务不跨根迁移。切换后用受控样本检查实际文件位置、预算超限终止、预留释放、清理权限以及重启对账。
+
+迁移 `0009_archive_reservations.sql` 为 ZIP 持久化预约。新构建统一用 LF 计算迁移校验值，并兼容旧构建记录的 LF 或 CRLF 校验值。升级前用旧构建生成并验证迁移前备份，回退时按隔离恢复流程使用对应数据库。迁移前仍未结清的任务和归档须纳入对账。
+
 ## 恢复与验收命令
 
 先停止应用写入并记录在途任务，再创建并验证备份。恢复目标使用新的隔离目录，验证 SQLite 与内容文件后由运维切换。当前备份集合保存已登记成品和任务元数据，断点文件由原暂存卷和下游保留。
@@ -71,7 +79,7 @@ npm --prefix web run build
 mkdir -p dist
 commit=$(git rev-parse HEAD)
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
-  -ldflags "-X main.version=0.1.0-rc4 -X main.commit=$commit" \
+  -ldflags "-X main.version=0.1.0-rc5 -X main.commit=$commit" \
   -o dist/fetchlane-linux-amd64 ./cmd/fetchlane
 (cd dist && sha256sum fetchlane-linux-amd64 > SHA256SUMS)
 ```

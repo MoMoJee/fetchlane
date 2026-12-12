@@ -1,6 +1,7 @@
 package store
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
 	"database/sql"
@@ -98,11 +99,22 @@ func Migrate(ctx context.Context, db *sql.DB, apply bool) ([]Migration, error) {
 		if err != nil {
 			return nil, err
 		}
+		content = bytes.ReplaceAll(content, []byte("\r\n"), []byte("\n"))
 		sum := sha256.Sum256(content)
 		digest := hex.EncodeToString(sum[:])
 		saved, applied := known[name]
-		if applied && (gap || saved != digest) {
-			return nil, fmt.Errorf("migration history mismatch: %s", name)
+		if applied {
+			if saved != digest {
+				// Older builds hashed the checkout bytes before normalizing line endings.
+				legacy := sha256.Sum256(bytes.ReplaceAll(content, []byte("\n"), []byte("\r\n")))
+				if saved != hex.EncodeToString(legacy[:]) {
+					return nil, fmt.Errorf("migration history mismatch: %s", name)
+				}
+			}
+			if gap {
+				return nil, fmt.Errorf("migration history mismatch: %s", name)
+			}
+			digest = saved
 		}
 		if !applied {
 			gap = true

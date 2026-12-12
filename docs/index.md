@@ -5,7 +5,7 @@
 | 文档 | 用途 | 状态 |
 |---|---|---|
 | [需求](requirements.md) | 首版范围与验收条件 | 规划 |
-| [首版验收](acceptance.md) | 现场执行口径、通过标准和证据 | 规划 |
+| [首版验收](acceptance.md) | 现场执行口径、通过标准和证据 | [候选签收中](plan/first-release/candidate-acceptance.md) |
 | [默认配置](../config/defaults.json) | 应用默认值 | 已接入 |
 | [架构](architecture.md) | 数据流、适配器和调度设计 | 规划 |
 | [下载器能力表](downloader-capabilities.md) | 首版后端、声明能力与实测证据 | 待实测 |

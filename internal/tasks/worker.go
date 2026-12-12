@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"sort"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
@@ -16,6 +17,7 @@ import (
 type work struct {
 	id, owner, attempt, requested, backend, job, state string
 	source, options                                    []byte
+	reason                                             string
 	ack, submitStarted                                 bool
 }
 
@@ -43,34 +45,18 @@ func (s Service) Run(ctx context.Context) {
 			}
 		}
 	}()
+	launch := func(w work) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer active.Delete(w.id)
+			if err := s.process(ctx, w); err != nil && ctx.Err() == nil {
+				slog.Warn("task processing pending", "task_id", w.id, "state", w.state)
+			}
+		}()
+	}
 	for {
-		pending, err := s.pending(ctx)
-		if err != nil && ctx.Err() == nil {
-			slog.Error("load task queue", "error", err)
-		}
-		for _, w := range pending {
-			if ctx.Err() != nil {
-				break
-			}
-			if _, running := active.LoadOrStore(w.id, struct{}{}); running {
-				continue
-			}
-			if w.state == "queued" {
-				ok, err := s.reserve(ctx, &w)
-				if !ok || err != nil {
-					active.Delete(w.id)
-					continue
-				}
-			}
-			wg.Add(1)
-			go func(w work) {
-				defer wg.Done()
-				defer active.Delete(w.id)
-				if err := s.process(ctx, w); err != nil && ctx.Err() == nil {
-					slog.Warn("task processing pending", "task_id", w.id, "state", w.state)
-				}
-			}(w)
-		}
+		s.dispatchTick(ctx, &active, launch)
 		select {
 		case <-ctx.Done():
 			return
@@ -79,8 +65,39 @@ func (s Service) Run(ctx context.Context) {
 	}
 }
 
+func (s Service) dispatchTick(ctx context.Context, active *sync.Map, launch func(work)) {
+	pending, err := s.pending(ctx)
+	if err != nil {
+		if ctx.Err() == nil {
+			slog.Error("load task queue", "error", err)
+		}
+		return
+	}
+	for _, w := range pending {
+		if ctx.Err() != nil {
+			return
+		}
+		if _, running := active.LoadOrStore(w.id, struct{}{}); running {
+			continue
+		}
+		if w.state == "queued" {
+			ok, err := s.reserve(ctx, &w)
+			if !ok || err != nil {
+				active.Delete(w.id)
+				// A worker may release a slot after this check. Revisit higher-priority
+				// tasks before admitting any lower-priority task from this snapshot.
+				if err == nil && w.reason == "platform_concurrency" {
+					return
+				}
+				continue
+			}
+		}
+		launch(w)
+	}
+}
+
 func (s Service) pending(ctx context.Context) ([]work, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT id,owner_id,attempt_id,requested_backend,backend,job_id,state,source_json,options_json,cancel_ack,submit_started FROM tasks WHERE state IN ('queued','dispatching','running','reconciling','finalizing','cancel_requested') ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END,COALESCE((SELECT priority FROM user_policies WHERE user_id=tasks.owner_id),0) DESC,created_at,id LIMIT 1024`)
+	rows, err := s.DB.QueryContext(ctx, `SELECT id,owner_id,attempt_id,requested_backend,backend,job_id,state,source_json,options_json,cancel_ack,submit_started,reason FROM tasks WHERE state IN ('queued','dispatching','running','reconciling','finalizing','cancel_requested') ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END,COALESCE((SELECT priority FROM user_policies WHERE user_id=tasks.owner_id),0) DESC,created_at,id LIMIT 1024`)
 	if err != nil {
 		return nil, err
 	}
@@ -88,7 +105,7 @@ func (s Service) pending(ctx context.Context) ([]work, error) {
 	var result []work
 	for rows.Next() {
 		var w work
-		if err := rows.Scan(&w.id, &w.owner, &w.attempt, &w.requested, &w.backend, &w.job, &w.state, &w.source, &w.options, &w.ack, &w.submitStarted); err != nil {
+		if err := rows.Scan(&w.id, &w.owner, &w.attempt, &w.requested, &w.backend, &w.job, &w.state, &w.source, &w.options, &w.ack, &w.submitStarted, &w.reason); err != nil {
 			return nil, err
 		}
 		result = append(result, w)
@@ -97,6 +114,7 @@ func (s Service) pending(ctx context.Context) ([]work, error) {
 }
 
 func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
+	w.reason = ""
 	var source downloaders.Source
 	if err := json.Unmarshal(w.source, &source); err != nil {
 		return false, err
@@ -106,47 +124,26 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 			return false, s.wait(ctx, w.id, "storage_unavailable")
 		}
 	}
-	used, err := s.scratchUsage()
-	if err != nil {
-		return false, err
-	}
-	stop := s.StopAt
-	if stop == 0 {
-		stop = s.SSDBytes
-	}
-	if stop > 0 && used >= stop {
-		s.watermark.Store(true)
-	}
-	if s.watermark.Load() {
-		resume := s.ResumeAt
-		if s.StopAt == 0 {
-			resume = stop - 1
-		}
-		if used > resume {
-			return false, s.wait(ctx, w.id, "ssd_watermark")
-		}
-		s.watermark.Store(false)
-	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
 	}
 	defer tx.Rollback()
 	var total, user int
-	var reserved, userReserved int64
-	if err := tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(owner_id=?),0),COALESCE(sum(reserved_bytes),0),COALESCE(sum(CASE WHEN owner_id=? THEN reserved_bytes END),0) FROM tasks WHERE state IN ('dispatching','running','reconciling','finalizing','cancel_requested')`, w.owner, w.owner).Scan(&total, &user, &reserved, &userReserved); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT count(*),COALESCE(sum(owner_id=?),0) FROM tasks WHERE state IN ('dispatching','running','reconciling','finalizing','cancel_requested')`, w.owner).Scan(&total, &user); err != nil {
 		return false, err
 	}
 	var maxUser int
-	var quota, persistentUsed, userUsed int64
+	var quota int64
 	var allowed []byte
-	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(p.max_running,?),p.downloaders_json,COALESCE(p.quota_bytes,?),COALESCE((SELECT sum(bytes) FROM files),0),COALESCE((SELECT sum(bytes) FROM files WHERE owner_id=u.id),0) FROM users u LEFT JOIN user_policies p ON p.user_id=u.id WHERE u.id=? AND u.disabled=0`, s.UserMaxRunning, s.QuotaBytes, w.owner).Scan(&maxUser, &allowed, &quota, &persistentUsed, &userUsed); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT COALESCE(p.max_running,?),p.downloaders_json,COALESCE(p.quota_bytes,?) FROM users u LEFT JOIN user_policies p ON p.user_id=u.id WHERE u.id=? AND u.disabled=0`, s.UserMaxRunning, s.QuotaBytes, w.owner).Scan(&maxUser, &allowed, &quota); err != nil {
 		return false, err
 	}
 	waiting := func(reason string) (bool, error) {
 		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET reason=? WHERE id=? AND state='queued'`, reason, w.id); err != nil {
 			return false, err
 		}
+		w.reason = reason
 		return false, tx.Commit()
 	}
 	if total >= s.MaxRunning {
@@ -155,16 +152,35 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	if user >= maxUser {
 		return waiting("user_concurrency")
 	}
+	used, err := s.measureStaging()
+	if err != nil {
+		return false, err
+	}
+	stop := s.StopAt
+	if stop == 0 {
+		stop = s.SSDBytes
+	}
+	if stop > 0 && used.total >= stop {
+		s.watermark.Store(true)
+	}
+	if s.watermark.Load() {
+		resume := s.ResumeAt
+		if s.StopAt == 0 {
+			resume = stop - 1
+		}
+		if used.total > resume {
+			return waiting("ssd_watermark")
+		}
+		s.watermark.Store(false)
+	}
 	// Initial reservation is small and can grow after the engine reports a known total.
 	initial := max(int64(1), min(int64(64<<20), s.SSDBytes/int64(s.MaxRunning), quota/int64(maxUser)))
-	if initial > quota-userUsed-userReserved {
-		return waiting("user_quota")
+	limits, err := s.storageHeadroom(ctx, tx, w.owner, w.attempt, used)
+	if err != nil {
+		return false, err
 	}
-	if initial > s.PersistentBytes-persistentUsed-reserved {
-		return waiting("persistent_budget")
-	}
-	if initial > s.SSDBytes-max(used, reserved) {
-		return waiting("ssd_budget")
+	if reason := limits.exceeded(initial); reason != "" {
+		return waiting(reason)
 	}
 	var permitted []string
 	if allowed != nil && json.Unmarshal(allowed, &permitted) != nil {
@@ -329,11 +345,29 @@ func (s Service) process(ctx context.Context, w work) error {
 	}
 	if w.state == "cancel_requested" {
 		status, err := adapter.Query(ctx, w.job)
-		if (errors.Is(err, downloaders.ErrJobMissing) && w.ack) || (err == nil && status.Phase == "cancelled") {
+		stoppedForBudget := budgetStop(w.reason)
+		terminalBudgetJob := stoppedForBudget && (status.Phase == "complete" && err == nil || status.Phase == "failed")
+		if (errors.Is(err, downloaders.ErrJobMissing) && (w.ack || stoppedForBudget)) || (err == nil && status.Phase == "cancelled") || terminalBudgetJob {
+			if s.StorageCheck != nil {
+				if err := s.StorageCheck(); err != nil {
+					return err
+				}
+			}
 			if err := s.cleanAttempt(w.backend, w.attempt); err != nil {
 				return s.recordDiagnostic(ctx, w, err)
 			}
-			_, err := s.DB.ExecContext(ctx, `UPDATE tasks SET state='cancelled',reserved_bytes=0,reason='',updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=? AND state='cancel_requested'`, time.Now().Unix(), w.id, w.attempt)
+			next := "cancelled"
+			var diagnostic []byte
+			if stoppedForBudget {
+				if err := s.cleanUnpublishedAttempt(w.attempt); err != nil {
+					return s.recordDiagnostic(ctx, w, err)
+				}
+				next = "failed"
+				if status.Phase == "failed" {
+					diagnostic = encodeDiagnostic(err, w.id)
+				}
+			}
+			_, err := s.DB.ExecContext(ctx, `UPDATE tasks SET state=?,reserved_bytes=0,error_json=COALESCE(?,error_json),updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=? AND state='cancel_requested'`, next, diagnostic, time.Now().Unix(), w.id, w.attempt)
 			return err
 		}
 		if err != nil {
@@ -377,7 +411,16 @@ func (s Service) observe(ctx context.Context, w work, o downloaders.Observation,
 		return err
 	}
 	defer tx.Rollback()
-	_, err = tx.ExecContext(ctx, `UPDATE tasks SET job_id=?,state=CASE WHEN state='cancel_requested' THEN state ELSE ? END,progress=?,finished_at=CASE WHEN ?='finalizing' THEN COALESCE(finished_at,?) ELSE finished_at END,reserved_bytes=CASE WHEN ? IN ('failed','cancelled') AND state<>'cancel_requested' THEN 0 ELSE max(reserved_bytes,?) END,error_json=?,updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=? AND state IN ('dispatching','running','reconciling','cancel_requested')`, o.JobID, next, o.Progress, next, time.Now().Unix(), next, observed, diagnostic, time.Now().Unix(), w.id, w.attempt)
+	if next != "failed" && next != "cancelled" {
+		accepted, err := s.allowReservationGrowth(ctx, tx, w, o.JobID, observed, o.Total <= 0 || w.backend == "xunlei")
+		if err != nil {
+			return err
+		}
+		if !accepted {
+			return tx.Commit()
+		}
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE tasks SET job_id=?,state=CASE WHEN state='cancel_requested' THEN state ELSE ? END,progress=?,finished_at=CASE WHEN ?='finalizing' THEN COALESCE(finished_at,?) ELSE finished_at END,reserved_bytes=CASE WHEN state='cancel_requested' THEN reserved_bytes WHEN ? IN ('failed','cancelled') THEN 0 ELSE reserved_bytes END,error_json=CASE WHEN state='cancel_requested' THEN error_json ELSE ? END,updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=? AND state IN ('dispatching','running','reconciling','cancel_requested')`, o.JobID, next, o.Progress, next, time.Now().Unix(), next, diagnostic, time.Now().Unix(), w.id, w.attempt)
 	if err != nil {
 		return err
 	}
@@ -424,6 +467,10 @@ func encodeDiagnostic(err error, id string) []byte {
 	var p *httpapi.Problem
 	if !errors.As(err, &p) {
 		p = httpapi.NewProblem(502, "backend_unconfirmed", "Backend status is not confirmed")
+		var errno syscall.Errno
+		if errors.As(err, &errno) {
+			p.Source, p.Code, p.RawMessage = "filesystem", uint64(errno), errno.Error()
+		}
 	}
 	copy := *p
 	copy.TaskID = id

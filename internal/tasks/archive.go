@@ -156,8 +156,17 @@ func (s Service) registerArchives(mux *http.ServeMux) {
 }
 
 func (s Service) archiveTick(ctx context.Context) error {
+	var stale string
+	err := s.DB.QueryRowContext(ctx, `SELECT id FROM archives WHERE reserved_bytes>0 AND state IN ('ready','failed','cancelled') ORDER BY created_at,id LIMIT 1`).Scan(&stale)
+	if err == nil {
+		if err := s.releaseArchiveStorage(ctx, stale); err != nil {
+			return err
+		}
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return err
+	}
 	var id, owner string
-	err := s.DB.QueryRowContext(ctx, `UPDATE archives SET state='running' WHERE id=(SELECT id FROM archives WHERE state IN ('queued','running') ORDER BY created_at,id LIMIT 1) RETURNING id,owner_id`).Scan(&id, &owner)
+	err = s.DB.QueryRowContext(ctx, `UPDATE archives SET state='running' WHERE id=(SELECT id FROM archives WHERE state IN ('queued','running') ORDER BY created_at,id LIMIT 1) RETURNING id,owner_id`).Scan(&id, &owner)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -235,14 +244,16 @@ func (s Service) buildArchive(ctx context.Context, id, owner string) error {
 	if err != nil {
 		return err
 	}
-	var used, userUsed, userBudget int64
-	if err := s.DB.QueryRowContext(ctx, `SELECT COALESCE(sum(bytes),0),COALESCE(sum(CASE WHEN owner_id=? THEN bytes ELSE 0 END),0),COALESCE((SELECT quota_bytes FROM user_policies WHERE user_id=?),?) FROM files`, owner, owner, s.QuotaBytes).Scan(&used, &userUsed, &userBudget); err != nil {
+	if s.StorageCheck != nil {
+		if err := s.StorageCheck(); err != nil {
+			return err
+		}
+	}
+	limit, err := s.reserveArchiveStorage(ctx, id, owner, items)
+	if err != nil || limit == 0 {
 		return err
 	}
-	limit := min(s.SSDBytes, s.PersistentBytes-used, userBudget-userUsed)
-	if limit <= 0 {
-		return httpapi.NewProblem(409, "storage_quota", "Archive storage quota exhausted")
-	}
+	defer func() { _ = s.releaseArchiveStorage(context.WithoutCancel(ctx), id) }()
 	disk, err := os.OpenRoot(s.Persistent)
 	if err != nil {
 		return err
@@ -257,7 +268,6 @@ func (s Service) buildArchive(ctx context.Context, id, owner string) error {
 	if err := scratch.MkdirAll(folder, 0700); err != nil {
 		return err
 	}
-	defer scratch.RemoveAll(folder)
 	name := "archive-" + id[:8] + ".zip"
 	rel := filepath.Join(folder, name)
 	out, err := scratch.OpenFile(rel, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)

@@ -59,7 +59,12 @@ func isPublic(ip netip.Addr) bool {
 }
 
 func (s Service) scratchUsage() (int64, error) {
-	var total int64
+	used, err := s.measureStaging()
+	return used.total, err
+}
+
+func (s Service) measureStaging() (stagingUsage, error) {
+	used := stagingUsage{byFolder: make(map[string]int64)}
 	roots := []string{s.SSD}
 	for _, e := range s.Engines {
 		if e.Adapter != nil && e.LocalRoot != "" {
@@ -70,11 +75,11 @@ func (s Service) scratchUsage() (int64, error) {
 	for _, configured := range roots {
 		root, err := filepath.EvalSymlinks(configured)
 		if err != nil {
-			return 0, err
+			return used, err
 		}
 		root, err = filepath.Abs(root)
 		if err != nil {
-			return 0, err
+			return used, err
 		}
 		resolved = append(resolved, root)
 	}
@@ -107,12 +112,52 @@ func (s Service) scratchUsage() (int64, error) {
 				if err != nil {
 					return err
 				}
-				total += info.Size()
+				used.total += info.Size()
+				for dir := filepath.Dir(path); dir != root; dir = filepath.Dir(dir) {
+					name := filepath.Base(dir)
+					if opaqueID.MatchString(strings.TrimPrefix(name, "zip-")) {
+						used.byFolder[name] += info.Size()
+						break
+					}
+				}
 			}
 			return nil
 		}); err != nil {
-			return 0, err
+			return used, err
 		}
 	}
-	return total, nil
+	return used, nil
+}
+
+// Read the private folder when the backend provides no reliable byte counter.
+func (s Service) attemptStagingUsage(backend, attempt string) (int64, error) {
+	if !opaqueID.MatchString(attempt) {
+		return 0, errors.New("invalid attempt ID")
+	}
+	root, err := os.OpenRoot(s.scratch(backend))
+	if err != nil {
+		return 0, err
+	}
+	defer root.Close()
+	var used int64
+	err = fs.WalkDir(root.FS(), attempt, func(_ string, entry fs.DirEntry, err error) error {
+		if errors.Is(err, os.ErrNotExist) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if entry.Type().IsRegular() {
+			info, err := entry.Info()
+			if errors.Is(err, os.ErrNotExist) {
+				return nil
+			}
+			if err != nil {
+				return err
+			}
+			used += info.Size()
+		}
+		return nil
+	})
+	return used, err
 }

@@ -1,6 +1,6 @@
 # FetchLane 首版验收说明
 
-> 最近核对 2026-12-12 · 计划口径，尚未执行
+> 最近核对 2026-12-12 · 按候选分阶段验收 · [候选验收清单](plan/first-release/candidate-acceptance.md)
 
 按 [首版需求](requirements.md) 与 [执行计划的 E01–E18](plan/2026-12-12-02-first-release-delivery.md) 验收。可执行命令、夹具、逐个用例的步骤和证据要求见 [测试运行手册](plan/first-release/verification.md)。现场记录提交与运行版本、用例编号、证据位置和结论。部署参数与实测证据存入 [私有运维登记](operations/deployment.md)。[应用默认值](../config/defaults.json) 用于验证配置初值，现场覆盖值以运维登记为准。
 

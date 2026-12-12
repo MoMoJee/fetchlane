@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"github.com/MoMoJee/fetchlane/internal/downloaders/aria2"
 	"io"
@@ -406,6 +407,12 @@ func TestE09ColdStartAndRecordedRate(t *testing.T) {
 	}
 }
 
+type brokenDownloadWriter struct{ http.ResponseWriter }
+
+func (brokenDownloadWriter) Write([]byte) (int, error) {
+	return 0, errors.New("test receiver disconnected")
+}
+
 func TestE12ZipExpiryRefreshAndReadProtection(t *testing.T) {
 	s, _, mux := setup(t)
 	user, c, _ := login(t, s, mux, "alice", "user")
@@ -431,6 +438,13 @@ func TestE12ZipExpiryRefreshAndReadProtection(t *testing.T) {
 	}
 	if r := request(mux, "GET", route, "", c, map[string]string{"Range": "bytes=999-1000"}); r.Code != 416 {
 		t.Fatal(r.Code)
+	}
+	brokenRequest := httptest.NewRequest(http.MethodGet, "http://fetchlane.test"+route, nil)
+	brokenRequest.AddCookie(c)
+	brokenResponse := httptest.NewRecorder()
+	mux.ServeHTTP(brokenDownloadWriter{brokenResponse}, brokenRequest)
+	if brokenResponse.Code != 200 {
+		t.Fatalf("interrupted transfer did not reach the response body: %d", brokenResponse.Code)
 	}
 	old, err := s.file(ctx, user.ID, "file")
 	if err != nil || old.accessed != past {

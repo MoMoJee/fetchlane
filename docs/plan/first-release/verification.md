@@ -1,6 +1,6 @@
 # 首版测试运行与签收手册
 
-> 2026-12-12 · 待应用实现，以下为测试入口和验收约定 · [执行手册索引](index.md)
+> 2026-12-12 · 测试入口和验收约定 · [候选进度](candidate-acceptance.md) · [执行手册索引](index.md)
 
 ## 可复跑测试入口
 
@@ -17,7 +17,7 @@ npm --prefix web run build
 go vet ./...
 go test ./... -count=1
 go test -tags=integration ./... -count=1
-go test -tags=integration ./... -run 'TestE(05|06|09|10|11|17)' -count=1
+go test -tags=integration ./... -run 'TestE08E09|TestE(05|06|09|10|11|12|17)' -count=1
 npm --prefix web run browser:install
 npm --prefix web run test:e2e
 npm --prefix web run test:e2e -- --grep 'E03|E05|E06|E12|E17'
@@ -60,7 +60,7 @@ npm --prefix web run test:e2e -- --grep 'E03|E05|E06|E12|E17'
 1. CI 在目标同构环境执行 Web 构建及 Go 测试，产出版本二进制和 SHA-256。验收负责人检查构建标识、OpenAPI、迁移说明、锁文件、运行命令、已知能力及现场证据链接。运维协调者核对报送版本与实际启动版本。
 2. 在候选环境按 `fetchlane version`、`fetchlane config check --config <配置文件>`、`fetchlane migrate status --config <配置文件>` 检查，再由运维按已批准窗口执行 `fetchlane migrate apply --config <配置文件>` 和启动。用 `curl -fsS "$BASE_URL/healthz"`、`curl -fsS "$BASE_URL/readyz"` 检查业务入口，跑浏览器登录、提交、Range 与队列对账。运维执行容器、主机、账号和卷侧操作。完整命令参数由 F18 冻结并写入实际交付。
 3. 停止新派发并记录在途作业。采用 SQLite 一致性备份与文件清单同点记录的方式生成备份，保留迁移前版本和校验值。在独立目录执行 `backup verify` 和 `backup restore`，验证后才对回滚目标切换。回滚前确认数据库迁移向后兼容；否则从可校验的迁移前备份恢复，再核对业务写入边界和作业对账。已对外确认的数据必须经过 E16 的完整性复验。
-4. 每个用例填下方记录，发布前核对 E01–E18 必测项全部通过。任何构建或迁移变更后重做受影响的用例；发生跨账号错交、元数据/成品丢失、悬挂重复作业、清理误删除或真实后端门槛不达标时，保持候选待修。现场证据遵循 [发布分工](../../operations/deployment.md) 和 [首版验收说明](../../acceptance.md)。
+4. 每个用例填下方记录，发布前核对 E01–E18 必测项全部通过。首次入口仅按已批准例外延后 E18 真实授权，百度不可用提示与禁派发仍须当场验证。任何构建或迁移变更后重做受影响的用例；发生跨账号错交、元数据/成品丢失、悬挂重复作业、清理误删除或真实后端门槛不达标时，保持候选待修。现场证据遵循 [发布分工](../../operations/deployment.md) 和 [首版验收说明](../../acceptance.md)。
 
 ```text
 任务 ID / 用例 / 对应 F 编号

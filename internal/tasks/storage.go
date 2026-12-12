@@ -46,6 +46,21 @@ func (s Service) cleanAttempt(backend, attempt string) error {
 	return root.RemoveAll(attempt)
 }
 
+// A previous process may have stopped after renaming an output but before publishing its row.
+func (s Service) cleanUnpublishedAttempt(attempt string) error {
+	if !opaqueID.MatchString(attempt) {
+		return errors.New("invalid attempt ID")
+	}
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	root, err := os.OpenRoot(s.Persistent)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.RemoveAll(attempt)
+}
+
 func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Output) error {
 	if !opaqueID.MatchString(w.attempt) || len(outputs) == 0 {
 		return errors.New("invalid output reference")
@@ -65,13 +80,7 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 	if err := target.MkdirAll(w.attempt, 0700); err != nil {
 		return err
 	}
-	var total, used, userUsed int64
-	if err := s.DB.QueryRowContext(ctx, `SELECT COALESCE(sum(bytes),0),COALESCE(sum(CASE WHEN owner_id=? THEN bytes ELSE 0 END),0) FROM files`, w.owner).Scan(&used, &userUsed); err != nil {
-		return err
-	}
-	if err := s.DB.QueryRowContext(ctx, `SELECT COALESCE((SELECT quota_bytes FROM user_policies WHERE user_id=?),?)`, w.owner, s.QuotaBytes).Scan(&s.QuotaBytes); err != nil {
-		return err
-	}
+	var total int64
 	seen := map[string]bool{}
 	type readyFile struct {
 		name, rel, digest string
@@ -95,11 +104,20 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 		if !info.Mode().IsRegular() || (out.Size > 0 && info.Size() != out.Size) {
 			return errors.New("output is incomplete or unsupported")
 		}
-		if info.Size() > s.QuotaBytes-userUsed-total || info.Size() > s.PersistentBytes-used-total {
-			return s.recordDiagnostic(ctx, w, httpapi.NewProblem(409, "storage_quota", "File waits for persistent storage budget"))
-		}
 		total += info.Size()
 		ready = append(ready, readyFile{name: name, rel: rel, size: info.Size()})
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	accepted, err := s.allowReservationGrowth(ctx, tx, w, w.job, total, false)
+	if err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil || !accepted {
+		return err
 	}
 	for i := range ready {
 		if err := ctx.Err(); err != nil {
@@ -112,7 +130,7 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 		}
 		f.digest = digest
 	}
-	tx, err := s.DB.BeginTx(ctx, nil)
+	tx, err = s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
 	}

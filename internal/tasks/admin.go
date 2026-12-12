@@ -54,7 +54,7 @@ func (s Service) registerAdmin(mux *http.ServeMux) {
 		if err := s.DB.QueryRowContext(ctx, `SELECT COALESCE(sum(bytes),0) FROM files`).Scan(&used); err != nil {
 			return err
 		}
-		if err := s.DB.QueryRowContext(ctx, `SELECT COALESCE(sum(reserved_bytes),0) FROM tasks`).Scan(&reserved); err != nil {
+		if err := s.DB.QueryRowContext(ctx, `SELECT (SELECT COALESCE(sum(reserved_bytes),0) FROM tasks)+(SELECT COALESCE(sum(reserved_bytes),0) FROM archives)`).Scan(&reserved); err != nil {
 			return err
 		}
 		scratch, scratchErr := s.scratchUsage()
