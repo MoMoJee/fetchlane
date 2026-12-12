@@ -9,7 +9,7 @@
 | 后端 | Go 1.27.5，`net/http`、`encoding/json`、`log/slog` | `go.mod` 的 `go` 与 `toolchain`，CI 同版本，`go.sum` 入库。应用启动、API、管理 CLI 与工作进程由同一可执行文件提供。 |
 | 数据库 | SQLite，`database/sql` + `modernc.org/sqlite` 纯 Go 驱动，SQL 迁移 | 锁驱动版本与内置 SQLite 版本。使用本地持久卷、WAL、`synchronous=FULL`、每连接启用外键及有限忙等待。短事务、单写队列，外部网络和文件传输在事务外。 |
 | 前端 | React 19、TypeScript 5.9 strict、Vite 8、Node.js 24.24.0 LTS、npm 11 | Node 版本写入版本文件和 CI，npm 精确版本写入 `packageManager` 并检查。前端运行和构建依赖使用精确版本及 `package-lock.json`。 |
-| 前端路由、数据与样式 | React Router 7、TanStack Query 5、CSS Modules 与 CSS 变量 | 按页面路由拆分；服务端状态集中由 Query 管理，共用 API 请求层。样式实现桌面与窄屏。表单用 React 与 HTML 原生能力，发布首版中文界面。 |
+| 前端路由、数据与样式 | React Router 7、TanStack Query 5、项目样式表与 CSS 变量 | 按页面路由拆分；服务端状态集中由 Query 管理，共用 API 请求层。样式实现桌面与窄屏。表单用 React 与 HTML 原生能力，发布首版中文界面。 |
 | 接口 | OpenAPI 3.0.3，`openapi-typescript` v7 生成前端类型，`fetch` 实现请求 | `api/openapi.yaml` 为 Web、外部 API 和测试共用契约。`lossless-json` 保留原始数值错误码的字面精度。生成文件入库且由 CI 检查重生成差异。 |
 | 身份 | OIDC Authorization Code + PKCE，`coreos/go-oidc/v3` 与 `golang.org/x/oauth2`；本地口令用 Argon2id | Go 端处理回调、会话与授权。OIDC 平台参数由运维注入，浏览器使用同源 HttpOnly 会话；程序调用以既有用户的 API Token 认证。 |
 | 测试 | Go `testing`、`httptest`、Vitest 4、React Testing Library、MSW 2、Playwright Test | Go 集成使用实际 SQLite、临时卷与受控下载源。前端用 MSW 复现 API 边界，Playwright 联合测试走实编译 UI、Go 和测试下载器。 |
