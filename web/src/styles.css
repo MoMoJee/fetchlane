@@ -9,3 +9,24 @@ main { padding: clamp(1rem, 5vw, 4rem); }
 .panel { width: min(100%, 34rem); margin: 0 auto; padding: clamp(1.25rem, 4vw, 2.4rem); border: 1px solid #dce2ec; border-radius: 1rem; background: #fff; }
 h1 { margin-top: 0; }
 :focus-visible { outline: 3px solid #234cb5; outline-offset: 3px; }
+form { display: grid; gap: .9rem; }
+label { display: grid; gap: .35rem; }
+input, button, select { font: inherit; }
+input { width: 100%; padding: .65rem; border: 1px solid #94a0b5; border-radius: .4rem; }
+button, .button { display: inline-block; padding: .65rem 1rem; border: 1px solid #234cb5; border-radius: .4rem; background: #234cb5; color: #fff; cursor: pointer; text-decoration: none; }
+button:disabled { opacity: .6; cursor: default; }
+.company { margin-bottom: 1rem; }
+[role="alert"] { color: #8d2033; overflow-wrap: anywhere; }
+select { width: 100%; padding: .65rem; border: 1px solid #94a0b5; border-radius: .4rem; background: #fff; }
+.workspace { max-width: 74rem; margin: auto; }
+.workspace nav { display: flex; gap: 1rem; margin-bottom: 1rem; flex-wrap: wrap; }
+.panel.wide { width: 100%; }
+.account { display: flex; align-items: center; justify-content: end; gap: .6rem; margin-bottom: 1rem; }
+input[type="checkbox"] { width: auto; }
+li { margin-block: .55rem; }
+pre { overflow: auto; }
+
+.metrics { display: grid; grid-template-columns: repeat(auto-fit,minmax(14rem,1fr)); gap: 1rem; }
+.metrics section { padding: 1rem; border: 1px solid #dce2ec; border-radius: .6rem; }
+dt { font-weight: 600; }
+dd { margin: .15rem 0 .5rem; overflow-wrap: anywhere; }

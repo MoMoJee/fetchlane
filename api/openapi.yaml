@@ -39,6 +39,57 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Build'
+  /api/v1/auth/options:
+    get:
+      operationId: authOptions
+      responses:
+        '200':
+          description: Enabled login methods
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [oidc, local]
+                properties:
+                  oidc: { type: boolean }
+                  local: { type: boolean }
+  /api/v1/session:
+    get:
+      operationId: session
+      responses:
+        '200':
+          description: Session
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '401': { description: Sign-in required }
+    delete:
+      operationId: logout
+      parameters:
+        - { in: header, name: X-CSRF-Token, required: true, schema: { type: string } }
+      responses:
+        '204': { description: Session ended }
+  /api/v1/session/local:
+    post:
+      operationId: localLogin
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [username, password]
+              properties:
+                username: { type: string }
+                password: { type: string, format: password }
+      responses:
+        '200':
+          description: Established session
+          content:
+            application/json:
+              schema: { $ref: '#/components/schemas/Session' }
+        '401': { description: Sign-in denied }
+        '429': { description: Too many attempts }
 components:
   schemas:
     Probe:
@@ -56,3 +107,31 @@ components:
           type: string
         commit:
           type: string
+    Session:
+      type: object
+      required: [user, csrf, oidc]
+      properties:
+        user: { $ref: '#/components/schemas/User' }
+        csrf: { type: string }
+        oidc: { type: boolean }
+    User:
+      type: object
+      required: [id, display_name, role]
+      properties:
+        id: { type: string }
+        display_name: { type: string }
+        role: { type: string, enum: [user, admin] }
+    Problem:
+      type: object
+      required: [code, source, retryable]
+      properties:
+        code:
+          oneOf: [{ type: string }, { type: integer, format: int64 }]
+        errno:
+          oneOf: [{ type: string }, { type: integer, format: int64 }]
+        raw_message: { type: string }
+        source: { type: string }
+        http_status: { type: integer }
+        task_id: { type: string }
+        request_id: { type: string }
+        retryable: { type: boolean }

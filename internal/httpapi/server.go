@@ -38,7 +38,7 @@ func (s Server) Handler() http.Handler {
 		s.Register(mux)
 	}
 	notFound := func(w http.ResponseWriter, r *http.Request) {
-		WriteJSON(w, http.StatusNotFound, map[string]string{"code": "route_not_found", "source": "fetchlane", "raw_message": "Route not found"})
+		WriteError(w, NewProblem(http.StatusNotFound, "route_not_found", "Route not found"))
 	}
 	for _, prefix := range []string{"/api", "/api/", "/auth", "/auth/"} {
 		mux.HandleFunc(prefix, notFound)
@@ -60,6 +60,7 @@ func (s Server) Handler() http.Handler {
 		http.ServeFileFS(w, r, s.Assets, "index.html")
 	})
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("X-Request-ID", RequestID())
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "same-origin")
 		mux.ServeHTTP(w, r)

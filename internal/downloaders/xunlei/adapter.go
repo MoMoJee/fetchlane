@@ -1,0 +1,225 @@
+package xunlei
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"math"
+	"path"
+	"strconv"
+	"strings"
+
+	"github.com/MoMoJee/fetchlane/internal/downloaders"
+	"github.com/MoMoJee/fetchlane/internal/httpapi"
+)
+
+type Adapter struct {
+	Client     *Client
+	RemoteRoot string
+}
+
+func (a Adapter) folder(ctx context.Context, name string, create bool) (NativeFile, error) {
+	roots, err := a.Client.Files(ctx, "", "drive#folder")
+	if err != nil {
+		return NativeFile{}, err
+	}
+	for _, root := range roots {
+		if root.ID == "" || path.Clean(root.Params.RealPath) != path.Clean(a.RemoteRoot) {
+			continue
+		}
+		children, err := a.Client.Files(ctx, root.ID, "drive#folder")
+		if err != nil {
+			return NativeFile{}, err
+		}
+		var match NativeFile
+		for _, child := range children {
+			if child.Name != name || path.Clean(child.Params.RealPath) != path.Join(a.RemoteRoot, name) {
+				continue
+			}
+			if match.ID != "" {
+				return NativeFile{}, httpapi.NewProblem(502, "xunlei_ambiguous_folder", "Multiple matching attempt folders")
+			}
+			match = child
+		}
+		if match.ID != "" {
+			return match, nil
+		}
+		if create {
+			return a.Client.CreateFolder(ctx, root.ID, name)
+		}
+		return NativeFile{}, downloaders.ErrJobMissing
+	}
+	return NativeFile{}, httpapi.NewProblem(502, "xunlei_output_root", "Configured output root was not found")
+}
+
+func (a Adapter) Submit(ctx context.Context, attempt downloaders.Attempt) (downloaders.Observation, error) {
+	raw, err := a.Client.Resolve(ctx, attempt.Source.URL)
+	if err != nil {
+		return downloaders.Observation{}, err
+	}
+	resource, err := readResource(raw)
+	if err != nil {
+		return downloaders.Observation{}, err
+	}
+	folder, err := a.folder(ctx, attempt.Folder, true)
+	if err != nil {
+		return downloaders.Observation{}, err
+	}
+	native, err := a.Client.SubmitURL(ctx, folder.ID, attempt.Source.URL, resource)
+	if err != nil {
+		return downloaders.Observation{}, err
+	}
+	return observation(native), nil
+}
+
+func readResource(raw []byte) (Resource, error) {
+	var reply struct {
+		Resources []Resource `json:"resources"`
+		Items     []Resource `json:"items"`
+		Files     []Resource `json:"files"`
+	}
+	if json.Unmarshal(raw, &reply) == nil {
+		for _, list := range [][]Resource{reply.Resources, reply.Items, reply.Files} {
+			if len(list) == 1 {
+				r := list[0]
+				if r.FileName == "" {
+					r.FileName = r.Name
+				}
+				if r.Name == "" {
+					r.Name = r.FileName
+				}
+				if r.Name == "" || r.FileName == "" {
+					break
+				}
+				if len(r.FileSize) == 0 {
+					r.FileSize = json.RawMessage(`"0"`)
+				}
+				if len(r.TotalFileCount) == 0 {
+					r.TotalFileCount = json.RawMessage(`1`)
+				}
+				if len(r.SubFileIndex) == 0 {
+					r.SubFileIndex = json.RawMessage(`0`)
+				}
+				return r, nil
+			}
+		}
+	}
+	return Resource{}, httpapi.NewProblem(502, "xunlei_resource_shape", "Xunlei did not resolve a single supported file")
+}
+
+func observation(task Task) downloaders.Observation {
+	o := downloaders.Observation{JobID: task.ID, Phase: "unknown", Total: int64(task.Size)}
+	switch task.Phase {
+	case "PHASE_TYPE_PENDING", "PHASE_TYPE_RUNNING", "PHASE_TYPE_DOWNLOADING":
+		o.Phase = "running"
+	case "PHASE_TYPE_COMPLETE", "PHASE_TYPE_COMPLETED":
+		o.Phase = "complete"
+	case "PHASE_TYPE_ERROR", "PHASE_TYPE_FAILED":
+		o.Phase = "failed"
+	case "PHASE_TYPE_DELETED", "PHASE_TYPE_CANCELLED":
+		o.Phase = "cancelled"
+	}
+	text := strings.Trim(string(task.Progress), `"%`)
+	if progress, err := strconv.ParseFloat(text, 64); err == nil && !math.IsNaN(progress) && progress >= 0 && progress <= 100 {
+		o.Progress = progress
+	}
+	if o.Phase == "complete" {
+		o.Progress = 100
+	}
+	return o
+}
+
+func (a Adapter) Query(ctx context.Context, id string) (downloaders.Observation, error) {
+	native, err := a.Client.TaskByID(ctx, id)
+	if err != nil {
+		return downloaders.Observation{}, err
+	}
+	o := observation(native)
+	if o.Phase == "failed" {
+		var code json.RawMessage
+		if len(native.Params["error_code"]) > 0 {
+			code = native.Params["error_code"]
+		}
+		var message string
+		for _, field := range []string{"error_description", "error_message", "message"} {
+			if json.Unmarshal(native.Params[field], &message) == nil && message != "" {
+				break
+			}
+		}
+		if code != nil {
+			return o, &httpapi.Problem{Status: 502, Code: code, Source: "xunlei", RawMessage: message}
+		}
+	}
+	return o, nil
+}
+
+func (a Adapter) Cancel(ctx context.Context, id string) error { return a.Client.RequestCancel(ctx, id) }
+
+func (a Adapter) Reconcile(ctx context.Context, attempt downloaders.Attempt) (downloaders.Observation, error) {
+	folder, err := a.folder(ctx, attempt.Folder, false)
+	if err != nil {
+		return downloaders.Observation{}, err
+	}
+	tasks, err := a.Client.Tasks(ctx)
+	if err != nil {
+		return downloaders.Observation{}, err
+	}
+	jobs := map[string]Task{}
+	for _, task := range tasks {
+		var parent string
+		_ = json.Unmarshal(task.Params["parent_folder_id"], &parent)
+		if parent == folder.ID && task.ID != "" {
+			jobs[task.ID] = task
+		}
+	}
+	entries, err := a.Client.Files(ctx, folder.ID, "")
+	if err != nil {
+		return downloaders.Observation{}, err
+	}
+	for _, entry := range entries {
+		id := entry.Params.TaskID
+		if id == "" || jobs[id].ID == id {
+			continue
+		}
+		task, err := a.Client.TaskByID(ctx, id)
+		if err == nil {
+			jobs[id] = task
+		} else if !errors.Is(err, downloaders.ErrJobMissing) {
+			return downloaders.Observation{}, err
+		}
+	}
+	if len(jobs) > 1 {
+		return downloaders.Observation{}, httpapi.NewProblem(502, "xunlei_ambiguous_job", "Attempt directory is associated with multiple jobs")
+	}
+	for _, found := range jobs {
+		return observation(found), nil
+	}
+	return downloaders.Observation{}, downloaders.ErrJobMissing
+}
+
+func (a Adapter) Outputs(ctx context.Context, attempt downloaders.Attempt, id string) ([]downloaders.Output, error) {
+	folder, err := a.folder(ctx, attempt.Folder, false)
+	if err != nil {
+		return nil, err
+	}
+	entries, err := a.Client.Files(ctx, folder.ID, "")
+	if err != nil {
+		return nil, err
+	}
+	var outputs []downloaders.Output
+	prefix := path.Join(a.RemoteRoot, attempt.Folder) + "/"
+	for _, e := range entries {
+		if e.Params.TaskID != id {
+			continue
+		}
+		name, ok := strings.CutPrefix(path.Clean(e.Params.RealPath), prefix)
+		if !ok || name == "" || strings.ContainsAny(name, "/\\") {
+			return nil, httpapi.NewProblem(502, "xunlei_output_boundary", "Output is outside the attempt folder")
+		}
+		outputs = append(outputs, downloaders.Output{RelativePath: path.Join(attempt.Folder, name), Size: int64(e.Size)})
+	}
+	if len(outputs) == 0 {
+		return nil, httpapi.NewProblem(502, "xunlei_output_missing", "No output identified for the completed task")
+	}
+	return outputs, nil
+}

@@ -1,7 +1,33 @@
+import { parse } from 'lossless-json';
 import type { components } from './generated';
 
-export async function readBuild(signal?: AbortSignal): Promise<components['schemas']['Build']> {
-  const response = await fetch('/api/v1/version', { signal, headers: { Accept: 'application/json' } });
-  if (!response.ok) throw new Error(`HTTP ${response.status}`);
-  return response.json() as Promise<components['schemas']['Build']>;
+export type Session = components['schemas']['Session'];
+export type Issue = { code?: unknown; errno?: unknown; http_status?: unknown; raw_message?: string; source?: string };
+
+export class ApiError extends Error {
+  constructor(readonly status: number, readonly issue: Issue) {
+    super(issue.raw_message || `HTTP ${status}`);
+  }
+}
+
+export async function api<T>(path: string, options: RequestInit = {}): Promise<T> {
+  const headers = new Headers(options.headers);
+  headers.set('Accept', 'application/json');
+  if (options.body) headers.set('Content-Type', 'application/json');
+  const response = await fetch(path, { ...options, headers, credentials: 'same-origin' });
+  if (!response.ok) {
+    const raw = await response.text();
+    let issue: Issue = {};
+    try {
+      const parsed = parse(raw);
+      if (parsed && typeof parsed === 'object') issue = parsed as Issue;
+    } catch { /* Non-JSON transport errors retain the HTTP status. */ }
+    throw new ApiError(response.status, issue);
+  }
+  if (response.status === 204) return undefined as T;
+  return response.json() as Promise<T>;
+}
+
+export function readBuild(signal?: AbortSignal) {
+  return api<components['schemas']['Build']>('/api/v1/version', {signal});
 }

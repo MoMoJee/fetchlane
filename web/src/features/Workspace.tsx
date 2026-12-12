@@ -1,0 +1,174 @@
+import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useRef, useState, type FormEvent } from 'react';
+import { Link, useLocation, useNavigate } from 'react-router';
+import { api, type Session } from '../api/client';
+import { ErrorMessage } from '../app/App';
+
+type Engine = { id: string; available: boolean; slots: number; source_kinds: string[] };
+type Task = { id: string; status: string; progress: number; created_at: string; downloader_id?: string; error?: { code?: unknown; raw_message?: string; http_status?: unknown; errno?: unknown } };
+type FileItem = { id: string; task_id: string; name: string; bytes: string; sha256: string };
+const stateNames: Record<string,string> = { queued:'排队',dispatching:'派发中',running:'下载中',reconciling:'待对账',finalizing:'移交中',ready:'已完成',failed:'失败',cancel_requested:'取消中',cancelled:'已取消' };
+const sourceNames: Record<string,string> = { url:'URL',baidu_path:'百度网盘路径',baidu_file_id:'百度网盘文件 ID',baidu_share:'百度分享链接' };
+const engineNames: Record<string,string> = { xunlei:'迅雷',baidu:'百度网盘',aria2:'aria2',fixture:'测试下载器' };
+
+export function Workspace({session}: {session:Session}) {
+ const {pathname}=useLocation();
+ return <div className="workspace"><nav aria-label="工作区">
+   <Link to="/tasks">任务</Link><Link to="/files">成品</Link><Link to="/archives">归档</Link>
+   {session.user.role==='admin' && <Link to="/admin">管理</Link>}
+ </nav>
+ {pathname==='/tasks/new' ? <NewTask session={session}/> : pathname.startsWith('/tasks/') ? <TaskDetail session={session} id={pathname.slice(7)}/> : pathname==='/files' ? <Files session={session}/> : pathname.startsWith('/archives') ? <Archives session={session}/> : pathname.startsWith('/admin') ? <Admin session={session}/> : <TaskList/>}
+ </div>;
+}
+
+function NewTask({session}: {session:Session}) {
+ const navigate=useNavigate();
+ const capabilities=useQuery({queryKey:['downloaders'],queryFn:({signal})=>api<{items:Engine[]}>('/api/v1/downloaders',{signal})});
+ const [kind,setKind]=useState('url');
+ const [engine,setEngine]=useState('');
+ const [pending,setPending]=useState(false);
+ const [error,setError]=useState<unknown>();
+ const previous=useRef({encoded:'',key:''});
+ const engines=capabilities.data?.items??[];
+ const active=engines.filter(item=>item.available && item.source_kinds.includes(kind));
+ async function submit(event:FormEvent<HTMLFormElement>) {
+  event.preventDefault();
+  if (pending) return;
+  const values=new FormData(event.currentTarget);
+  const value=values.get('source');
+  const extraction=values.get('code');
+  const field=kind==='baidu_path'?'path':kind==='baidu_file_id'?'file_id':'url';
+  const encoded=JSON.stringify({source:{kind,[field]:value,...(kind==='baidu_share'&&extraction?{extraction_code:extraction}:{})},selection:engine?{mode:'manual',downloader_id:engine}:{mode:'smart'}});
+  if(previous.current.encoded!==encoded) previous.current={encoded,key:crypto.randomUUID()};
+  setPending(true);setError(undefined);
+  try {const task=await api<Task>('/api/v1/tasks',{method:'POST',headers:{'X-CSRF-Token':session.csrf,'Idempotency-Key':previous.current.key},body:encoded});navigate(`/tasks/${task.id}`);}
+  catch(problem){setError(problem);}
+  finally{setPending(false);}
+ }
+ return <section className="panel"><h1>提交下载</h1>
+ <ul aria-label="下载器状态">{engines.map(item=><li key={item.id}>{engineNames[item.id]??item.id} · {item.available?'可用':'暂不可用'}</li>)}</ul>
+ {capabilities.isError&&<ErrorMessage error={capabilities.error}/>}
+ <form onSubmit={submit}>
+ <label>来源类型<select value={kind} onChange={e=>{setKind(e.target.value);setEngine('')}}>{Object.entries(sourceNames).map(([id,label])=><option key={id} value={id}>{label}</option>)}</select></label>
+ <label>{sourceNames[kind]}<input name="source" required autoComplete="off"/></label>
+ {kind==='baidu_share'&&<label>提取码<input name="code" autoComplete="off"/></label>}
+ <label>下载器<select value={engine} onChange={e=>setEngine(e.target.value)}><option value="">智能选择</option>{active.map(item=><option value={item.id} key={item.id}>{engineNames[item.id]??item.id}</option>)}</select></label>
+ {!capabilities.isPending && active.length===0 && <p>此类来源暂无可用下载器。</p>}
+ <button disabled={pending||active.length===0}>提交</button>
+ </form>{error!=null&&<ErrorMessage error={error}/>}</section>;
+}
+
+function TaskList(){
+ const [cursor,setCursor]=useState('');
+ const [status,setStatus]=useState('');
+ const query=useQuery({queryKey:['tasks',cursor,status],queryFn:({signal})=>api<{items:Task[];next_cursor:string}>(`/api/v1/tasks?${new URLSearchParams({cursor,status})}`,{signal}),refetchInterval:5000});
+ return <section className="panel wide"><h1>下载任务</h1><Link className="button" to="/tasks/new">提交下载</Link>
+ <label>状态<select value={status} onChange={e=>{setStatus(e.target.value);setCursor('')}}><option value="">全部</option>{Object.entries(stateNames).map(([id,label])=><option key={id} value={id}>{label}</option>)}</select></label>
+ {query.isPending&&<p>正在读取任务…</p>}{query.isError&&<ErrorMessage error={query.error}/>}
+ {query.data?.items.length===0&&<p>暂无任务。</p>}
+ <ul>{query.data?.items.map(t=><li key={t.id}><Link to={`/tasks/${t.id}`}>{t.id.slice(0,8)}</Link> · {stateNames[t.status]??t.status} · {t.progress}% · {new Date(t.created_at).toLocaleString()}</li>)}</ul>
+ {cursor&&<button onClick={()=>setCursor('')}>返回第一页</button>}{query.data?.next_cursor&&<button onClick={()=>setCursor(query.data.next_cursor)}>下一页</button>}</section>;
+}
+
+function TaskDetail({session,id}:{session:Session;id:string}){
+ const client=useQueryClient();
+ const [busy,setBusy]=useState(false);
+ const [error,setError]=useState<unknown>();
+ const retryKey=useRef('');
+ const task=useQuery({queryKey:['task',id],queryFn:({signal})=>api<Task>(`/api/v1/tasks/${id}`,{signal}),refetchInterval:query=>['ready','failed','cancelled'].includes(query.state.data?.status??'')?false:2000});
+ async function mutate(op:'cancel'|'retry'){
+  if(busy)return;
+  setBusy(true);setError(undefined);
+  const headers:Record<string,string>={'X-CSRF-Token':session.csrf};
+  if(op==='retry'){retryKey.current ||= crypto.randomUUID();headers['Idempotency-Key']=retryKey.current;}
+  try{const result=await api<Task>(`/api/v1/tasks/${id}/${op}`,{method:'POST',headers});retryKey.current='';client.setQueryData(['task',id],result);void client.invalidateQueries({queryKey:['tasks']});}
+  catch(problem){setError(problem);}finally{setBusy(false);}
+ }
+ const t=task.data;
+ return <section className="panel"><h1>任务详情</h1>{task.isPending&&<p>正在读取任务…</p>}{task.isError&&<ErrorMessage error={task.error}/>}
+ {t&&<><p>{stateNames[t.status]??t.status} · {engineNames[t.downloader_id??'']??t.downloader_id}</p><progress aria-label="下载进度" value={t.progress} max="100"/>
+ {t.error?.code!=null&&<p role="alert">{String(t.error.code)} {t.error.http_status!=null?`· HTTP ${String(t.error.http_status)}`:''}<br/>{t.error.raw_message}</p>}
+ {t.status==='ready'?<p><Link to="/files">查看成品</Link></p>:['cancelled','failed'].includes(t.status)?<button disabled={busy} onClick={()=>void mutate('retry')}>重试</button>:<button disabled={busy||t.status==='cancel_requested'} onClick={()=>void mutate('cancel')}>取消</button>}</>}
+ {error!=null&&<ErrorMessage error={error}/>}</section>;
+}
+
+function Files({session}: {session:Session}){
+ const files=useQuery({queryKey:['files'],queryFn:({signal})=>api<{items:FileItem[]}>('/api/v1/files',{signal})});
+ const [ids,setIDs]=useState<string[]>([]);
+ const [error,setError]=useState<unknown>();
+ const navigate=useNavigate();
+ async function archive(){try{const a=await api<{id:string}>('/api/v1/archives',{method:'POST',headers:{'X-CSRF-Token':session.csrf,'Idempotency-Key':crypto.randomUUID()},body:JSON.stringify({file_ids:ids})});navigate(`/archives/${a.id}`);}catch(problem){setError(problem);}}
+ return <section className="panel wide"><h1>成品</h1>{files.isError&&<ErrorMessage error={files.error}/>}{files.isPending&&<p>正在读取成品…</p>}
+ {files.data?.items.length===0&&<p>暂无成品。</p>}{error!=null&&<ErrorMessage error={error}/>}
+ <ul>{files.data?.items.map(f=><li key={f.id}><input aria-label={`选择 ${f.name}`} type="checkbox" checked={ids.includes(f.id)} onChange={e=>setIDs(e.target.checked?[...ids,f.id]:ids.filter(id=>id!==f.id))}/><a href={`/api/v1/files/${f.id}/content`}>{f.name}</a> · {f.bytes} B</li>)}</ul>
+ <button disabled={!ids.length} onClick={()=>void archive()}>创建 ZIP</button></section>;
+}
+
+type Archive={id:string;status:string;file_id?:string;error?:{code?:unknown;raw_message?:string}};
+function Archives({session}: {session:Session}){
+ const id=useLocation().pathname.split('/')[2];
+ const client=useQueryClient();
+ const query=useQuery({queryKey:['archives',id],queryFn:async({signal})=>id?{items:[await api<Archive>(`/api/v1/archives/${id}`,{signal})]}:api<{items:Archive[]}>('/api/v1/archives',{signal}),refetchInterval:4000});
+ const [error,setError]=useState<unknown>();
+ async function cancel(id:string){try{await api(`/api/v1/archives/${id}/cancel`,{method:'POST',headers:{'X-CSRF-Token':session.csrf}});void client.invalidateQueries({queryKey:['archives']});}catch(problem){setError(problem);}}
+ return <section className="panel wide"><h1>归档</h1>{query.isError&&<ErrorMessage error={query.error}/>}{error!=null&&<ErrorMessage error={error}/>}<ul>{query.data?.items.map(a=><li key={a.id}><Link to={`/archives/${a.id}`}>{a.id.slice(0,8)}</Link> · {stateNames[a.status]??a.status} {a.file_id&&<a href={`/api/v1/files/${a.file_id}/content`}>取回 ZIP</a>} {['queued','running'].includes(a.status)&&<button onClick={()=>void cancel(a.id)}>取消</button>}{a.error?.code!=null&&<p role="alert">{String(a.error.code)} {a.error.raw_message}</p>}</li>)}</ul>{query.data?.items.length===0&&<p>暂无归档。</p>}</section>;
+}
+
+type Policy = { quota_bytes:string; max_running:number; priority:number; downloaders:string[]|null; version:number };
+type Profile = {id:string;display_name:string;role:string;disabled:boolean;bytes:string;policy:Policy};
+type Token = {id:string;label:string;created_at:number;expires_at:number;revoked_at:number|null};
+type Overview = { sampled_at:string;queue:Record<string,number>;storage:Record<string,string>;host:Record<string,unknown>;process:Record<string,unknown>;downloaders:{id:string;available:boolean;slots:number;running:number;telemetry_status:string}[] };
+const indicators:Record<string,string>={queued:'排队',running:'运行',failed:'失败',persistent_used_bytes:'持久卷占用 B',persistent_budget_bytes:'持久卷预算 B',ssd_budget_bytes:'SSD 预算 B',pid:'进程 ID',go_goroutines:'Go 协程',go_heap_bytes:'Go 堆 B',process_threads:'进程线程',MemTotal_kib:'总内存 KiB',MemAvailable_kib:'可用内存 KiB',receive_bytes:'接收字节数',send_bytes:'发送字节数',cpu_status:'CPU 采集',memory_status:'内存采集',threads_status:'线程采集',network_status:'网络采集',cpu_ticks:'CPU 累计时钟计数',status:'状态',source:'来源',reason:'原因'};
+function DashboardFields({fields}: {fields:Record<string,unknown>}){return <dl>{Object.entries(fields).map(([key,value])=><div key={key}><dt>{indicators[key]??key}</dt><dd>{value==null||value==='missing'?'未采集':value==='available'?'可用':Array.isArray(value)?value.join(' / '):String(value)}</dd></div>)}</dl>}
+
+function Admin({session}: {session:Session}){
+ const location=useLocation();
+ const admin=session.user.role==='admin';
+ const tab=location.pathname.split('/')[2]??'';
+ const userId=location.pathname.split('/')[3];
+ const query=useQuery({queryKey:['overview'],queryFn:({signal})=>api<Overview>('/api/v1/admin/overview',{signal}),enabled:admin&&(!tab||tab==='downloaders'),refetchInterval:5000});
+ const users=useQuery({queryKey:['admin-users'],queryFn:({signal})=>api<{items:Profile[]}>('/api/v1/admin/users',{signal}),enabled:admin&&tab==='users'&&!userId});
+ const queue=useQuery({queryKey:['admin-queue'],queryFn:({signal})=>api<{items:Task[]}>('/api/v1/admin/queue',{signal}),enabled:admin&&tab==='queue',refetchInterval:5000});
+ if(!admin)return <section className="panel"><h1>管理</h1><p role="alert">需要管理员权限。</p></section>;
+ return <section className="panel wide"><h1>管理总览</h1><nav aria-label="管理区"><Link to="/admin">资源</Link><Link to="/admin/downloaders">下载器</Link><Link to="/admin/queue">队列</Link><Link to="/admin/users">用户</Link></nav>
+ {((!tab||tab==='downloaders')&&query.isError)&&<ErrorMessage error={query.error}/>}
+ {!tab&&query.data&&<><p>采集于 {new Date(query.data.sampled_at).toLocaleString()}</p><div className="metrics"><section><h2>队列</h2><DashboardFields fields={query.data.queue}/></section><section><h2>存储</h2><DashboardFields fields={query.data.storage}/></section><section><h2>主机</h2><DashboardFields fields={query.data.host}/></section><section><h2>应用进程</h2><DashboardFields fields={query.data.process}/></section></div></>}
+ {tab==='downloaders'&&<ul>{query.data?.downloaders.map(item=><li key={item.id}>{engineNames[item.id]??item.id} · {item.available?'已启用':'暂不可用'} · {item.running}/{item.slots} · {item.telemetry_status==='missing'?'细分指标未采集':item.telemetry_status}</li>)}</ul>}
+ {tab==='queue'&&(queue.isError?<ErrorMessage error={queue.error}/>:<ul>{queue.data?.items.map(t=><li key={t.id}><strong>{t.id.slice(0,8)}</strong> · {stateNames[t.status]??t.status} · {t.downloader_id} {t.error?.code!=null&&<p role="alert">{String(t.error.code)} {t.error.raw_message}</p>}</li>)}</ul>)}
+ {tab==='users'&&(userId?<UserSettings key={userId} session={session} id={userId}/>:users.isError?<ErrorMessage error={users.error}/>:<ul>{users.data?.items.map(u=><li key={u.id}><Link to={`/admin/users/${u.id}`}>{u.display_name}</Link> · {u.role} · {u.bytes} B</li>)}</ul>)}
+ </section>;
+}
+
+function UserSettings({session,id}: {session:Session;id:string}){
+ const client=useQueryClient();
+ const [error,setError]=useState<unknown>();
+ const [token,setToken]=useState<{id:string;token:string}>();
+ const [busy,setBusy]=useState(false);
+ const user=useQuery({queryKey:['admin-user',id],queryFn:({signal})=>api<Profile>(`/api/v1/admin/users/${id}`,{signal})});
+ const route=`/api/v1/admin/users/${id}/tokens`;
+ const tokens=useQuery({queryKey:['tokens',id],queryFn:({signal})=>api<{items:Token[]}>(route,{signal})});
+ async function action(method:string,url:string,body?:unknown){
+  if(busy)return;
+  setBusy(true);setError(undefined);
+  try{
+   if(url===route&&method==='POST')setToken(await api<{id:string;token:string}>(url,{method,headers:{'X-CSRF-Token':session.csrf},body:JSON.stringify(body)}));
+   else await api(url,{method,headers:{'X-CSRF-Token':session.csrf},body:body?JSON.stringify(body):undefined});
+   await Promise.all([client.invalidateQueries({queryKey:['admin-user',id]}),client.invalidateQueries({queryKey:['tokens',id]})]);
+  } catch(problem){setError(problem);} finally{setBusy(false);}
+ }
+ function exportToken(){
+  if(!token)return;
+  const url=URL.createObjectURL(new Blob([JSON.stringify(token,null,2)],{type:'application/json'}));
+  const link=document.createElement('a');link.href=url;link.download='fetchlane-token.json';link.click();setTimeout(()=>URL.revokeObjectURL(url),1000);
+ }
+ if(user.isError)return <ErrorMessage error={user.error}/>;
+ if(!user.data)return <p>正在读取用户…</p>;
+ const {policy}=user.data;
+ return <><h2>{user.data.display_name}</h2><p>用量 {user.data.bytes} B</p>{error!=null&&<ErrorMessage error={error}/>}
+ <form key={policy.version} onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);const entries=String(f.get('engines')).trim();void action('PATCH',`/api/v1/admin/users/${id}/policy`,{quota_bytes:f.get('quota'),max_running:Number(f.get('concurrency')),priority:Number(f.get('priority')),downloaders:entries?entries.split(',').map(v=>v.trim()):null,version:policy.version});}}>
+ <label>配额（字节）<input name="quota" inputMode="numeric" defaultValue={policy.quota_bytes} required/></label><label>运行任务上限<input name="concurrency" type="number" min="1" defaultValue={policy.max_running} required/></label>
+ <label>优先级<input name="priority" type="number" min="0" max="100" defaultValue={policy.priority} required/></label><label>下载器限制（逗号分隔，空为全部）<input name="engines" defaultValue={policy.downloaders?.join(',')??''}/></label><button disabled={busy}>保存策略</button></form>
+ <h2>API Token</h2><form onSubmit={e=>{e.preventDefault();const f=new FormData(e.currentTarget);void action('POST',route,{label:f.get('label'),days:Number(f.get('days'))});}}><label>用途<input name="label" required maxLength={100}/></label><label>有效期（天）<input name="days" type="number" min="1" max="90" defaultValue="30" required/></label><button disabled={busy}>签发</button></form>
+ {token&&<div role="region" aria-label="一次性 Token"><p>请在关闭前保存 Token。</p><input aria-label="Token 明文" readOnly value={token.token}/><button onClick={exportToken}>导出 JSON</button> <button onClick={()=>setToken(undefined)}>关闭</button></div>}
+ {tokens.isError&&<ErrorMessage error={tokens.error}/>}<ul>{tokens.data?.items.map(t=><li key={t.id}>{t.label} · {new Date(t.expires_at*1000).toLocaleDateString()} · {t.revoked_at?'已撤销':<button disabled={busy} onClick={()=>void action('DELETE',`${route}/${t.id}`)}>撤销</button>}</li>)}</ul></>;
+}

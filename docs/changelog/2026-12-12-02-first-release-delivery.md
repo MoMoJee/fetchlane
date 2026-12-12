@@ -33,3 +33,7 @@ P0 交付计划文档和索引。后续阶段在同一任务 ID 下追加实际�
 ## F01 同源应用工程
 
 建立 Go 可执行入口、React 路由与构建嵌入、OpenAPI 类型生成、npm 锁文件和 GitLab CI。Windows 实际运行 Go 单测与 vet、React 单测和构建、Chromium 与 Firefox 同源页面检查。真实 GitLab Runner 待远端运行。
+
+## 首版应用纵向流程
+
+接入 SQLite 版本迁移、配置检查、本地与 OIDC 登录、任务状态、三层并发、迅雷面板传输、成品取回、归档、清理及管理策略与 Token。应用测试验证重复提交、跨账号拒绝、同名归属、Range、ZIP 字节校验、百度禁派发及 Token 撤销。首次入口只延后百度真实授权，其他现场项待签收。

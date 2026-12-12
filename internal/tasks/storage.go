@@ -1,0 +1,287 @@
+package tasks
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"errors"
+	"io"
+	"net/http"
+	"os"
+	"path/filepath"
+	"regexp"
+	"strconv"
+	"strings"
+	"time"
+
+	"github.com/MoMoJee/fetchlane/internal/downloaders"
+	"github.com/MoMoJee/fetchlane/internal/httpapi"
+	"github.com/MoMoJee/fetchlane/internal/identity"
+)
+
+var opaqueID = regexp.MustCompile(`^[a-f0-9]{32}$`)
+
+type fileEntry struct {
+	ID       string `json:"id"`
+	TaskID   string `json:"task_id"`
+	Name     string `json:"name"`
+	Bytes    string `json:"bytes"`
+	Hash     string `json:"sha256"`
+	rel      string
+	created  int64
+	accessed int64
+}
+
+func (s Service) cleanAttempt(attempt string) error {
+	if !opaqueID.MatchString(attempt) {
+		return errors.New("invalid attempt reference")
+	}
+	root, err := os.OpenRoot(s.SSD)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	return root.RemoveAll(attempt)
+}
+
+func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Output) error {
+	if !opaqueID.MatchString(w.attempt) || len(outputs) == 0 {
+		return errors.New("invalid output reference")
+	}
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
+	source, err := os.OpenRoot(s.SSD)
+	if err != nil {
+		return err
+	}
+	defer source.Close()
+	target, err := os.OpenRoot(s.Persistent)
+	if err != nil {
+		return err
+	}
+	defer target.Close()
+	if err := target.MkdirAll(w.attempt, 0700); err != nil {
+		return err
+	}
+	var total, used, userUsed int64
+	if err := s.DB.QueryRowContext(ctx, `SELECT COALESCE(sum(bytes),0),COALESCE(sum(CASE WHEN owner_id=? THEN bytes ELSE 0 END),0) FROM files`, w.owner).Scan(&used, &userUsed); err != nil {
+		return err
+	}
+	if err := s.DB.QueryRowContext(ctx, `SELECT COALESCE((SELECT quota_bytes FROM user_policies WHERE user_id=?),?)`, w.owner, s.QuotaBytes).Scan(&s.QuotaBytes); err != nil {
+		return err
+	}
+	seen := map[string]bool{}
+	type readyFile struct {
+		name, rel, digest string
+		size              int64
+	}
+	ready := make([]readyFile, 0, len(outputs))
+	for _, out := range outputs {
+		rel, err := filepath.Localize(out.RelativePath)
+		if err != nil || filepath.Dir(rel) != w.attempt {
+			return errors.New("output outside the attempt directory")
+		}
+		name := filepath.Base(rel)
+		if seen[name] || strings.HasSuffix(name, ".fetchlane-part") {
+			return errors.New("duplicate or reserved output name")
+		}
+		seen[name] = true
+		info, err := source.Lstat(rel)
+		if err != nil {
+			return err
+		}
+		if !info.Mode().IsRegular() || (out.Size > 0 && info.Size() != out.Size) {
+			return errors.New("output is incomplete or unsupported")
+		}
+		if info.Size() > s.QuotaBytes-userUsed-total || info.Size() > s.PersistentBytes-used-total {
+			return s.recordDiagnostic(ctx, w, httpapi.NewProblem(409, "storage_quota", "File waits for persistent storage budget"))
+		}
+		total += info.Size()
+		ready = append(ready, readyFile{name: name, rel: rel, size: info.Size()})
+	}
+	for i := range ready {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		f := &ready[i]
+		digest, err := publishFile(source, target, f.rel, f.size)
+		if err != nil {
+			return s.recordDiagnostic(ctx, w, err)
+		}
+		f.digest = digest
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	result, err := tx.ExecContext(ctx, `UPDATE tasks SET state='ready',progress=100,error_json=NULL,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND state='finalizing'`, time.Now().Unix(), w.id, w.attempt)
+	if err != nil {
+		return err
+	}
+	n, err := result.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return nil
+	}
+	for _, f := range ready {
+		now := time.Now().Unix()
+		if _, err := tx.ExecContext(ctx, `INSERT INTO files(id,owner_id,task_id,name,relative_path,bytes,sha256,created_at,last_access) VALUES(?,?,?,?,?,?,?,?,?)`, httpapi.RequestID(), w.owner, w.id, f.name, f.rel, f.size, f.digest, now, now); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	return s.cleanAttempt(w.attempt)
+}
+
+func publishFile(source, target *os.Root, rel string, expected int64) (string, error) {
+	in, err := source.Open(rel)
+	if err != nil {
+		return "", err
+	}
+	defer in.Close()
+	tmp := rel + ".fetchlane-part"
+	out, err := target.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
+	if err != nil {
+		return "", err
+	}
+	defer out.Close()
+	hash := sha256.New()
+	n, err := io.Copy(io.MultiWriter(out, hash), io.LimitReader(in, expected+1))
+	if err != nil {
+		return "", err
+	}
+	if n != expected {
+		return "", io.ErrUnexpectedEOF
+	}
+	if err := out.Sync(); err != nil {
+		return "", err
+	}
+	if err := out.Close(); err != nil {
+		return "", err
+	}
+	if err := target.Rename(tmp, rel); err != nil {
+		return "", err
+	}
+	if err := syncDir(target, filepath.Dir(rel)); err != nil {
+		return "", err
+	}
+	return hex.EncodeToString(hash.Sum(nil)), nil
+}
+
+func (s Service) file(ctx context.Context, owner, id string) (fileEntry, error) {
+	var f fileEntry
+	var size int64
+	err := s.DB.QueryRowContext(ctx, `SELECT id,task_id,name,bytes,sha256,relative_path,created_at,last_access FROM files WHERE owner_id=? AND id=?`, owner, id).Scan(&f.ID, &f.TaskID, &f.Name, &size, &f.Hash, &f.rel, &f.created, &f.accessed)
+	f.Bytes = strconv.FormatInt(size, 10)
+	if errors.Is(err, sql.ErrNoRows) {
+		return fileEntry{}, httpapi.NewProblem(404, "file_not_found", "File not found")
+	}
+	return f, err
+}
+
+func (s Service) registerFiles(mux *http.ServeMux) {
+	mux.HandleFunc("GET /api/v1/files", s.authorized(func(w http.ResponseWriter, r *http.Request, p identity.Principal) error {
+		rows, err := s.DB.QueryContext(r.Context(), `SELECT id,task_id,name,bytes,sha256 FROM files WHERE owner_id=? ORDER BY created_at DESC,id DESC LIMIT 100`, p.ID)
+		if err != nil {
+			return err
+		}
+		defer rows.Close()
+		result := make([]fileEntry, 0)
+		for rows.Next() {
+			var f fileEntry
+			var bytes int64
+			if err := rows.Scan(&f.ID, &f.TaskID, &f.Name, &bytes, &f.Hash); err != nil {
+				return err
+			}
+			f.Bytes = strconv.FormatInt(bytes, 10)
+			result = append(result, f)
+		}
+		if err := rows.Err(); err != nil {
+			return err
+		}
+		httpapi.WriteJSON(w, 200, map[string]any{"items": result})
+		return nil
+	}))
+	mux.HandleFunc("GET /api/v1/files/{id}", s.authorized(func(w http.ResponseWriter, r *http.Request, p identity.Principal) error {
+		f, err := s.file(r.Context(), p.ID, r.PathValue("id"))
+		if err != nil {
+			return err
+		}
+		httpapi.WriteJSON(w, 200, f)
+		return nil
+	}))
+	mux.HandleFunc("GET /api/v1/files/{id}/content", s.authorized(s.content))
+}
+
+func (s Service) content(w http.ResponseWriter, r *http.Request, p identity.Principal) error {
+	s.fileMu.RLock()
+	defer s.fileMu.RUnlock()
+	f, err := s.file(r.Context(), p.ID, r.PathValue("id"))
+	if err != nil {
+		return err
+	}
+	if strings.Contains(r.Header.Get("Range"), ",") {
+		return httpapi.NewProblem(416, "multiple_ranges", "Only one range is supported")
+	}
+	root, err := os.OpenRoot(s.Persistent)
+	if err != nil {
+		return err
+	}
+	defer root.Close()
+	content, err := root.Open(f.rel)
+	if err != nil {
+		return err
+	}
+	defer content.Close()
+	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+escapeFilename(f.Name))
+	w.Header().Set("ETag", `"`+f.Hash+`"`)
+	w.Header().Set("Cache-Control", "private, no-store")
+	writer := &downloadResponse{ResponseWriter: w}
+	http.ServeContent(writer, r, f.Name, time.Unix(f.created, 0), content)
+	expect, _ := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64)
+	if r.Method == http.MethodGet && (writer.status == 200 || writer.status == 206) && !writer.failed && writer.bytes == expect && r.Context().Err() == nil {
+		_, _ = s.DB.ExecContext(context.WithoutCancel(r.Context()), `UPDATE files SET last_access=max(last_access,?) WHERE id=? AND owner_id=?`, time.Now().Unix(), f.ID, p.ID)
+	}
+	return nil
+}
+
+func escapeFilename(filename string) string {
+	var b strings.Builder
+	for _, x := range []byte(filename) {
+		if (x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') || (x >= '0' && x <= '9') || x == '.' || x == '-' || x == '_' {
+			b.WriteByte(x)
+		} else {
+			b.WriteString("%" + strings.ToUpper(hex.EncodeToString([]byte{x})))
+		}
+	}
+	return b.String()
+}
+
+type downloadResponse struct {
+	http.ResponseWriter
+	status int
+	bytes  int64
+	failed bool
+}
+
+func (w *downloadResponse) WriteHeader(status int) {
+	if w.status == 0 {
+		w.status = status
+	}
+	w.ResponseWriter.WriteHeader(status)
+}
+func (w *downloadResponse) Write(b []byte) (int, error) {
+	if w.status == 0 {
+		w.status = 200
+	}
+	n, err := w.ResponseWriter.Write(b)
+	w.bytes += int64(n)
+	w.failed = w.failed || err != nil
+	return n, err
+}

@@ -1,0 +1,136 @@
+package xunlei
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"testing"
+
+	"github.com/MoMoJee/fetchlane/internal/httpapi"
+)
+
+func TestE01ObservedRequests(t *testing.T) {
+	var mutations int
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != "fixture" || pass != "fixture-password" {
+			t.Error("missing outer authentication")
+			w.WriteHeader(401)
+			return
+		}
+		if r.URL.Path == "/panel/" {
+			fmt.Fprint(w, `<script>function uiauth(value){ return "fixture-session" }</script>`)
+			return
+		}
+		if r.Header.Get("pan-auth") != "fixture-session" {
+			t.Error("missing native session")
+		}
+		if r.URL.Path != "/panel/device/info/watch" && r.Header.Get("device-space") != "disk" {
+			t.Error("missing target header")
+		}
+		var body map[string]any
+		if r.Method == "POST" {
+			_ = json.NewDecoder(r.Body).Decode(&body)
+		}
+		switch r.Method + " " + r.URL.Path {
+		case "POST /panel/device/info/watch":
+			fmt.Fprint(w, `{"target":"disk"}`)
+		case "GET /panel/drive/v1/files":
+			if r.URL.Query().Get("space") != "disk" || r.URL.Query().Get("parent_id") != "root" {
+				t.Error(r.URL.RawQuery)
+			}
+			fmt.Fprint(w, `{"files":[{"id":"folder-a","name":"attempt-a","params":{"RealPath":"/fixture/attempt-a/","TaskID":"job-a"}}]}`)
+		case "POST /panel/drive/v1/files":
+			if body["kind"] != "drive#folder" || body["parent_id"] != "root" || body["name"] != "attempt-a" {
+				t.Error(body)
+			}
+			fmt.Fprint(w, `{"file":{"id":"folder-a"}}`)
+		case "POST /panel/drive/v1/resource/list":
+			if body["page_size"] != float64(100) || len(body["urls"].([]any)) != 1 {
+				t.Error(body)
+			}
+			fmt.Fprint(w, `{"resources":[{"name":"same","file_name":"same"}]}`)
+		case "POST /panel/drive/v1/task":
+			mutations++
+			params, _ := body["params"].(map[string]any)
+			if body["type"] != "user#download-url" || params["target"] != "disk" || params["parent_folder_id"] != "folder-a" {
+				t.Error(body)
+			}
+			fmt.Fprint(w, `{"task":{"id":"job-a","phase":"PHASE_TYPE_PENDING","file_size":"297"}}`)
+		case "GET /panel/drive/v1/tasks":
+			if r.URL.Query().Get("page_token") == "next" {
+				fmt.Fprint(w, `{"tasks":[{"id":"job-a","phase":"PHASE_TYPE_PENDING"}]}`)
+				return
+			}
+			fmt.Fprint(w, `{"tasks":[{"id":"other"}],"next_page_token":"next"}`)
+		case "POST /panel/method/patch/drive/v1/task":
+			spec, _ := body["set_params"].(map[string]any)
+			if body["id"] != "job-a" || spec["spec"] != `{"phase":"delete"}` || r.URL.Query().Get("pan_auth") != "fixture-session" || r.URL.Query().Get("device_space") != "disk" {
+				t.Error("cancel request mismatch")
+			}
+			fmt.Fprint(w, `{}`)
+		default:
+			t.Error(r.Method, r.URL.Path)
+			w.WriteHeader(404)
+		}
+	}))
+	defer s.Close()
+	c, err := NewClient(s.URL+"/panel", "fixture", "fixture-password", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	folder, err := c.CreateFolder(ctx, "root", "attempt-a")
+	if err != nil || folder.ID != "folder-a" {
+		t.Fatal(folder, err)
+	}
+	files, err := c.Files(ctx, "root", "drive#folder")
+	if err != nil || len(files) != 1 || files[0].Params.TaskID != "job-a" {
+		t.Fatal(files, err)
+	}
+	if _, err := c.Resolve(ctx, "https://example.invalid/same"); err != nil {
+		t.Fatal(err)
+	}
+	job, err := c.SubmitURL(ctx, folder.ID, "https://example.invalid/same", Resource{Name: "same", FileName: "same", FileSize: json.RawMessage(`"297"`)})
+	if err != nil || job.ID != "job-a" || job.Size != 297 {
+		t.Fatal(job, err)
+	}
+	if _, err := c.TaskByID(ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := c.RequestCancel(ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if mutations != 1 {
+		t.Fatal(mutations)
+	}
+}
+
+func TestE17NativeError(t *testing.T) {
+	var posts int
+	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/":
+			fmt.Fprint(w, `function uiauth(value) { return "fixture-session" }`)
+		case "/device/info/watch":
+			fmt.Fprint(w, `{"target":"disk"}`)
+		default:
+			posts++
+			w.WriteHeader(402)
+			fmt.Fprint(w, `{"error_code":403,"error_description":"permission_deny: fixture"}`)
+		}
+	}))
+	defer s.Close()
+	c, err := NewClient(s.URL, "fixture", "secret", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = c.SubmitURL(context.Background(), "folder", "https://example.invalid/same", Resource{Name: "same", FileName: "same"})
+	var problem *httpapi.Problem
+	if !errors.As(err, &problem) || string(problem.Code.(json.RawMessage)) != "403" || problem.HTTPStatus != 402 || problem.RawMessage != "permission_deny: fixture" || posts != 1 {
+		t.Fatal(problem, err, posts)
+	}
+}

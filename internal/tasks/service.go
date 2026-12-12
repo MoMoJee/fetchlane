@@ -1,0 +1,351 @@
+package tasks
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/url"
+	"regexp"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/MoMoJee/fetchlane/internal/downloaders"
+	"github.com/MoMoJee/fetchlane/internal/httpapi"
+	"github.com/MoMoJee/fetchlane/internal/identity"
+)
+
+type Engine struct {
+	ID      string
+	Kinds   []string
+	Slots   int
+	Adapter downloaders.Adapter
+}
+type Service struct {
+	DB                                    *sql.DB
+	Identity                              identity.Service
+	Engines                               []Engine
+	MaxRunning, UserMaxRunning            int
+	SSD, Persistent                       string
+	QuotaBytes, SSDBytes, PersistentBytes int64
+	FileTTL, ZIPTTL                       int64
+	MetricInterface                       string
+	publishMu                             *sync.Mutex
+	fileMu                                *sync.RWMutex
+}
+
+func New(s Service) Service {
+	s.publishMu = new(sync.Mutex)
+	s.fileMu = new(sync.RWMutex)
+	return s
+}
+
+type Task struct {
+	ID       string          `json:"id"`
+	State    string          `json:"status"`
+	Backend  string          `json:"downloader_id,omitempty"`
+	Progress float64         `json:"progress"`
+	Time     string          `json:"created_at"`
+	Revision int             `json:"revision"`
+	Error    json.RawMessage `json:"error,omitempty"`
+}
+
+type createInput struct {
+	Source    downloaders.Source `json:"source"`
+	Selection struct {
+		Mode    string `json:"mode"`
+		Backend string `json:"downloader_id"`
+	} `json:"selection"`
+	Options map[string]json.RawMessage `json:"options"`
+}
+
+var validKey = regexp.MustCompile(`^[!-~]{1,128}$`)
+var digits = regexp.MustCompile(`^[1-9][0-9]{0,29}$`)
+
+func validateSource(s downloaders.Source) bool {
+	switch s.Kind {
+	case "url", "baidu_share":
+		u, err := url.Parse(s.URL)
+		if err != nil || u.Host == "" || u.User != nil || (u.Scheme != "http" && u.Scheme != "https") || len(s.URL) > 8192 || s.Path != "" || s.FileID != "" {
+			return false
+		}
+		if s.Kind == "baidu_share" {
+			return u.Scheme == "https" && strings.EqualFold(u.Host, "pan.baidu.com") && (s.ExtractionCode == "" || len(s.ExtractionCode) <= 32)
+		}
+		return s.ExtractionCode == ""
+	case "baidu_path":
+		return strings.HasPrefix(s.Path, "/") && len(s.Path) <= 4096 && s.URL == "" && s.FileID == "" && s.ExtractionCode == ""
+	case "baidu_file_id":
+		return digits.MatchString(s.FileID) && s.URL == "" && s.Path == "" && s.ExtractionCode == ""
+	default:
+		return false
+	}
+}
+
+func (s Service) supports(kind, backend string) bool {
+	for _, engine := range s.Engines {
+		if engine.Adapter == nil || (backend != "" && engine.ID != backend) {
+			continue
+		}
+		for _, k := range engine.Kinds {
+			if k == kind {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func (s Service) create(ctx context.Context, owner, key string, input createInput) (Task, error) {
+	if !validKey.MatchString(key) {
+		return Task{}, httpapi.NewProblem(400, "idempotency_key", "A valid Idempotency-Key is required")
+	}
+	if !validateSource(input.Source) {
+		return Task{}, httpapi.NewProblem(400, "invalid_source", "Source is invalid")
+	}
+	if len(input.Options) > 0 {
+		return Task{}, httpapi.NewProblem(422, "unsupported_options", "No explicit options are enabled for this backend")
+	}
+	if (input.Selection.Mode != "smart" && input.Selection.Mode != "manual") || (input.Selection.Mode == "manual") != (input.Selection.Backend != "") {
+		return Task{}, httpapi.NewProblem(400, "invalid_selection", "Select smart mode or specify one downloader")
+	}
+	raw, err := json.Marshal(input)
+	if err != nil {
+		return Task{}, err
+	}
+	sum := sha256.Sum256(raw)
+	hash := hex.EncodeToString(sum[:])
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Task{}, err
+	}
+	defer tx.Rollback()
+	var taskID, existing string
+	err = tx.QueryRowContext(ctx, `SELECT task_id,digest FROM task_idempotency WHERE owner_id=? AND operation='create' AND key=?`, owner, key).Scan(&taskID, &existing)
+	switch {
+	case err == nil:
+		if existing != hash {
+			return Task{}, httpapi.NewProblem(409, "idempotency_conflict", "The key is already bound to a different request")
+		}
+	case errors.Is(err, sql.ErrNoRows):
+		if !s.supports(input.Source.Kind, input.Selection.Backend) {
+			return Task{}, httpapi.NewProblem(422, "unsupported_source", "No configured downloader supports this source")
+		}
+		taskID = httpapi.RequestID()
+		now := time.Now().Unix()
+		encoded, err := json.Marshal(input.Source)
+		if err != nil {
+			return Task{}, err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO tasks(id,owner_id,source_json,requested_backend,attempt_id,state,created_at,updated_at) VALUES(?,?,?,?,?,'queued',?,?)`, taskID, owner, encoded, input.Selection.Backend, httpapi.RequestID(), now, now); err != nil {
+			return Task{}, err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO task_idempotency VALUES(?,'create',?,?,?)`, owner, key, hash, taskID); err != nil {
+			return Task{}, err
+		}
+	default:
+		return Task{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Task{}, err
+	}
+	return s.get(ctx, owner, taskID)
+}
+
+const taskFields = `id,state,backend,progress,created_at,revision,error_json`
+
+type scanner interface{ Scan(...any) error }
+
+func scanTask(row scanner) (Task, error) {
+	var t Task
+	var timestamp int64
+	var errorJSON []byte
+	err := row.Scan(&t.ID, &t.State, &t.Backend, &t.Progress, &timestamp, &t.Revision, &errorJSON)
+	t.Time = time.Unix(timestamp, 0).UTC().Format(time.RFC3339)
+	t.Error = errorJSON
+	return t, err
+}
+
+func missing() error { return httpapi.NewProblem(404, "task_not_found", "Task not found") }
+
+func (s Service) get(ctx context.Context, owner, id string) (Task, error) {
+	t, err := scanTask(s.DB.QueryRowContext(ctx, `SELECT `+taskFields+` FROM tasks WHERE owner_id=? AND id=?`, owner, id))
+	if errors.Is(err, sql.ErrNoRows) {
+		return Task{}, missing()
+	}
+	return t, err
+}
+
+func (s Service) list(ctx context.Context, owner, state, backend, cursor string) ([]Task, string, error) {
+	var cutoff int64
+	if cursor != "" {
+		err := s.DB.QueryRowContext(ctx, `SELECT created_at FROM tasks WHERE owner_id=? AND id=?`, owner, cursor).Scan(&cutoff)
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, "", httpapi.NewProblem(400, "invalid_cursor", "Cursor does not identify a task")
+		}
+		if err != nil {
+			return nil, "", err
+		}
+	}
+	rows, err := s.DB.QueryContext(ctx, `SELECT `+taskFields+` FROM tasks WHERE owner_id=? AND (?='' OR state=?) AND (?='' OR backend=?) AND (?='' OR (created_at,id)<(?,?)) ORDER BY created_at DESC,id DESC LIMIT 26`, owner, state, state, backend, backend, cursor, cutoff, cursor)
+	if err != nil {
+		return nil, "", err
+	}
+	defer rows.Close()
+	result := make([]Task, 0, 26)
+	for rows.Next() {
+		t, err := scanTask(rows)
+		if err != nil {
+			return nil, "", err
+		}
+		result = append(result, t)
+	}
+	next := ""
+	if len(result) > 25 {
+		result = result[:25]
+		next = result[24].ID
+	}
+	return result, next, rows.Err()
+}
+
+func (s Service) cancel(ctx context.Context, owner, id string) (Task, error) {
+	current, err := s.get(ctx, owner, id)
+	if err != nil {
+		return Task{}, err
+	}
+	if current.State == "ready" || current.State == "cancelled" || current.State == "cancel_requested" {
+		return current, nil
+	}
+	if current.State == "failed" {
+		return Task{}, httpapi.NewProblem(409, "task_terminal", "Failed task is already stopped")
+	}
+	result, err := s.DB.ExecContext(ctx, `UPDATE tasks SET state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'cancel_requested' END,revision=revision+1,updated_at=? WHERE id=? AND owner_id=? AND state IN ('queued','dispatching','running','reconciling','finalizing')`, time.Now().Unix(), id, owner)
+	if err != nil {
+		return Task{}, err
+	}
+	if _, err := result.RowsAffected(); err != nil {
+		return Task{}, err
+	}
+	return s.get(ctx, owner, id)
+}
+
+func (s Service) retry(ctx context.Context, owner, id, key string) (Task, error) {
+	if !validKey.MatchString(key) {
+		return Task{}, httpapi.NewProblem(400, "idempotency_key", "A valid Idempotency-Key is required")
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	if err != nil {
+		return Task{}, err
+	}
+	defer tx.Rollback()
+	var existing string
+	err = tx.QueryRowContext(ctx, `SELECT task_id FROM task_idempotency WHERE owner_id=? AND operation='retry' AND key=?`, owner, key).Scan(&existing)
+	if err == nil && existing != id {
+		return Task{}, httpapi.NewProblem(409, "idempotency_conflict", "The key is already bound to another task")
+	}
+	if errors.Is(err, sql.ErrNoRows) {
+		var state string
+		err = tx.QueryRowContext(ctx, `SELECT state FROM tasks WHERE owner_id=? AND id=?`, owner, id).Scan(&state)
+		if errors.Is(err, sql.ErrNoRows) {
+			return Task{}, missing()
+		}
+		if err != nil {
+			return Task{}, err
+		}
+		if state != "failed" && state != "cancelled" {
+			return Task{}, httpapi.NewProblem(409, "retry_state", "Only stopped tasks can be retried")
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,state='queued',backend='',job_id='',progress=0,error_json=NULL,cancel_ack=0,revision=revision+1,updated_at=? WHERE id=? AND owner_id=?`, httpapi.RequestID(), time.Now().Unix(), id, owner); err != nil {
+			return Task{}, err
+		}
+		if _, err = tx.ExecContext(ctx, `INSERT INTO task_idempotency VALUES(?,'retry',?,?,?)`, owner, key, id, id); err != nil {
+			return Task{}, err
+		}
+	} else if err != nil {
+		return Task{}, err
+	}
+	if err := tx.Commit(); err != nil {
+		return Task{}, err
+	}
+	return s.get(ctx, owner, id)
+}
+
+func (s Service) Register(mux *http.ServeMux) {
+	s.registerFiles(mux)
+	s.registerArchives(mux)
+	s.registerAdmin(mux)
+	mux.HandleFunc("GET /api/v1/downloaders", s.authorized(func(w http.ResponseWriter, r *http.Request, user identity.Principal) error {
+		result := make([]map[string]any, 0, len(s.Engines))
+		for _, engine := range s.Engines {
+			result = append(result, map[string]any{"id": engine.ID, "source_kinds": engine.Kinds, "slots": engine.Slots, "parameters": []string{}, "available": engine.Adapter != nil})
+		}
+		httpapi.WriteJSON(w, 200, map[string]any{"items": result})
+		return nil
+	}))
+	mux.HandleFunc("POST /api/v1/tasks", s.authorized(func(w http.ResponseWriter, r *http.Request, user identity.Principal) error {
+		var input createInput
+		if err := httpapi.ReadJSON(w, r, &input); err != nil {
+			return err
+		}
+		t, err := s.create(r.Context(), user.ID, r.Header.Get("Idempotency-Key"), input)
+		if err != nil {
+			return err
+		}
+		httpapi.WriteJSON(w, 202, t)
+		return nil
+	}))
+	mux.HandleFunc("GET /api/v1/tasks", s.authorized(func(w http.ResponseWriter, r *http.Request, user identity.Principal) error {
+		q := r.URL.Query()
+		result, next, err := s.list(r.Context(), user.ID, q.Get("status"), q.Get("downloader_id"), q.Get("cursor"))
+		if err != nil {
+			return err
+		}
+		httpapi.WriteJSON(w, 200, map[string]any{"items": result, "next_cursor": next})
+		return nil
+	}))
+	for _, op := range []string{"get", "cancel", "retry"} {
+		pattern := "GET /api/v1/tasks/{id}"
+		if op != "get" {
+			pattern = fmt.Sprintf("POST /api/v1/tasks/{id}/%s", op)
+		}
+		mux.HandleFunc(pattern, s.authorized(func(w http.ResponseWriter, r *http.Request, user identity.Principal) error {
+			var t Task
+			var err error
+			id := r.PathValue("id")
+			switch op {
+			case "get":
+				t, err = s.get(r.Context(), user.ID, id)
+			case "cancel":
+				t, err = s.cancel(r.Context(), user.ID, id)
+			case "retry":
+				t, err = s.retry(r.Context(), user.ID, id, r.Header.Get("Idempotency-Key"))
+			}
+			if err != nil {
+				return err
+			}
+			status := 200
+			if op != "get" {
+				status = 202
+			}
+			httpapi.WriteJSON(w, status, t)
+			return nil
+		}))
+	}
+}
+
+func (s Service) authorized(handler func(http.ResponseWriter, *http.Request, identity.Principal) error) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		user, err := s.Identity.Require(r, false)
+		if err == nil {
+			err = handler(w, r, user)
+		}
+		if err != nil {
+			httpapi.WriteError(w, err)
+		}
+	}
+}
