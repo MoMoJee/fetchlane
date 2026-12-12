@@ -6,14 +6,14 @@
 
 | 层 | 选型 | 锁定方式与用途 |
 |---|---|---|
-| 后端 | Go 1.27.5，`net/http`、`encoding/json`、`log/slog` | `go.mod` 的 `go` 与 `toolchain`，CI 同版本，`go.sum` 入库。应用启动、API、管理 CLI 与工作进程由同一可执行文件提供。 |
+| 后端 | Go 1.27.5，`net/http`、`encoding/json`、`log/slog` | `go.mod` 的 `go` 与 `toolchain`，`go.sum` 入库。应用启动、API、管理 CLI 与工作进程由同一可执行文件提供。 |
 | 数据库 | SQLite，`database/sql` + `modernc.org/sqlite` 纯 Go 驱动，SQL 迁移 | 锁驱动版本与内置 SQLite 版本。使用本地持久卷、WAL、`synchronous=FULL`、每连接启用外键及有限忙等待。短事务、单写队列，外部网络和文件传输在事务外。 |
-| 前端 | React 19、TypeScript 5.9 strict、Vite 8、Node.js 24.24.0 LTS、npm 11 | Node 版本写入版本文件和 CI，npm 精确版本写入 `packageManager` 并检查。前端运行和构建依赖使用精确版本及 `package-lock.json`。 |
+| 前端 | React 19、TypeScript 5.9 strict、Vite 8、Node.js 24.24.0 LTS、npm 11 | Node 版本写入版本文件，npm 精确版本写入 `packageManager` 并检查。前端运行和构建依赖使用精确版本及 `package-lock.json`。 |
 | 前端路由、数据与样式 | React Router 7、TanStack Query 5、项目样式表与 CSS 变量 | 按页面路由拆分；服务端状态集中由 Query 管理，共用 API 请求层。样式实现桌面与窄屏。表单用 React 与 HTML 原生能力，发布首版中文界面。 |
-| 接口 | OpenAPI 3.0.3，`openapi-typescript` v7 生成前端类型，`fetch` 实现请求 | `api/openapi.yaml` 为 Web、外部 API 和测试共用契约。`lossless-json` 保留原始数值错误码的字面精度。生成文件入库且由 CI 检查重生成差异。 |
+| 接口 | OpenAPI 3.0.3，`openapi-typescript` v7 生成前端类型，`fetch` 实现请求 | `api/openapi.yaml` 为 Web、外部 API 和测试共用契约。`lossless-json` 保留原始数值错误码的字面精度。生成文件入库，发布前检查重生成差异。 |
 | 身份 | OIDC Authorization Code + PKCE，`coreos/go-oidc/v3` 与 `golang.org/x/oauth2`；本地口令用 Argon2id | Go 端处理回调、会话与授权。OIDC 平台参数由运维注入，浏览器使用同源 HttpOnly 会话；程序调用以既有用户的 API Token 认证。 |
 | 测试 | Go `testing`、`httptest`、Vitest 4、React Testing Library、MSW 2、Playwright Test | Go 集成使用实际 SQLite、临时卷与受控下载源。前端用 MSW 复现 API 边界，Playwright 联合测试走实编译 UI、Go 和测试下载器。 |
-| CI 与发布 | GitLab CI，Linux 为主验，Windows 做开发兼容检查；生产为同源 Go 服务 | 提交精确工具版本和锁文件。发布先编译 SPA，再嵌入 Go 二进制，随二进制交付 SHA-256、构建信息、迁移和验收说明。 |
+| 构建与发布 | Linux 为主验，Windows 做开发兼容检查；生产为同源 Go 服务 | 提交精确工具版本和锁文件。发布先编译 SPA，再嵌入 Go 二进制，随二进制交付 SHA-256、构建信息、迁移和验收说明。 |
 
 Go 和 Node 起步版本已核对。F01 按下文指定主版本解析补丁、锁定全部实际版本，并在 Linux 与 Windows 验证安装、生成与构建。如有依赖冲突，优先在约定主版本内调整，将变更和验证写入同一任务。 [Go 发布记录](https://go.dev/doc/devel/release) · [React 版本](https://react.dev/versions) · [Vite 8](https://vite.dev/blog/announcing-vite8) · [Node.js 24.24.0 LTS](https://nodejs.org/en/blog/release/v24.24.0) · [SQLite WAL](https://sqlite.org/wal.html) · [Go SQLite 驱动](https://pkg.go.dev/modernc.org/sqlite)
 
@@ -31,15 +31,14 @@ Go 和 Node 起步版本已核对。F01 按下文指定主版本解析补丁、�
 | `api/openapi.yaml` | 操作 ID、请求、响应、错误、状态和分页契约。 |
 | `web/` | npm 工程、`src/app`、`src/features`、`src/api`、样式、Playwright。生产构建输出 `web/dist`，由 `web/embed.go` 嵌入。 |
 | `testdata/`、`tests/` | 无凭据的合成样本、Go 故障注入及测试入口；大文件在验收时按种子流式生成或使用已知来源。 |
-| `.gitlab-ci.yml` | 工具链、格式与依赖、单元、数据库与故障集成、浏览器以及发布构建。 |
 
 ## 按顺序执行的第一张任务
 
 1. 从当前提交以 `git switch -c codex/first-release-bootstrap` 建实施分支。确认 `go version`、`node --version`、`npm --version`。工具缺失时通过团队许可的分发方式安装所选版本，再继续。用命令回显确认实际生效的版本。
 2. 建立 `api/openapi.yaml`，先定义 `/healthz`、`/readyz` 与 `/api/v1/version`。版本 API 在开发环境可查，在生产仅返回版本和构建标识。创建 Go 模块、Go 入口、配置和 HTTP 路由。建 `web/` 的 React + TS 工程、`/login`、应用外壳与 404。先让首页或登录页显示构建版本并验证 API 同源请求。
 3. 固定 npm 脚本 `typecheck`、`lint`、`test:unit`、`api:generate`、`build`、`dev`、`browser:install`、`test:e2e`。仅提交工具配置、包清单、锁文件、源码和生成类型。构建目录、测试数据库、浏览器结果、凭据及本地覆盖配置按 `.gitignore` 排除。
-4. 建 CI 的 Web 构建、Go 测试和发布构建顺序。先执行 Web 构建，再运行引用嵌入资源的 Go 测试。Linux 干净检出搭配 Windows 本地开发复跑。React 深链接刷新命中 SPA，API 未知路径仍返回 API 404，静态资源缺失返回 404。
-5. 按下面命令从干净检出验证。CI 保存版本、测试报告与构建标识，把实际结果写回 F01，再提交下一张任务。命令中用尖括号代替现场值时，由执行人员替换为自己的测试参数。
+4. 按 Web 构建、Go 测试和发布构建的顺序操作。先执行 Web 构建，再运行引用嵌入资源的 Go 测试。Linux 干净检出搭配 Windows 本地开发复跑。React 深链接刷新命中 SPA，API 未知路径仍返回 API 404，静态资源缺失返回 404。
+5. 按下面命令从干净检出验证。执行人员记录版本、测试报告与构建标识，把实际结果写回 F01，再提交下一张任务。命令中用尖括号代替现场值时，由执行人员替换为自己的测试参数。
 
 ```text
 npm --prefix web ci
@@ -56,7 +55,7 @@ go test ./... -count=1
 go build -trimpath -o dist/fetchlane ./cmd/fetchlane
 ```
 
-`dist/fetchlane` 为 Linux 示例，Windows 本地产物命名为 `dist/fetchlane.exe`。Linux CI 加跑 `go test -race ./... -count=1`。工具安装完的首次代码提交可运行 `go fmt` 统一格式，验证时比较构建前后是否产生格式差异。完整浏览器与验收命令见 [测试运行手册](verification.md)。
+`dist/fetchlane` 为 Linux 示例，Windows 本地产物命名为 `dist/fetchlane.exe`。Linux 验证时运行 `go test -race ./... -count=1`。工具安装完的首次代码提交可运行 `go fmt` 统一格式，验证时比较构建前后是否产生格式差异。完整浏览器与验收命令见 [测试运行手册](verification.md)。
 
 ## F01 初始化命令和 npm 脚本契约
 

@@ -6,13 +6,13 @@ P 阶段描述交付顺序，F 是可落到一次或数次提交的任务，E �
 
 ## P2 应用工程与身份
 
-### F01 引导工程、React 与 CI
+### F01 引导工程、React 与本地构建
 
 - 前置为 P0。研发负责。依次按 [工程基线](engineering-baseline.md) 的五步实施，先建立 Go 与 React 可启动纵向骨架，再锁工具、依赖和生成流程。
-- 交付 `go.mod`、`go.sum`、`api/openapi.yaml`、`cmd/fetchlane`、`web/`、CI、README 的本地运行命令。Go 挂载 SPA 后直接刷新 `/login` 可访问，API 地址不会落到 SPA。
+- 交付 `go.mod`、`go.sum`、`api/openapi.yaml`、`cmd/fetchlane`、`web/`、README 的本地运行命令。Go 挂载 SPA 后直接刷新 `/login` 可访问，API 地址不会落到 SPA。
 - 完成条件为 Linux 干净 checkout 安装、格式、类型、lint、测试及构建全部通过，Windows 复跑 Node/Go 工具链、Web 构建和 Go 启动。提交显示生成类型无差异，预验证 E02。
 
-F01 已完成工程交付，Windows 构建、单测及 Chromium/Firefox 通过。Linux 已交叉编译；运维从冻结提交独立构建并验证回环入口、探活与嵌入资源。GitLab CI 待远端执行。
+F01 已完成工程交付，Windows 构建、单测及 Chromium/Firefox 通过。Linux 已交叉编译；运维从冻结提交独立构建并验证回环入口、探活与嵌入资源。
 
 ### F02 配置、SQLite 和健康入口
 
