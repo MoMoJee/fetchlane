@@ -147,7 +147,12 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 		return false, tx.Commit()
 	}
 	if total >= s.MaxRunning {
-		return waiting("platform_concurrency")
+		// The dispatcher ends this sweep on saturation, so mark the whole queue here.
+		w.reason = "platform_concurrency"
+		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET reason=? WHERE state='queued' AND reason<>?`, w.reason, w.reason); err != nil {
+			return false, err
+		}
+		return false, tx.Commit()
 	}
 	if user >= maxUser {
 		return waiting("user_concurrency")

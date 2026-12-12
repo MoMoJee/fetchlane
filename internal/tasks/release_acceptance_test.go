@@ -563,6 +563,12 @@ func TestE09ReleasedSlotReturnsToTopOfQueue(t *testing.T) {
 			if len(dispatched) != 0 {
 				t.Fatalf("lower-priority task admitted after saturation: %v", dispatched)
 			}
+			for _, waiter := range []work{highWait, lowWait} {
+				task, err := s.get(ctx, waiter.owner, waiter.id)
+				if err != nil || task.State != "queued" || task.Reason != "platform_concurrency" {
+					t.Fatalf("queued task %s did not receive the platform wait reason: %+v, %v", waiter.id, task, err)
+				}
+			}
 			task, err := s.get(ctx, low.ID, occupant.id)
 			if err != nil || task.State != finalState {
 				t.Fatalf("slot not released: %+v, %v", task, err)
