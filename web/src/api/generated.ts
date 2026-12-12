@@ -638,6 +638,7 @@ export interface components {
             retryable: boolean;
         };
         Task: {
+            failover?: components["schemas"]["TaskFailover"];
             id: string;
             status: string;
             downloader_id?: string;
@@ -658,6 +659,15 @@ export interface components {
             sampled_at?: string;
             queue_reason?: string;
             error?: components["schemas"]["Problem"];
+        };
+        TaskFailover: {
+            previous_backend: string;
+            previous_selection_reason: string;
+            /** @enum {string} */
+            cause: "native_failure" | "no_progress";
+            /** @enum {string} */
+            status: "stopping" | "requeued" | "aborted";
+            error?: components["schemas"]["Problem"] | null;
         };
         Source: {
             /** @enum {string} */

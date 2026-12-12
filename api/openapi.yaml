@@ -1091,6 +1091,8 @@ components:
     Task:
       type: object
       properties:
+        failover:
+          $ref: '#/components/schemas/TaskFailover'
         id:
           type: string
         status:
@@ -1134,6 +1136,18 @@ components:
       - progress
       - created_at
       - revision
+    TaskFailover:
+      type: object
+      required: [previous_backend, previous_selection_reason, cause, status]
+      properties:
+        previous_backend: {type: string}
+        previous_selection_reason: {type: string}
+        cause: {type: string, enum: [native_failure, no_progress]}
+        status: {type: string, enum: [stopping, requeued, aborted]}
+        error:
+          nullable: true
+          allOf:
+          - $ref: '#/components/schemas/Problem'
     Source:
       type: object
       properties:

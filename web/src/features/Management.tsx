@@ -4,6 +4,8 @@ import { Link } from 'react-router';
 import { api, type Issue, type Session } from '../api/client';
 import { ErrorMessage, IssueMessage } from '../app/App';
 import { formatBytes } from './transfers';
+import { metricAxis, metricValue } from './metrics-display';
+import type { components } from '../api/generated';
 
 export type Fields = Record<string, unknown>;
 export type HostAlert = {code:string; object:string; action:string};
@@ -16,32 +18,61 @@ const mainSeries = [
   ['traffic.archive_bytes_per_second','ZIP 取回','B/s'],
 ] as const;
 
-function TrendCanvas({history}: {history:History}) {
+function TrendCanvas({history, field, label}: {history:History;field:string;label:string}) {
   const chart = useRef<HTMLCanvasElement>(null);
   useEffect(() => {
     const node = chart.current;
-    if (!node) return;
-    const canvas = node.getContext('2d');
-    if (!canvas) return;
+    const canvas = node?.getContext('2d');
+    if (!node || !canvas) return;
+    const peak = Math.max(1, ...history.items.map(point=>point.peak));
+    const axisValue = metricAxis(field, peak);
+    const span = Math.max(60, history.to-history.from);
+    const tickTime = new Intl.DateTimeFormat('zh-CN', span > 86400 ? {month:'numeric',day:'numeric'} : {hour:'2-digit',minute:'2-digit',hour12:false});
     function draw() {
       if (!node || !canvas) return;
       const width = node.clientWidth;
-      const height = 175;
+      const height = 200;
       const ratio = window.devicePixelRatio || 1;
-      node.width = width * ratio; node.height = height * ratio;
+      node.width = width * ratio;
+      node.height = height * ratio;
       canvas.scale(ratio, ratio);
-      canvas.strokeStyle = '#d7e8e2'; canvas.lineWidth = 1;
-      for (const y of [25, 68, 111, 154]) {
-        canvas.beginPath(); canvas.moveTo(5,y);canvas.lineTo(width-5,y);canvas.stroke();
+      canvas.font = '11px system-ui, sans-serif';
+      const ticks = [1, .75, .5, .25, 0];
+      const left = Math.ceil(Math.max(...ticks.map(part => canvas.measureText(axisValue(peak*part)).width))) + 10;
+      const right = Math.max(left+1, width-12);
+      const top = 14;
+      const bottom = height-26;
+      const xAt = (minute: number) => left + (right-left)*(minute-history.from)/span;
+      const yAt = (value: number) => bottom - (bottom-top)*value/peak;
+      canvas.strokeStyle = '#bfd4cf';
+      canvas.fillStyle = '#36564e';
+      for (const part of ticks) {
+        const y = yAt(peak*part);
+        canvas.beginPath();
+        canvas.moveTo(left,y);
+        canvas.lineTo(right,y);
+        canvas.stroke();
+        canvas.fillText(axisValue(peak*part), 0, y+4);
       }
-      const peak = Math.max(1, ...history.items.map(point=>point.peak));
-      canvas.strokeStyle = '#087264'; canvas.fillStyle = '#087264'; canvas.lineWidth = 2;
+      for (const part of [0, .5, 1]) {
+        const minute = history.from + span*part;
+        const caption = tickTime.format(new Date(minute*1000));
+        const textWidth = canvas.measureText(caption).width;
+        const x = part===0 ? left : part===1 ? right-textWidth : xAt(minute)-textWidth/2;
+        canvas.fillText(caption, x, height-7);
+      }
+      canvas.strokeStyle = '#087264';
+      canvas.fillStyle = '#087264';
+      canvas.lineWidth = 2;
       let previous: {x:number;y:number;minute:number}|undefined;
       for (const point of history.items) {
-        const x = 5 + (width-10)*(point.minute-history.from)/Math.max(60,history.to-history.from);
-        const y = 154 - 128*point.mean/peak;
+        const x = xAt(point.minute);
+        const y = yAt(point.mean);
         if (previous && point.minute - previous.minute === 60) {
-          canvas.beginPath();canvas.moveTo(previous.x,previous.y);canvas.lineTo(x,y);canvas.stroke();
+          canvas.beginPath();
+          canvas.moveTo(previous.x,previous.y);
+          canvas.lineTo(x,y);
+          canvas.stroke();
         } else canvas.fillRect(x-1,y-1,3,3);
         previous = {x,y,minute:point.minute};
       }
@@ -50,8 +81,8 @@ function TrendCanvas({history}: {history:History}) {
     const resize = new ResizeObserver(draw);
     resize.observe(node);
     return () => resize.disconnect();
-  }, [history]);
-  return <canvas ref={chart} style={{width:'100%',height:175}} aria-hidden="true"/>;
+  }, [history,field]);
+  return <canvas ref={chart} style={{width:'100%',height:200}} role="img" aria-label={`${label}趋势，横轴为采样时间，纵轴为${label}`}/>;
 }
 
 export function ResourceHistory({downloaders}: {downloaders: string[]}) {
@@ -62,7 +93,8 @@ export function ResourceHistory({downloaders}: {downloaders: string[]}) {
     ...['root','raid','ssd'].flatMap(id => [[`disk.${id}.disk_read_bytes_per_second`,`${id.toUpperCase()} 读`,'B/s'],[`disk.${id}.disk_write_bytes_per_second`,`${id.toUpperCase()} 写`,'B/s']]),
   ];
   const query=useQuery({queryKey:['admin-history',window,series],queryFn:({signal})=>api<History>(`/api/v1/admin/history?${new URLSearchParams({window,series})}`,{signal}),refetchInterval:30_000});
-  const unit=choices.find(item=>item[0]===series)?.[2]??'';
+  const label=choices.find(item=>item[0]===series)?.[1]??'资源';
+  const field=series.split('.').at(-1)??'';
   const data=query.data;
   const current=data?.items.at(-1);
   return <section className="trend-panel"><div className="list-heading"><h2>资源趋势</h2><div className="filter-bar">
@@ -71,14 +103,14 @@ export function ResourceHistory({downloaders}: {downloaders: string[]}) {
   </div></div>
   {query.isPending&&<p role="status">读取历史趋势…</p>}{query.isError&&<ErrorMessage error={query.error}/>}
   {data&&!current&&<p>此指标暂无有效样本。</p>}
-  {data&&current&&<><TrendCanvas history={data}/><p className="task-meta">最近分钟平均 {current.mean.toFixed(2)} {unit} · 区间最高 {Math.max(...data.items.map(point=>point.peak)).toFixed(2)} {unit} · {current.source} · {new Date(current.minute*1000).toLocaleString()}</p></>}
+  {data&&current&&<><TrendCanvas history={data} field={field} label={label}/><p className="task-meta">最近分钟平均 {metricValue(field,current.mean)} · 区间最高 {metricValue(field,Math.max(...data.items.map(point=>point.peak)))} · {metricValue("source",current.source)} · {new Date(current.minute*1000).toLocaleString()}</p></>}
   </section>;
 }
 
 export function AdminAudit() {
   const [before,setBefore]=useState('');
   const query=useQuery({queryKey:['admin-audit',before],queryFn:({signal})=>api<{items:{id:number;actor_id:string;action:string;subject_id:string;created_at:number;detail?:unknown}[];next_cursor:string}>(`/api/v1/admin/audit?${new URLSearchParams({before})}`,{signal})});
-  const actions:Record<string,string>={policy_updated:'用户策略更新',user_status_changed:'账号状态更新',downloader_slots_changed:'后端槽位变更',task_dispatched:'任务派发',file_expired:'成品到期回收',file_removed:'用户删除成品',token_issued:'签发 Token',token_revoked:'撤销 Token',staging_reclaimed:'暂存回收'};
+  const actions:Record<string,string>={policy_updated:'用户策略更新',user_status_changed:'账号状态更新',downloader_slots_changed:'后端槽位变更',task_dispatched:'任务派发',task_failover:'任务自动改派',file_expired:'成品到期回收',file_removed:'用户删除成品',token_issued:'签发 Token',token_revoked:'撤销 Token',staging_reclaimed:'暂存回收'};
   return <><h2>审计记录</h2>{query.isPending&&<p role="status">读取审计…</p>}{query.isError&&<ErrorMessage error={query.error}/>}<ul className="record-list">{query.data?.items.map(e=><li key={e.id}><strong>{actions[e.action]??e.action}</strong><p className="task-meta">{new Date(e.created_at*1000).toLocaleString()} · {e.actor_id||'系统'} · {e.subject_id}</p>{e.detail!=null&&<details><summary>详情</summary><pre>{JSON.stringify(e.detail,null,2)}</pre></details>}</li>)}</ul>{query.data?.items.length===0&&<p>暂无记录。</p>}{before&&<button className="secondary" onClick={()=>setBefore('')}>返回最新</button>}{query.data?.next_cursor&&<button className="secondary" onClick={()=>setBefore(query.data?.next_cursor??'')}>下一页</button>}</>;
 }
 
@@ -89,10 +121,18 @@ export function AdminStorage({showFields}: {showFields:(fields:Fields)=>React.Re
   {query.data&&<><div className="metrics"><section><h3>应用账本</h3>{showFields(query.data.accounting)}<p>最近清理 {query.data.last_cleanup_at?new Date(query.data.last_cleanup_at*1000).toLocaleString():'暂无记录'}</p></section>{Object.entries(query.data.disks).map(([id,fields])=><section key={id}><h3>{names[id]??id}</h3>{showFields(fields)}</section>)}</div></>}</>;
 }
 
+type TaskFailover = Omit<components['schemas']['TaskFailover'], 'error'> & {error?: Issue|null};
+export function FailoverNotice({failover}: {failover?: TaskFailover}) {
+  if (!failover) return null;
+  const names:Record<string,string>={xunlei:'迅雷',aria2:'aria2',baidu:'百度网盘'};
+  const status={stopping:'正在停止原下载器',requeued:'已进入自动改派',aborted:'自动改派已中止'}[failover.status];
+  return <details><summary>{status} · {names[failover.previous_backend]??failover.previous_backend} · {failover.cause==='no_progress'?'60 秒无进展':'原生任务失败'}</summary>{failover.error&&<IssueMessage issue={failover.error}/>}</details>;
+}
+
 export function AdminTaskDetail({id}: {id:string}) {
- const query=useQuery({queryKey:['admin-task',id],queryFn:({signal})=>api<{task:{title?:string;status:string;progress:number;received_bytes?:string;total_bytes?:string;speed_bps?:number;error?:Issue;native_state?:string};owner_id:string;requested_backend:string;selection_reason:string;staging_volume:string;source_host:string;retries:number}>(`/api/v1/admin/tasks/${id}`,{signal}),refetchInterval:3000});
+ const query=useQuery({queryKey:['admin-task',id],queryFn:({signal})=>api<{task:{title?:string;status:string;progress:number;received_bytes?:string;total_bytes?:string;speed_bps?:number;error?:Issue;native_state?:string;failover?:TaskFailover};owner_id:string;requested_backend:string;selection_reason:string;staging_volume:string;source_host:string;retries:number}>(`/api/v1/admin/tasks/${id}`,{signal}),refetchInterval:3000});
  const data=query.data;
- return <><Link to="/admin/queue">返回任务列表</Link>{query.isPending&&<p role="status">读取任务…</p>}{query.isError&&<ErrorMessage error={query.error}/>}{data&&<section className="trend-panel"><h2>{data.task.title||id}</h2><p>{data.task.status} · {data.task.progress.toFixed(1)}% · {formatBytes(data.task.received_bytes)} / {formatBytes(data.task.total_bytes)}</p><p>速率 {data.task.speed_bps==null?'未提供':`${formatBytes(data.task.speed_bps)}/s`} · 重试 {data.retries} 次</p><p>用户 <Link to={`/admin/users/${data.owner_id}`}>{data.owner_id}</Link> · 暂存 {data.staging_volume.toUpperCase()}</p><p>来源 {data.source_host||'未提供'} · 选择 {data.requested_backend||'智能'} · 原因 {data.selection_reason||'未记录'}</p>{data.task.native_state&&<p>原生状态 {data.task.native_state}</p>}{data.task.error&&<IssueMessage issue={data.task.error}/>}</section>}</>;
+ return <><Link to="/admin/queue">返回任务列表</Link>{query.isPending&&<p role="status">读取任务…</p>}{query.isError&&<ErrorMessage error={query.error}/>}{data&&<section className="trend-panel"><h2>{data.task.title||id}</h2><p>{data.task.status} · {data.task.progress.toFixed(1)}% · {formatBytes(data.task.received_bytes)} / {formatBytes(data.task.total_bytes)}</p><p>速率 {data.task.speed_bps==null?'未提供':`${formatBytes(data.task.speed_bps)}/s`} · 重试 {data.retries} 次</p><p>用户 <Link to={`/admin/users/${data.owner_id}`}>{data.owner_id}</Link> · 暂存 {data.staging_volume.toUpperCase()}</p><p>来源 {data.source_host||'未提供'} · 选择 {data.requested_backend||'智能'} · 原因 {data.selection_reason||'未记录'}</p>{data.task.native_state&&<p>原生状态 {data.task.native_state}</p>}{data.task.error&&<IssueMessage issue={data.task.error}/>}<FailoverNotice failover={data.task.failover}/></section>}</>;
 }
 
 export function SlotForm({id,slots,capacity,session,onSaved}: {id:string;slots:number;capacity:number;session:Session;onSaved:()=>void}) {

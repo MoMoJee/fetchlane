@@ -18,6 +18,7 @@ type work struct {
 	id, owner, attempt, requested, backend, job, state string
 	source, options                                    []byte
 	reason, volume, mapping, torrentMagnet             string
+	excludedBackend                                    string
 	sourceBytes                                        int64
 	probe                                              bool
 	ack, submitStarted                                 bool
@@ -113,7 +114,7 @@ func (s Service) dispatchTick(ctx context.Context, active *sync.Map, launch func
 }
 
 func (s Service) pending(ctx context.Context) ([]work, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT id,owner_id,attempt_id,requested_backend,backend,job_id,state,source_json,options_json,cancel_ack,submit_started,reason,source_bytes,staging_volume,staging_map,torrent_magnet FROM tasks WHERE state IN ('queued','dispatching','running','reconciling','finalizing','cancel_requested') ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END,MIN(100,COALESCE((SELECT priority FROM user_policies WHERE user_id=tasks.owner_id),0)+MAX(0,(?-updated_at)/600)*10) DESC,created_at,id LIMIT 1024`, time.Now().Unix())
+	rows, err := s.DB.QueryContext(ctx, `SELECT id,owner_id,attempt_id,requested_backend,backend,job_id,state,source_json,options_json,cancel_ack,submit_started,reason,source_bytes,staging_volume,staging_map,torrent_magnet,COALESCE((SELECT previous_backend FROM task_failovers WHERE task_id=tasks.id AND replacement_attempt_id=tasks.attempt_id),'') FROM tasks WHERE state IN ('queued','dispatching','running','reconciling','finalizing','cancel_requested') ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END,MIN(100,COALESCE((SELECT priority FROM user_policies WHERE user_id=tasks.owner_id),0)+MAX(0,(?-updated_at)/600)*10) DESC,created_at,id LIMIT 1024`, time.Now().Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -121,7 +122,7 @@ func (s Service) pending(ctx context.Context) ([]work, error) {
 	var result []work
 	for rows.Next() {
 		var w work
-		if err := rows.Scan(&w.id, &w.owner, &w.attempt, &w.requested, &w.backend, &w.job, &w.state, &w.source, &w.options, &w.ack, &w.submitStarted, &w.reason, &w.sourceBytes, &w.volume, &w.mapping, &w.torrentMagnet); err != nil {
+		if err := rows.Scan(&w.id, &w.owner, &w.attempt, &w.requested, &w.backend, &w.job, &w.state, &w.source, &w.options, &w.ack, &w.submitStarted, &w.reason, &w.sourceBytes, &w.volume, &w.mapping, &w.torrentMagnet, &w.excludedBackend); err != nil {
 			return nil, err
 		}
 		result = append(result, w)
@@ -208,7 +209,7 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	eligible, mapped := 0, 0
 	privateTorrentCandidate := false
 	for _, engine := range s.Engines {
-		if !allowedEngine(permitted, engine.ID) || !engine.supports(source, w.requested) {
+		if engine.ID == w.excludedBackend || !allowedEngine(permitted, engine.ID) || !engine.supports(source, w.requested) {
 			continue
 		}
 		if _, err := engine.Capability.RPCOptions(options); err != nil {
@@ -248,6 +249,13 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	}
 	if len(choices) == 0 {
 		if eligible == 0 {
+			if w.excludedBackend != "" {
+				_, err := tx.ExecContext(ctx, `UPDATE tasks SET state='failed',reason='failover_no_eligible_downloader',error_json=(SELECT error_json FROM task_failovers WHERE task_id=tasks.id),updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=? AND state='queued'`, time.Now().Unix(), w.id, w.attempt)
+				if err != nil {
+					return false, err
+				}
+				return false, tx.Commit()
+			}
 			if privateTorrentCandidate {
 				issue := httpapi.NewProblem(422, "xunlei_torrent_conversion", "Xunlei requires a public v1 torrent for magnet conversion")
 				_, err := tx.ExecContext(ctx, `UPDATE tasks SET state='failed',error_json=?,updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=? AND state='queued'`, encodeDiagnostic(issue, w.id), time.Now().Unix(), w.id, w.attempt)
@@ -302,6 +310,8 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	switch {
 	case w.requested != "":
 		selection = "manual"
+	case w.excludedBackend != "":
+		selection = "automatic_failover"
 	case len(choices) == 1:
 		selection = "only_eligible"
 	case cohort.protocol == publicBT && choices[0].id == "xunlei" && !choices[0].degraded:
@@ -348,6 +358,10 @@ func (s Service) process(ctx context.Context, w work) error {
 		if err := s.checkAttemptStorage(w.volume); err != nil {
 			return s.recordDiagnostic(ctx, w, err)
 		}
+	}
+	if w.state == "cancel_requested" && w.job == "" && w.ack {
+		// A pre-submission failure cannot have created a native task.
+		return s.finishStoppedAttempt(ctx, w, nil)
 	}
 	var adapter downloaders.Adapter
 	for _, engine := range s.Engines {
@@ -411,6 +425,9 @@ func (s Service) process(ctx context.Context, w work) error {
 			}
 		}
 		o, err := adapter.Submit(ctx, attempt)
+		if o.JobID != "" && o.Phase == "failed" {
+			return s.observe(ctx, w, o, err)
+		}
 		if err != nil {
 			return s.recordSubmitError(ctx, w, err)
 		}
@@ -438,28 +455,28 @@ func (s Service) process(ctx context.Context, w work) error {
 	}
 	if w.state == "cancel_requested" {
 		status, err := adapter.Query(ctx, w.job)
-		stoppedForBudget := budgetStop(w.reason)
-		terminalJob := status.Phase == "complete" && err == nil || status.Phase == "failed"
-		if (errors.Is(err, downloaders.ErrJobMissing) && (w.ack || stoppedForBudget)) || (err == nil && status.Phase == "cancelled") || terminalJob {
-			if err := s.checkAttemptStorage(w.volume); err != nil {
-				return err
+		missing := errors.Is(err, downloaders.ErrJobMissing)
+		confirmedMissing := missing && (w.ack || budgetStop(w.reason))
+		if missing && !confirmedMissing && w.reason == "failover_stopping" && (w.backend == "xunlei" || w.backend == "aria2") {
+			// These two adapters reconcile by read-only attempt identity. This
+			// also closes a crash between native cancellation and its local ack.
+			status, err = adapter.Reconcile(ctx, attempt)
+			confirmedMissing = errors.Is(err, downloaders.ErrJobMissing)
+			if err == nil && status.JobID != "" && status.JobID != w.job {
+				_, updateErr := s.DB.ExecContext(ctx, `UPDATE tasks SET job_id=?,cancel_ack=0 WHERE id=? AND attempt_id=? AND state='cancel_requested'`, status.JobID, w.id, w.attempt)
+				return updateErr
 			}
-			if err := s.cleanAttempt(w.backend, w.attempt, w.volume, w.mapping); err != nil {
-				return s.recordDiagnostic(ctx, w, err)
-			}
-			next := "cancelled"
+		}
+		complete := err == nil && status.Phase == "complete"
+		if complete && w.reason == "failover_stopping" {
+			return s.keepCompletedAttempt(ctx, w)
+		}
+		if confirmedMissing || (err == nil && status.Phase == "cancelled") || complete || status.Phase == "failed" {
 			var diagnostic []byte
-			if err := s.cleanUnpublishedAttempt(w.attempt); err != nil {
-				return s.recordDiagnostic(ctx, w, err)
-			}
-			if stoppedForBudget {
-				next = "failed"
-			}
 			if status.Phase == "failed" {
 				diagnostic = encodeDiagnostic(err, w.id)
 			}
-			_, err := s.DB.ExecContext(ctx, `UPDATE tasks SET state=?,reserved_bytes=0,error_json=COALESCE(?,error_json),updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=? AND state='cancel_requested'`, next, diagnostic, time.Now().Unix(), w.id, w.attempt)
-			return err
+			return s.finishStoppedAttempt(ctx, w, diagnostic)
 		}
 		if err != nil {
 			return s.recordDiagnostic(ctx, w, err)
@@ -521,6 +538,35 @@ func (s Service) observe(ctx context.Context, w work, o downloaders.Observation,
 	if w.backend == "xunlei" && o.Total > 0 {
 		received = int64(float64(o.Total) * o.Progress / 100)
 	}
+	now := time.Now()
+	var receivedCount int64
+	if count, ok := received.(int64); ok {
+		receivedCount = count
+	}
+	if next == "running" && w.requested == "" {
+		var last int64
+		if err := tx.QueryRowContext(ctx, `UPDATE tasks SET progress_at=CASE WHEN ? > progress_high OR ?>received_high THEN ? ELSE COALESCE(progress_at,?) END,progress_high=max(progress_high,?),received_high=max(received_high,?) WHERE id=? AND attempt_id=? RETURNING progress_at`, o.Progress, receivedCount, now.Unix(), now.Unix(), o.Progress, receivedCount, w.id, w.attempt).Scan(&last); err != nil {
+			return err
+		}
+		if now.Sub(time.Unix(last, 0)) >= stallTimeout {
+			entered, err := s.startFailover(ctx, tx, w, o.JobID, "no_progress", nil, false)
+			if err != nil {
+				return err
+			}
+			if entered {
+				return tx.Commit()
+			}
+		}
+	}
+	if next == "failed" {
+		entered, err := s.startFailover(ctx, tx, w, o.JobID, "native_failure", diagnostic, true)
+		if err != nil {
+			return err
+		}
+		if entered {
+			return tx.Commit()
+		}
+	}
 	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET received_bytes=COALESCE(?,received_bytes),byte_total=COALESCE(?,byte_total),speed_bps=?,speed_source=?,sample_at=?,native_state=? WHERE id=? AND attempt_id=?`, received, total, o.Speed, o.SpeedSource, time.Now().Unix(), o.NativeState, w.id, w.attempt); err != nil {
 		return err
 	}
@@ -547,6 +593,15 @@ func (s Service) recordSubmitError(ctx context.Context, w work, err error) error
 		return updateErr
 	}
 	defer tx.Rollback()
+	if notSent != nil {
+		entered, fallbackErr := s.startFailover(ctx, tx, w, "", "native_failure", encodeDiagnostic(err, w.id), true)
+		if fallbackErr != nil {
+			return fallbackErr
+		}
+		if entered {
+			return tx.Commit()
+		}
+	}
 	_, updateErr = tx.ExecContext(ctx, `UPDATE tasks SET state=CASE WHEN state='cancel_requested' THEN CASE WHEN ?='failed' THEN 'cancelled' ELSE state END ELSE ? END,reserved_bytes=CASE WHEN ?='failed' THEN 0 ELSE reserved_bytes END,error_json=?,updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=?`, next, next, next, encodeDiagnostic(err, w.id), time.Now().Unix(), w.id, w.attempt)
 	if updateErr != nil {
 		return updateErr

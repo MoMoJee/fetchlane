@@ -158,6 +158,17 @@ test('E05 desktop and mobile paste creates a task without a second action', asyn
 test('E14 management history, storage and audit are usable at mobile width', async ({ page }) => {
   await loginFromFixtureIP(page, '192.0.2.14');
   await page.setViewportSize({ width:390, height:844 });
+  await page.route('**/api/v1/admin/overview', async route => {
+    const response = await route.fetch();
+    const real = await response.json();
+    await route.fulfill({response,json:{...real,process:{...real.process,cpu_usage_ns:'5300000000',rss_kib:'1572864'}}});
+  });
+  await page.route('**/api/v1/admin/history?*', async route => {
+    const minute = 60 * Math.floor(Date.now()/60000);
+    const series = new URL(route.request().url()).searchParams.get('series');
+    await route.fulfill({json:{series,from:minute-3540,to:minute,items:series==='host.memory_used_kib'?
+      [{minute:minute-60,source:'procfs',samples:12,mean:1048576,peak:1572864}]:[]}});
+  });
   await page.goto('/login');
   await page.getByLabel('本地账号').fill('fixture-admin');
   await page.getByLabel('密码').fill('fixture-admin-password');
@@ -165,6 +176,12 @@ test('E14 management history, storage and audit are usable at mobile width', asy
   await page.getByRole('link', {name:'管理',exact:true}).click();
   await expect(page.getByRole('heading', {name:'资源趋势'})).toBeVisible();
   await expect(page.getByRole('combobox', {name:'窗口'})).toHaveValue('1h');
+  await expect(page.getByText('CPU 累计耗时')).toBeVisible();
+  await expect(page.getByText('5.3 秒')).toBeVisible();
+  await expect(page.getByText('1.5 GiB', {exact:true})).toBeVisible();
+  await page.getByRole('combobox', {name:'指标'}).selectOption('host.memory_used_kib');
+  await expect(page.getByRole('img', {name:'内存用量趋势，横轴为采样时间，纵轴为内存用量'})).toBeVisible();
+  await expect(page.getByText(/最近分钟平均 1 GiB · 区间最高 1.5 GiB/)).toBeVisible();
   await page.getByRole('link', {name:'存储',exact:true}).click();
   await expect(page.getByRole('heading', {name:'应用账本'})).toBeVisible();
   await expect(page.getByRole('link', {name:'存储',exact:true})).toHaveAttribute('aria-current','page');

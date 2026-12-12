@@ -3,17 +3,18 @@ import { useRef, useState, type FormEvent } from 'react';
 import { Link, NavLink, useLocation, useNavigate, useSearchParams } from 'react-router';
 import type { components } from '../api/generated';
 import { ApiError, api, type Issue, type Session } from '../api/client';
-import { AdminAudit, AdminStorage, AdminTaskDetail, OwnTokens, ResourceHistory, SlotForm, TokenScopes, type HostAlert, type Fields } from './Management';
+import { AdminAudit, AdminStorage, AdminTaskDetail, OwnTokens, ResourceHistory, FailoverNotice, SlotForm, TokenScopes, type HostAlert, type Fields } from './Management';
 import { identifyLink, encodeTorrent, formatBytes } from './transfers';
+import { metricLabels, metricValue } from './metrics-display';
 import { ErrorMessage, IssueMessage } from '../app/App';
 
 type Engine = components['schemas']['Downloader'];
 type Parameter = components['schemas']['DownloaderParameter'];
 const parameterNames: Record<string,string> = {split:'分片并发数',connections_per_server:'单服务器连接数',min_split_bytes:'最小分片字节数',max_download_bytes_per_second:'下载限速（0 为不限速）',connect_timeout_seconds:'连接超时（秒）',transfer_timeout_seconds:'传输超时（秒）',max_tries:'最大尝试次数',resume:'断点续传'};
-type Task = Omit<components['schemas']['Task'], 'error'> & { error?: Issue };
+type Task = Omit<components['schemas']['Task'], 'error'|'failover'> & { error?: Issue; failover?: components['schemas']['TaskFailover'] & {error?: Issue|null} };
 type FileItem = components['schemas']['File'];
 const stateNames: Record<string,string> = { queued:'排队',dispatching:'派发中',running:'下载中',reconciling:'待对账',finalizing:'移交中',ready:'已完成',failed:'失败',cancel_requested:'取消中',cancelled:'已取消' };
-const waitingNames: Record<string,string> = {user_quota:'用户配额不足',platform_concurrency:'平台并发已满',user_concurrency:'用户并发已满',ssd_watermark:'SSD 到达水位',ssd_budget:'SSD 暂存预算不足',raid_budget:'RAID 暂存预算不足',raid_unavailable:'下载器未接入 RAID 暂存',persistent_budget:'持久卷预算不足',downloader_capacity:'下载器槽位已满',no_eligible_downloader:'没有可用后端',storage_unavailable:'存储卷不可用',user_disabled:'账号已停用'};
+const waitingNames: Record<string,string> = {user_quota:'用户配额不足',platform_concurrency:'平台并发已满',user_concurrency:'用户并发已满',ssd_watermark:'SSD 到达水位',ssd_budget:'SSD 暂存预算不足',raid_budget:'RAID 暂存预算不足',raid_unavailable:'下载器未接入 RAID 暂存',persistent_budget:'持久卷预算不足',downloader_capacity:'下载器槽位已满',no_eligible_downloader:'没有可用后端',storage_unavailable:'存储卷不可用',user_disabled:'账号已停用',failover_stopping:'正在停止原下载器，等待改派',failover_no_eligible_downloader:'备选下载器已不可用'};
 const sourceNames: Record<string,string> = { url:'URL',baidu_path:'百度网盘路径',baidu_file_id:'百度网盘文件 ID',baidu_share:'百度分享链接' };
 const engineNames: Record<string,string> = { xunlei:'迅雷',baidu:'百度网盘',aria2:'aria2',fixture:'测试下载器' };
 
@@ -144,7 +145,7 @@ function TaskList({session}: {session:Session}){
  <ul className="task-cards">{query.data?.items.map(t=><li key={t.id}>
  <div className="task-top"><Link to={`/tasks/${t.id}`}>{t.title||t.id.slice(0,8)}</Link><span className={`task-state state-${t.status}`}>{taskState(t)}</span></div>
  <p className="task-meta">{t.downloader_id?(engineNames[t.downloader_id]??t.downloader_id):'待派发'} · {new Date(t.created_at).toLocaleString()}</p>
- <TaskMeter task={t}/>{t.status==='ready'&&<div className="task-actions">{t.primary_file_id?<a className="button secondary" href={`/api/v1/files/${t.primary_file_id}/content`}>取回文件</a>:<Link to={`/files?task_id=${t.id}`}>查看成品</Link>}</div>}{t.queue_reason&&<p className="task-meta">{waitingNames[t.queue_reason]??t.queue_reason}</p>}{t.error&&<IssueMessage issue={t.error}/>}
+ <TaskMeter task={t}/>{t.status==='ready'&&<div className="task-actions">{t.primary_file_id?<a className="button secondary" href={`/api/v1/files/${t.primary_file_id}/content`}>取回文件</a>:<Link to={`/files?task_id=${t.id}`}>查看成品</Link>}</div>}{t.queue_reason&&<p className="task-meta">{waitingNames[t.queue_reason]??t.queue_reason}</p>}{t.error&&<IssueMessage issue={t.error}/>}<FailoverNotice failover={t.failover}/>
  </li>)}</ul>
  {cursor&&<button className="secondary" onClick={()=>setCursor('')}>返回第一页</button>}{query.data?.next_cursor&&<button className="secondary" onClick={()=>setCursor(query.data.next_cursor)}>下一页</button>}</section></>;
 }
@@ -168,7 +169,7 @@ function TaskDetail({session,id}:{session:Session;id:string}){
  {t&&<><h2 className="file-title">{t.title||t.id}</h2><p>{taskState(t)} · {engineNames[t.downloader_id??'']??t.downloader_id}</p><TaskMeter task={t}/>
  {t.native_state&&<p className="task-meta">原生状态 {t.native_state}</p>}
  {t.queue_reason&&<p>{waitingNames[t.queue_reason]??t.queue_reason}</p>}
- {t.error&&<IssueMessage issue={t.error}/>}
+ {t.error&&<IssueMessage issue={t.error}/>}<FailoverNotice failover={t.failover}/>
  {t.status==='ready'?<p>{t.primary_file_id&&<><a className="button" href={`/api/v1/files/${t.primary_file_id}/content`}>取回文件</a> · </>}<Link to={`/files?task_id=${encodeURIComponent(id)}`}>查看成品</Link></p>:['cancelled','failed'].includes(t.status)?<button disabled={busy} onClick={()=>void mutate('retry')}>重试</button>:<button disabled={busy||t.status==='cancel_requested'} onClick={()=>void mutate('cancel')}>取消</button>}</>}
  {error!=null&&<ErrorMessage error={error}/>}</section>;
 }
@@ -234,13 +235,11 @@ type Policy = { quota_bytes:string; max_running:number; priority:number; downloa
 type Profile = {id:string;display_name:string;role:string;disabled:boolean;bytes:string;running:number;reserved_bytes:string;download_speed_bps?:number;policy:Policy};
 type Token = {id:string;label:string;created_at:number;expires_at:number;revoked_at:number|null};
 type Overview = { sampled_at:string;alerts?:HostAlert[];traffic?:Fields;queue:Record<string,number>;storage:Record<string,string>;host:Record<string,unknown>;process:Record<string,unknown>;downloaders:{id:string;available:boolean;slots:number;configured_slots:number;running:number;queued:number;failed:number;ready:number;last_error?:Issue;telemetry_status:string;telemetry?:Record<string,unknown>}[] };
-const indicators:Record<string,string>={queued:'排队',running:'运行',failed:'失败',persistent_used_bytes:'持久卷占用 B',persistent_budget_bytes:'持久卷预算 B',ssd_budget_bytes:'SSD 预算 B',reserved_bytes:'容量预留 B',staging_used_bytes:'SSD 暂存占用 B',raid_staging_budget_bytes:'RAID 暂存预算 B',raid_staging_used_bytes:'RAID 暂存占用 B',pid:'进程 ID',go_goroutines:'Go 协程',go_heap_bytes:'Go 堆 B',host_threads:'整机线程（内核调度实体）',process_threads:'FetchLane 进程线程',MemTotal_kib:'总内存 KiB',MemAvailable_kib:'可用内存 KiB',receive_bytes:'接收字节数',send_bytes:'发送字节数',cpu_status:'CPU 采集',memory_status:'内存采集',network_status:'网络采集',cpu_ticks:'CPU 累计时钟计数',cpu_percent:'CPU 利用率 %',cpu_cores:'CPU 使用核数',memory_bytes:'运行内存 B',pids:'cgroup 进程及线程',process_count:'进程数',receive_bytes_per_second:'下行 B/s',send_bytes_per_second:'上行 B/s',status:'状态',source:'来源',reason:'原因',sampled_at:'采集时间',disk_used_bytes:'已用 B',disk_available_bytes:'可用 B',disk_read_bytes_per_second:'读 B/s',disk_write_bytes_per_second:'写 B/s',disk_read_latency_ms:'读延迟 ms',disk_write_latency_ms:'写延迟 ms',disk_capacity_bytes:'容量 B',mounted:'已挂载',io_wait_percent:'I/O 等待 %',logical_cores_percent:'逻辑核利用率 %',memory_used_kib:'内存已用 KiB',SwapTotal_kib:'Swap 总量 KiB',SwapFree_kib:'Swap 可用 KiB',pids_limit:'PID 上限',cpu_limit_cores:'CPU 配额（核）',oom_events:'OOM 事件',retrieved_bytes:'应用累计取回 B',archive_bytes:'应用累计 ZIP 取回 B',retrieved_bytes_per_second:'应用取回 B/s',archive_bytes_per_second:'ZIP 取回 B/s',source_bytes_per_second:'源站吞吐 B/s',p2p_upload_bytes_per_second:'P2P 上传 B/s'};
 function DashboardFields({fields}: {fields:Record<string,unknown>}) {
  const status=fields.field_status as Record<string,string>|undefined;
- return <dl>{Object.entries(fields).filter(([key])=>key!=='field_status').map(([key,value])=>{
- const text=value==null||value==='missing'?'未采集':value==='available'?'可用':value==='stale'?'过期':typeof value==='boolean'?(value?'是':'否'):typeof value==='object'&&value!==null?Object.entries(value).map(([k,v])=>`${k} ${typeof v==='number'?v.toFixed(1):v}`).join(' · '):typeof value==='number'?new Intl.NumberFormat('zh-CN',{maximumFractionDigits:2}).format(value):String(value);
- return <div key={key}><dt>{indicators[key]??key}</dt><dd>{text}{status?.[key]==='stale'?'（已过期）':''}</dd></div>;
- })}</dl>;
+ return <dl>{Object.entries(fields).filter(([key])=>Object.hasOwn(metricLabels,key)).map(([key,value])=>
+  <div key={key}><dt>{metricLabels[key]}</dt><dd>{metricValue(key,value)}{key!=='status'&&status?.[key]==='stale'?'（已过期）':''}</dd></div>
+ )}</dl>;
 }
 
 function Admin({session}: {session:Session}){
@@ -278,7 +277,7 @@ function Admin({session}: {session:Session}){
  {tab==='tasks'&&userId&&<AdminTaskDetail id={userId}/>}
  {tab==='storage'&&<AdminStorage showFields={fields=><DashboardFields fields={fields}/>}/>}
  {tab==='audit'&&<AdminAudit/>}
- {tab==='users'&&(userId?<UserSettings key={userId} session={session} id={userId}/>:users.isError?<ErrorMessage error={users.error}/>:<ul>{users.data?.items.map(u=><li key={u.id}><Link to={`/admin/users/${u.id}`}>{u.display_name}</Link> · {u.role} · {u.bytes} B</li>)}</ul>)}
+ {tab==='users'&&(userId?<UserSettings key={userId} session={session} id={userId}/>:users.isError?<ErrorMessage error={users.error}/>:<ul>{users.data?.items.map(u=><li key={u.id}><Link to={`/admin/users/${u.id}`}>{u.display_name}</Link> · {u.role} · {formatBytes(u.bytes)}</li>)}</ul>)}
  </section>;
 }
 

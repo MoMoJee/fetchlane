@@ -31,7 +31,7 @@
 
 默认每 5 秒采样，按分钟保存均值、峰值和样本数，留存 7 天，默认视窗 1 小时。超过 30 秒显示过期；阈值告警使用有效样本。`metrics.raid_low_available_bytes` 默认 200 GiB，设置 0 关闭该告警。SSD 水位沿用 `storage.ssd`，按实际存储状态显示暂停或等待恢复。`metrics.disks` 和 cgroup 配置为可选，省略时对应对象显示未提供。
 
-迁移 `0012_transfer_progress.sql` 写入进度遥测字段，`0013_admin_monitoring.sql` 写入历史、槽位、审计、Token 权限和清理队列。升级前用当前运行候选备份并验证，切换前确认旧版本无未对账作业。RC10 到 RC9 的回退用迁移前 SQLite 一致快照和对应二进制，回退窗口内新增任务与成品须由运维逐项对账。已有旧版 Token 保留原授权，新签发缺省为提交及查看取回。
+迁移 `0012_transfer_progress.sql` 写入进度遥测字段，`0013_admin_monitoring.sql` 写入历史、槽位、审计、Token 权限和清理队列。迁移 `0014_task_failover.sql` 保存自动改派的已停止尝试和最近进展。升级前用当前运行候选备份并验证，切换前确认旧版本无未对账作业。RC12 到 RC11 的回退用迁移前 SQLite 一致快照和对应二进制，回退窗口内新增任务与成品须由运维逐项对账。已有旧版 Token 保留原授权，新签发缺省为提交及查看取回。
 
 ## 初始化顺序
 
@@ -103,7 +103,7 @@ npm --prefix web run build
 mkdir -p dist
 commit=$(git rev-parse HEAD)
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
-  -ldflags "-X main.version=0.1.0-rc10 -X main.commit=$commit" \
+  -ldflags "-X main.version=0.1.0-rc12 -X main.commit=$commit" \
   -o dist/fetchlane-linux-amd64 ./cmd/fetchlane
 (cd dist && sha256sum fetchlane-linux-amd64 > SHA256SUMS)
 ```
@@ -126,3 +126,10 @@ curl -fsS -D range.headers -H "Authorization: Bearer $FETCHLANE_TOKEN" \
 新版签发的 Token 如需创建及取消归档、取消任务或删除文件，应按需增加 `archives`、`cancel`、`delete` 权限。
 
 验证取消时应另建受控在途任务，对该任务使用 `POST /api/v1/tasks/$TASK_ID/cancel`，按 E01/E08 在后端和应用分别检查停止和残片。保持至少一个其他作业执行，核对未被误取消。执行超过 4 GiB 的测试、对账、性能比值和恢复时限时，按 [首版验收](../acceptance.md) 独立取证。
+
+
+### 自动改派现场验证
+
+1. 在受控环境准备两个都能处理同一协议的已启用引擎。首个引擎提供可确认的失败，或让其连续 60 秒报告零进展。提交智能任务并记录平台 ID、原生 ID、尝试和暂存卷。
+2. 等待平台确认原生停止。核对旧尝试暂存已回收、一致预留释放、旧引擎未继续写入。人为让旧暂存不可写时，平台停留在停止阶段并回传诊断。恢复存储后核对换到另一个引擎，平台 ID 和归属保持一致。
+3. 取回成品并比对散列。检查 `failover` 的 `previous_backend`、`previous_selection_reason`、`cause`、`status` 与原始错误。让替代引擎再报错，确认任务终止。复验手选、单引擎无源以及改派停止期间主动取消。

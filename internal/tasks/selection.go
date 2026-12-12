@@ -50,9 +50,12 @@ func (c selectionCohort) stats(ctx context.Context, tx *sql.Tx, backend string, 
                        json_extract(CAST(source_json AS TEXT),'$.url') AS url
               FROM tasks WHERE backend=? AND (?='public_bt' OR source_host=?))
     ), cohort AS (SELECT * FROM classified WHERE protocol=?), recent_outcomes AS (
-        SELECT state FROM cohort WHERE updated_at>=? AND
-            (state='ready' OR (state='failed' AND reason NOT IN ('user_quota','persistent_budget','ssd_budget','raid_budget')))
-        ORDER BY updated_at DESC,id DESC LIMIT 2
+        SELECT state FROM (
+            SELECT state,updated_at,id FROM cohort WHERE updated_at>=? AND
+                (state='ready' OR (state='failed' AND reason NOT IN ('user_quota','persistent_budget','ssd_budget','raid_budget','failover_no_eligible_downloader')))
+            UNION ALL
+            SELECT 'failed',created_at,previous_attempt_id FROM task_failovers WHERE previous_backend=? AND protocol=? AND source_host=? AND cause='native_failure' AND created_at>=?
+        ) ORDER BY updated_at DESC,id DESC LIMIT 2
     ), completions AS (
         SELECT result_bytes,finished_at,started_at FROM cohort WHERE state='ready' AND result_bytes>0
             AND finished_at>=? AND started_at IS NOT NULL AND (?<=0 OR (result_bytes>=?)=(?>=?))
@@ -64,6 +67,6 @@ func (c selectionCohort) stats(ctx context.Context, tx *sql.Tx, backend string, 
         (SELECT count(*) FROM recent_outcomes WHERE state='failed')`
 	yesterday := now.Add(-24 * time.Hour).Unix()
 	var stats selectionStats
-	err := tx.QueryRowContext(ctx, query, backend, c.protocol, c.host, c.protocol, yesterday, now.Add(-7*24*time.Hour).Unix(), c.bytes, largeTransferBytes, c.bytes, largeTransferBytes, yesterday).Scan(&stats.rate, &stats.recent, &stats.inFlight, &stats.failures)
+	err := tx.QueryRowContext(ctx, query, backend, c.protocol, c.host, c.protocol, yesterday, backend, c.protocol, c.host, yesterday, now.Add(-7*24*time.Hour).Unix(), c.bytes, largeTransferBytes, c.bytes, largeTransferBytes, yesterday).Scan(&stats.rate, &stats.recent, &stats.inFlight, &stats.failures)
 	return stats, err
 }

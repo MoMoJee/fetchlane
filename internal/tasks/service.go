@@ -96,6 +96,7 @@ type Task struct {
 	Time        string          `json:"created_at"`
 	Revision    int             `json:"revision"`
 	Error       json.RawMessage `json:"error,omitempty"`
+	Failover    json.RawMessage `json:"failover,omitempty"`
 	Reason      string          `json:"queue_reason,omitempty"`
 }
 
@@ -241,18 +242,18 @@ func (s Service) create(ctx context.Context, owner, key string, input createInpu
 	return s.get(ctx, owner, taskID)
 }
 
-const taskFields = `id,state,backend,progress,created_at,revision,error_json,reason,source_json,received_bytes,byte_total,speed_bps,speed_source,sample_at,result_bytes,started_at,finished_at,native_state,CASE WHEN state='ready' THEN (SELECT CASE WHEN count(*)=1 THEN min(f.id) END FROM files f WHERE f.task_id=tasks.id AND f.owner_id=tasks.owner_id AND f.archive_id IS NULL) END`
+const taskFields = `id,state,backend,progress,created_at,revision,error_json,reason,source_json,received_bytes,byte_total,speed_bps,speed_source,sample_at,result_bytes,started_at,finished_at,native_state,CASE WHEN state='ready' THEN (SELECT CASE WHEN count(*)=1 THEN min(f.id) END FROM files f WHERE f.task_id=tasks.id AND f.owner_id=tasks.owner_id AND f.archive_id IS NULL) END,(SELECT json_object('previous_backend',previous_backend,'previous_selection_reason',previous_selection_reason,'cause',cause,'status',state,'error',json(CAST(error_json AS TEXT))) FROM task_failovers WHERE task_id=tasks.id)`
 
 type scanner interface{ Scan(...any) error }
 
 func scanTask(row scanner) (Task, error) {
 	var t Task
 	var timestamp int64
-	var errorJSON, sourceJSON []byte
+	var errorJSON, sourceJSON, failoverJSON []byte
 	var received, total, speed, sampled, started, finished sql.NullInt64
 	var result int64
 	var file sql.NullString
-	err := row.Scan(&t.ID, &t.State, &t.Backend, &t.Progress, &timestamp, &t.Revision, &errorJSON, &t.Reason, &sourceJSON, &received, &total, &speed, &t.SpeedSource, &sampled, &result, &started, &finished, &t.NativeState, &file)
+	err := row.Scan(&t.ID, &t.State, &t.Backend, &t.Progress, &timestamp, &t.Revision, &errorJSON, &t.Reason, &sourceJSON, &received, &total, &speed, &t.SpeedSource, &sampled, &result, &started, &finished, &t.NativeState, &file, &failoverJSON)
 	if err != nil {
 		return t, err
 	}
@@ -282,7 +283,7 @@ func scanTask(row scanner) (Task, error) {
 		}
 	}
 	t.Time = time.Unix(timestamp, 0).UTC().Format(time.RFC3339)
-	t.Error = errorJSON
+	t.Error, t.Failover = errorJSON, failoverJSON
 	return t, err
 }
 
@@ -333,17 +334,24 @@ func (s Service) cancel(ctx context.Context, owner, id string) (Task, error) {
 	if err != nil {
 		return Task{}, err
 	}
-	if current.State == "ready" || current.State == "cancelled" || current.State == "cancel_requested" {
+	if current.State == "ready" || current.State == "cancelled" {
 		return current, nil
 	}
 	if current.State == "failed" {
 		return Task{}, httpapi.NewProblem(409, "task_terminal", "Failed task is already stopped")
 	}
-	result, err := s.DB.ExecContext(ctx, `UPDATE tasks SET state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'cancel_requested' END,revision=revision+1,updated_at=? WHERE id=? AND owner_id=? AND state IN ('queued','dispatching','running','reconciling','finalizing')`, time.Now().Unix(), id, owner)
+	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return Task{}, err
 	}
-	if _, err := result.RowsAffected(); err != nil {
+	defer tx.Rollback()
+	if _, err := tx.ExecContext(ctx, `UPDATE task_failovers SET state='aborted' WHERE task_id=? AND state='stopping' AND EXISTS(SELECT 1 FROM tasks WHERE id=? AND owner_id=? AND reason='failover_stopping')`, id, id, owner); err != nil {
+		return Task{}, err
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'cancel_requested' END,reason=CASE reason WHEN 'failover_stopping' THEN '' ELSE reason END,revision=revision+1,updated_at=? WHERE id=? AND owner_id=? AND (state IN ('queued','dispatching','running','reconciling','finalizing') OR (state='cancel_requested' AND reason='failover_stopping'))`, time.Now().Unix(), id, owner); err != nil {
+		return Task{}, err
+	}
+	if err := tx.Commit(); err != nil {
 		return Task{}, err
 	}
 	return s.get(ctx, owner, id)
@@ -375,7 +383,7 @@ func (s Service) retry(ctx context.Context, owner, id, key string) (Task, error)
 		if state != "failed" && state != "cancelled" {
 			return Task{}, httpapi.NewProblem(409, "retry_state", "Only stopped tasks can be retried")
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,retries=retries+1,selection_reason='',received_bytes=NULL,byte_total=NULL,speed_bps=NULL,speed_source='',sample_at=NULL,native_state='',source_bytes=-1,torrent_magnet='',staging_volume='ssd',staging_map='',state='queued',backend='',job_id='',progress=0,error_json=NULL,cancel_ack=0,submit_started=0,reserved_bytes=0,reason='',started_at=NULL,finished_at=NULL,result_bytes=0,revision=revision+1,updated_at=? WHERE id=? AND owner_id=?`, httpapi.RequestID(), time.Now().Unix(), id, owner); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,retries=retries+1,selection_reason='',progress_at=NULL,progress_high=0,received_high=0,received_bytes=NULL,byte_total=NULL,speed_bps=NULL,speed_source='',sample_at=NULL,native_state='',source_bytes=-1,torrent_magnet='',staging_volume='ssd',staging_map='',state='queued',backend='',job_id='',progress=0,error_json=NULL,cancel_ack=0,submit_started=0,reserved_bytes=0,reason='',started_at=NULL,finished_at=NULL,result_bytes=0,revision=revision+1,updated_at=? WHERE id=? AND owner_id=?`, httpapi.RequestID(), time.Now().Unix(), id, owner); err != nil {
 			return Task{}, err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO task_idempotency VALUES(?,'retry',?,?,?)`, owner, key, id, id); err != nil {
