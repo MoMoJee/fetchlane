@@ -18,6 +18,7 @@ import (
 	"time"
 
 	"github.com/MoMoJee/fetchlane/internal/config"
+	"github.com/MoMoJee/fetchlane/internal/downloaders"
 	"github.com/MoMoJee/fetchlane/internal/downloaders/aria2"
 	"github.com/MoMoJee/fetchlane/internal/downloaders/baidu"
 	"github.com/MoMoJee/fetchlane/internal/downloaders/xunlei"
@@ -127,7 +128,11 @@ func serve(settings config.Settings) error {
 				localRoot = settings.Storage.SSD.Path
 			}
 			engines[0].Adapter = xunlei.Adapter{Client: client, RemoteRoot: x.RemoteRoot, LocalRoot: localRoot}
-			engines[0].LocalRoot = localRoot
+			engines[0].LocalRoot, engines[0].RemoteRoot = localRoot, x.RemoteRoot
+			if x.RAID.LocalRoot != "" {
+				engines[0].RAIDLocalRoot, engines[0].RAIDRemoteRoot = x.RAID.LocalRoot, x.RAID.RemoteRoot
+				engines[0].RAIDAdapter = xunlei.Adapter{Client: client, RemoteRoot: x.RAID.RemoteRoot, LocalRoot: x.RAID.LocalRoot}
+			}
 		}
 		if b := settings.Downloaders.Baidu; b.Enabled {
 			var broker baidu.ShareProvider
@@ -153,9 +158,23 @@ func serve(settings config.Settings) error {
 			if err != nil {
 				return err
 			}
-			engines = append(engines, tasks.Engine{ID: "aria2", Capability: aria2.Capability(), LocalRoot: a.LocalRoot, Kinds: []string{"url"}, Slots: a.Slots, Adapter: adapter})
+			engine := tasks.Engine{ID: "aria2", Capability: aria2.Capability(), LocalRoot: a.LocalRoot, RemoteRoot: a.RemoteRoot, Kinds: []string{"url"}, Slots: a.Slots, Adapter: adapter}
+			if a.RAID.LocalRoot != "" {
+				engine.RAIDLocalRoot, engine.RAIDRemoteRoot = a.RAID.LocalRoot, a.RAID.RemoteRoot
+				engine.RAIDAdapter, err = aria2.New(a.Endpoint, os.Getenv(a.SecretEnv), a.RAID.RemoteRoot)
+				if err != nil {
+					return err
+				}
+			}
+			engines = append(engines, engine)
 		}
-		worker := tasks.New(tasks.Service{DB: db, Identity: service, Engines: engines, MaxRunning: settings.Scheduler.MaxRunning, UserMaxRunning: settings.Scheduler.UserMaxRunning, SSD: settings.Storage.SSD.Path, Persistent: settings.Storage.Persistent.Path, SSDBytes: settings.Storage.SSD.Budget, PersistentBytes: settings.Storage.Persistent.Budget, QuotaBytes: settings.Storage.QuotaBytes, FileTTL: settings.Storage.FileTTL, ZIPTTL: settings.Storage.ZIPTTL, MetricInterface: settings.Metrics.Interface, MetricInterval: time.Duration(settings.Metrics.IntervalSeconds) * time.Second, MetricCgroups: settings.Metrics.Cgroups, SourcePolicy: tasks.PublicURLPolicy(settings.Sources.AllowedHosts), StorageCheck: settings.CheckStorage, StopAt: settings.Storage.SSD.StopAt, ResumeAt: settings.Storage.SSD.ResumeAt})
+		var sourceSize func(context.Context, downloaders.Source) int64
+		var storageMountCheck func(bool) error
+		if settings.Storage.RAID.Path != "" {
+			sourceSize = tasks.PublicSourceSize(settings.Sources.AllowedHosts)
+			storageMountCheck = settings.CheckStorageMounts
+		}
+		worker := tasks.New(tasks.Service{DB: db, Identity: service, Engines: engines, MaxRunning: settings.Scheduler.MaxRunning, UserMaxRunning: settings.Scheduler.UserMaxRunning, SSD: settings.Storage.SSD.Path, RAID: settings.Storage.RAID.Path, RAIDBytes: settings.Storage.RAID.Budget, SourceSize: sourceSize, StorageMountCheck: storageMountCheck, Persistent: settings.Storage.Persistent.Path, SSDBytes: settings.Storage.SSD.Budget, PersistentBytes: settings.Storage.Persistent.Budget, QuotaBytes: settings.Storage.QuotaBytes, FileTTL: settings.Storage.FileTTL, ZIPTTL: settings.Storage.ZIPTTL, MetricInterface: settings.Metrics.Interface, MetricInterval: time.Duration(settings.Metrics.IntervalSeconds) * time.Second, MetricCgroups: settings.Metrics.Cgroups, SourcePolicy: tasks.PublicURLPolicy(settings.Sources.AllowedHosts), StorageCheck: settings.CheckStorage, StopAt: settings.Storage.SSD.StopAt, ResumeAt: settings.Storage.SSD.ResumeAt})
 		if err := enableTestFixture(settings, &worker); err != nil {
 			return err
 		}

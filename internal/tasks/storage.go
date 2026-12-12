@@ -34,11 +34,15 @@ type fileEntry struct {
 	accessed int64
 }
 
-func (s Service) cleanAttempt(backend, attempt string) error {
+func (s Service) cleanAttempt(backend, attempt, volume, mapping string) error {
 	if !opaqueID.MatchString(attempt) {
 		return errors.New("invalid attempt reference")
 	}
-	root, err := os.OpenRoot(s.scratch(backend))
+	staging, _, err := s.stagingRoot(backend, volume, mapping)
+	if err != nil {
+		return err
+	}
+	root, err := os.OpenRoot(staging)
 	if err != nil {
 		return err
 	}
@@ -67,7 +71,11 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 	}
 	s.publishMu.Lock()
 	defer s.publishMu.Unlock()
-	source, err := os.OpenRoot(s.scratch(w.backend))
+	staging, _, err := s.stagingRoot(w.backend, w.volume, w.mapping)
+	if err != nil {
+		return err
+	}
+	source, err := os.OpenRoot(staging)
 	if err != nil {
 		return err
 	}
@@ -152,7 +160,7 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 			return err
 		}
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO staging_cleanup(backend,attempt_id,cleanup_after) VALUES(?,?,?) ON CONFLICT(attempt_id) DO NOTHING`, w.backend, w.attempt, time.Now().Unix()); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO staging_cleanup(backend,attempt_id,cleanup_after,staging_volume,staging_map) VALUES(?,?,?,?,?) ON CONFLICT(attempt_id) DO NOTHING`, w.backend, w.attempt, time.Now().Unix(), stagingVolume(w.volume), w.mapping); err != nil {
 		return err
 	}
 	return tx.Commit()
@@ -308,20 +316,18 @@ func (w *downloadResponse) Write(b []byte) (int, error) {
 }
 
 func (s Service) cleanupStaleAttempts(ctx context.Context) error {
-	var backend, attempt string
-	err := s.DB.QueryRowContext(ctx, `SELECT backend,attempt_id FROM staging_cleanup WHERE cleanup_after<=? ORDER BY cleanup_after LIMIT 1`, time.Now().Unix()).Scan(&backend, &attempt)
+	var backend, attempt, volume, mapping string
+	err := s.DB.QueryRowContext(ctx, `SELECT backend,attempt_id,staging_volume,staging_map FROM staging_cleanup WHERE cleanup_after<=? ORDER BY cleanup_after LIMIT 1`, time.Now().Unix()).Scan(&backend, &attempt, &volume, &mapping)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
 	if err != nil {
 		return err
 	}
-	if s.StorageCheck != nil {
-		if err := s.StorageCheck(); err != nil {
-			return err
-		}
+	if err := s.checkAttemptStorage(volume); err != nil {
+		return err
 	}
-	if err := s.cleanAttempt(backend, attempt); err != nil {
+	if err := s.cleanAttempt(backend, attempt, volume, mapping); err != nil {
 		_, _ = s.DB.ExecContext(ctx, `UPDATE staging_cleanup SET cleanup_after=? WHERE attempt_id=?`, time.Now().Add(time.Minute).Unix(), attempt)
 		return err
 	}

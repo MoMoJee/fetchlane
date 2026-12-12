@@ -7,6 +7,7 @@ import (
 	"net/netip"
 	"net/url"
 	"os"
+	"path"
 	"path/filepath"
 	"strconv"
 	"strings"
@@ -32,6 +33,7 @@ type Settings struct {
 	} `json:"scheduler"`
 	Storage struct {
 		SSD        Volume `json:"ssd"`
+		RAID       Volume `json:"raid_staging"`
 		Persistent Volume `json:"persistent"`
 		QuotaBytes int64  `json:"default_user_quota_bytes"`
 		FileTTL    int64  `json:"file_retention_seconds"`
@@ -55,14 +57,20 @@ type Settings struct {
 	} `json:"recovery"`
 }
 
+type StagingMapping struct {
+	LocalRoot  string `json:"local_root"`
+	RemoteRoot string `json:"remote_root"`
+}
+
 type Xunlei struct {
-	LocalRoot   string `json:"local_root"`
-	Enabled     bool   `json:"enabled"`
-	PanelBase   string `json:"panel_base"`
-	UsernameEnv string `json:"username_env"`
-	PasswordEnv string `json:"password_env"`
-	RemoteRoot  string `json:"remote_root"`
-	Slots       int    `json:"slots"`
+	RAID        StagingMapping `json:"raid_staging"`
+	LocalRoot   string         `json:"local_root"`
+	Enabled     bool           `json:"enabled"`
+	PanelBase   string         `json:"panel_base"`
+	UsernameEnv string         `json:"username_env"`
+	PasswordEnv string         `json:"password_env"`
+	RemoteRoot  string         `json:"remote_root"`
+	Slots       int            `json:"slots"`
 }
 
 type Baidu struct {
@@ -76,12 +84,13 @@ type Baidu struct {
 }
 
 type Aria2 struct {
-	LocalRoot  string `json:"local_root"`
-	Enabled    bool   `json:"enabled"`
-	Endpoint   string `json:"endpoint"`
-	SecretEnv  string `json:"secret_env"`
-	RemoteRoot string `json:"remote_root"`
-	Slots      int    `json:"slots"`
+	RAID       StagingMapping `json:"raid_staging"`
+	LocalRoot  string         `json:"local_root"`
+	Enabled    bool           `json:"enabled"`
+	Endpoint   string         `json:"endpoint"`
+	SecretEnv  string         `json:"secret_env"`
+	RemoteRoot string         `json:"remote_root"`
+	Slots      int            `json:"slots"`
 }
 
 type OIDC struct {
@@ -189,6 +198,22 @@ func (s Settings) validate() error {
 	if a.Enabled && (a.Endpoint == "" || a.RemoteRoot == "" || a.Slots < 1 || os.Getenv(a.SecretEnv) == "") {
 		return fmt.Errorf("enabled aria2 requires RPC endpoint, remote root, slots and credential reference")
 	}
+	raid := s.Storage.RAID
+	if raid != (Volume{}) && (raid.Path == "" || raid.Budget <= 0 || raid.StopAt != 0 || raid.ResumeAt != 0) {
+		return fmt.Errorf("storage.raid_staging requires a path and positive budget")
+	}
+	for _, m := range []struct {
+		name      string
+		raid      StagingMapping
+		ssdRemote string
+	}{{"xunlei", x.RAID, x.RemoteRoot}, {"aria2", a.RAID, a.RemoteRoot}} {
+		if m.raid == (StagingMapping{}) {
+			continue
+		}
+		if raid == (Volume{}) || !filepath.IsAbs(m.raid.LocalRoot) || !path.IsAbs(m.raid.RemoteRoot) || path.Clean(m.raid.RemoteRoot) == "/" || pathOverlap(m.raid.RemoteRoot, m.ssdRemote) {
+			return fmt.Errorf("%s RAID mapping requires distinct absolute roots and storage.raid_staging", m.name)
+		}
+	}
 	oidc := s.Identity.OIDC
 	if s.Downloaders.Xunlei.Enabled || s.Downloaders.Aria2.Enabled {
 		if len(s.Sources.AllowedHosts) == 0 {
@@ -219,51 +244,169 @@ func (s Settings) CheckStorage() error {
 	if err := writable(filepath.Dir(s.Database.Path)); err != nil {
 		return fmt.Errorf("database directory: %w", err)
 	}
-	for name, v := range map[string]Volume{"ssd": s.Storage.SSD, "persistent": s.Storage.Persistent} {
+	volumes := map[string]Volume{"ssd": s.Storage.SSD, "persistent": s.Storage.Persistent}
+	if s.Storage.RAID.Path != "" {
+		volumes["raid_staging"] = s.Storage.RAID
+	}
+	for name, v := range volumes {
 		if v.Path == "" || v.Budget <= 0 {
 			return fmt.Errorf("storage.%s requires a path and positive budget", name)
 		}
-		if v.MountPoint != "" {
-			root, err := filepath.Abs(v.MountPoint)
-			if err != nil {
-				return err
-			}
-			folder, err := filepath.EvalSymlinks(v.Path)
-			if err != nil {
-				return err
-			}
-			folder, err = filepath.Abs(folder)
-			if err != nil {
-				return err
-			}
-			rel, err := filepath.Rel(root, folder)
-			if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-				return fmt.Errorf("storage.%s escapes configured mount", name)
-			}
-			if err := mounted(root); err != nil {
-				return fmt.Errorf("storage.%s: %w", name, err)
-			}
+		if err := checkVolumeMount(v); err != nil {
+			return fmt.Errorf("storage.%s: %w", name, err)
 		}
 		if err := writable(v.Path); err != nil {
 			return fmt.Errorf("storage.%s: %w", name, err)
+		}
+	}
+	if s.Storage.RAID.Path != "" {
+		if err := s.checkRAIDMappings(); err != nil {
+			return err
 		}
 	}
 	for name, item := range map[string]struct {
 		enabled bool
 		root    string
 	}{"xunlei": {s.Downloaders.Xunlei.Enabled, s.Downloaders.Xunlei.LocalRoot}, "aria2": {s.Downloaders.Aria2.Enabled, s.Downloaders.Aria2.LocalRoot}} {
-		if !item.enabled || item.root == "" {
+		if item.enabled && item.root != "" {
+			if _, err := canonicalFolder(item.root); err != nil {
+				return fmt.Errorf("%s local root: %w", name, err)
+			}
+			if err := writable(item.root); err != nil {
+				return fmt.Errorf("%s local root: %w", name, err)
+			}
+		}
+	}
+	return nil
+}
+
+// CheckStorageMounts guards operations on a running instance without creating
+// probe files. A full volume must still allow cancellation and reclamation.
+func (s Settings) CheckStorageMounts(raid bool) error {
+	stage := s.Storage.SSD
+	if raid {
+		stage = s.Storage.RAID
+	}
+	if err := checkVolumeMount(stage); err != nil {
+		return fmt.Errorf("staging mount: %w", err)
+	}
+	if err := checkVolumeMount(s.Storage.Persistent); err != nil {
+		return fmt.Errorf("persistent mount: %w", err)
+	}
+	return nil
+}
+
+func checkVolumeMount(v Volume) error {
+	if v.Path == "" {
+		return fmt.Errorf("volume path is required")
+	}
+	if v.MountPoint == "" {
+		entry, err := os.Stat(v.Path)
+		if err != nil {
+			return err
+		}
+		if !entry.IsDir() {
+			return fmt.Errorf("volume path must be a directory")
+		}
+		return nil
+	}
+	folder, err := canonicalFolder(v.Path)
+	if err != nil {
+		return err
+	}
+	root, err := filepath.Abs(v.MountPoint)
+	if err != nil {
+		return err
+	}
+	if _, within := localRel(root, folder); !within {
+		return fmt.Errorf("volume escapes configured mount")
+	}
+	return mounted(root)
+}
+
+func pathOverlap(a, b string) bool {
+	a, b = path.Clean(a), path.Clean(b)
+	return a == b || strings.HasPrefix(a, b+"/") || strings.HasPrefix(b, a+"/") || a == "/" || b == "/"
+}
+
+func localRel(root, target string) (string, bool) {
+	rel, err := filepath.Rel(root, target)
+	return rel, err == nil && rel != ".." && !strings.HasPrefix(rel, ".."+string(os.PathSeparator))
+}
+
+func canonicalFolder(folder string) (string, error) {
+	folder, err := filepath.EvalSymlinks(folder)
+	if err != nil {
+		return "", err
+	}
+	folder, err = filepath.Abs(folder)
+	if err != nil {
+		return "", err
+	}
+	if filepath.Dir(folder) == folder {
+		return "", fmt.Errorf("staging needs a dedicated directory")
+	}
+	return folder, nil
+}
+
+func (s Settings) checkRAIDMappings() error {
+	raid, err := canonicalFolder(s.Storage.RAID.Path)
+	if err != nil {
+		return fmt.Errorf("RAID staging: %w", err)
+	}
+	for _, base := range []string{s.Storage.SSD.Path, s.Storage.Persistent.Path} {
+		other, err := canonicalFolder(base)
+		if err != nil {
+			return err
+		}
+		_, insideOther := localRel(other, raid)
+		_, containsOther := localRel(raid, other)
+		if insideOther || containsOther {
+			return fmt.Errorf("RAID staging must be disjoint from SSD and persistent directories")
+		}
+	}
+	ssd, err := canonicalFolder(s.Storage.SSD.Path)
+	if err != nil {
+		return err
+	}
+	var raidRoots []string
+	for _, m := range []struct {
+		name, ssd string
+		enabled   bool
+		raid      StagingMapping
+	}{{"xunlei", s.Downloaders.Xunlei.LocalRoot, s.Downloaders.Xunlei.Enabled, s.Downloaders.Xunlei.RAID}, {"aria2", s.Downloaders.Aria2.LocalRoot, s.Downloaders.Aria2.Enabled, s.Downloaders.Aria2.RAID}} {
+		if !m.enabled {
 			continue
 		}
-		root, err := filepath.EvalSymlinks(item.root)
+		if m.ssd != "" {
+			primary, err := canonicalFolder(m.ssd)
+			if err != nil {
+				return fmt.Errorf("%s SSD staging: %w", m.name, err)
+			}
+			if _, within := localRel(ssd, primary); !within {
+				return fmt.Errorf("%s SSD mapping must be within storage.ssd", m.name)
+			}
+		}
+		if m.raid == (StagingMapping{}) {
+			continue
+		}
+		root, err := canonicalFolder(m.raid.LocalRoot)
 		if err != nil {
-			return fmt.Errorf("%s local root: %w", name, err)
+			return fmt.Errorf("%s RAID staging: %w", m.name, err)
 		}
-		if filepath.Base(root) == "." || filepath.Dir(root) == root {
-			return fmt.Errorf("%s root must be a dedicated staging directory", name)
+		if rel, within := localRel(raid, root); !within || rel == "." {
+			return fmt.Errorf("%s RAID mapping must be a dedicated child of storage.raid_staging", m.name)
 		}
+		for _, other := range raidRoots {
+			_, within := localRel(other, root)
+			_, contains := localRel(root, other)
+			if within || contains {
+				return fmt.Errorf("downloaders need separate RAID staging directories")
+			}
+		}
+		raidRoots = append(raidRoots, root)
 		if err := writable(root); err != nil {
-			return fmt.Errorf("%s local root: %w", name, err)
+			return fmt.Errorf("%s RAID staging: %w", m.name, err)
 		}
 	}
 	return nil

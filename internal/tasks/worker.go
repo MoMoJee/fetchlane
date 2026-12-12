@@ -17,7 +17,9 @@ import (
 type work struct {
 	id, owner, attempt, requested, backend, job, state string
 	source, options                                    []byte
-	reason                                             string
+	reason, volume, mapping                            string
+	sourceBytes                                        int64
+	probe                                              bool
 	ack, submitStarted                                 bool
 }
 
@@ -50,6 +52,12 @@ func (s Service) Run(ctx context.Context) {
 		go func() {
 			defer wg.Done()
 			defer active.Delete(w.id)
+			if w.probe {
+				if err := s.recordSourceSize(ctx, w); err != nil && ctx.Err() == nil {
+					slog.Warn("source size check pending", "task_id", w.id)
+				}
+				return
+			}
 			if err := s.process(ctx, w); err != nil && ctx.Err() == nil {
 				slog.Warn("task processing pending", "task_id", w.id, "state", w.state)
 			}
@@ -78,10 +86,17 @@ func (s Service) dispatchTick(ctx context.Context, active *sync.Map, launch func
 			return
 		}
 		if _, running := active.LoadOrStore(w.id, struct{}{}); running {
+			if w.state == "queued" && w.sourceBytes < 0 && s.SourceSize != nil {
+				return
+			}
 			continue
 		}
 		if w.state == "queued" {
 			ok, err := s.reserve(ctx, &w)
+			if w.probe {
+				launch(w)
+				return
+			}
 			if !ok || err != nil {
 				active.Delete(w.id)
 				// A worker may release a slot after this check. Revisit higher-priority
@@ -97,7 +112,7 @@ func (s Service) dispatchTick(ctx context.Context, active *sync.Map, launch func
 }
 
 func (s Service) pending(ctx context.Context) ([]work, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT id,owner_id,attempt_id,requested_backend,backend,job_id,state,source_json,options_json,cancel_ack,submit_started,reason FROM tasks WHERE state IN ('queued','dispatching','running','reconciling','finalizing','cancel_requested') ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END,COALESCE((SELECT priority FROM user_policies WHERE user_id=tasks.owner_id),0) DESC,created_at,id LIMIT 1024`)
+	rows, err := s.DB.QueryContext(ctx, `SELECT id,owner_id,attempt_id,requested_backend,backend,job_id,state,source_json,options_json,cancel_ack,submit_started,reason,source_bytes,staging_volume,staging_map FROM tasks WHERE state IN ('queued','dispatching','running','reconciling','finalizing','cancel_requested') ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END,COALESCE((SELECT priority FROM user_policies WHERE user_id=tasks.owner_id),0) DESC,created_at,id LIMIT 1024`)
 	if err != nil {
 		return nil, err
 	}
@@ -105,7 +120,7 @@ func (s Service) pending(ctx context.Context) ([]work, error) {
 	var result []work
 	for rows.Next() {
 		var w work
-		if err := rows.Scan(&w.id, &w.owner, &w.attempt, &w.requested, &w.backend, &w.job, &w.state, &w.source, &w.options, &w.ack, &w.submitStarted, &w.reason); err != nil {
+		if err := rows.Scan(&w.id, &w.owner, &w.attempt, &w.requested, &w.backend, &w.job, &w.state, &w.source, &w.options, &w.ack, &w.submitStarted, &w.reason, &w.sourceBytes, &w.volume, &w.mapping); err != nil {
 			return nil, err
 		}
 		result = append(result, w)
@@ -114,15 +129,13 @@ func (s Service) pending(ctx context.Context) ([]work, error) {
 }
 
 func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
-	w.reason = ""
+	w.reason, w.probe = "", false
 	var source downloaders.Source
 	if err := json.Unmarshal(w.source, &source); err != nil {
 		return false, err
 	}
-	if s.StorageCheck != nil {
-		if err := s.StorageCheck(); err != nil {
-			return false, s.wait(ctx, w.id, "storage_unavailable")
-		}
+	if err := s.checkAttemptStorage(ssdVolume); err != nil {
+		return false, s.wait(ctx, w.id, "storage_unavailable")
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -157,34 +170,19 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	if user >= maxUser {
 		return waiting("user_concurrency")
 	}
-	used, err := s.measureStaging()
+	if s.SourceSize != nil && s.RAIDBytes > 0 && source.Kind == "url" && w.sourceBytes < 0 {
+		w.probe = true
+		return false, nil
+	}
+	initial := w.sourceBytes
+	if initial <= 0 {
+		initial = max(int64(1), min(int64(64<<20), s.SSDBytes/int64(s.MaxRunning), quota/int64(maxUser)))
+	}
+	volume, reason, err := s.dispatchVolume(ctx, tx, *w, initial)
 	if err != nil {
 		return false, err
 	}
-	stop := s.StopAt
-	if stop == 0 {
-		stop = s.SSDBytes
-	}
-	if stop > 0 && used.total >= stop {
-		s.watermark.Store(true)
-	}
-	if s.watermark.Load() {
-		resume := s.ResumeAt
-		if s.StopAt == 0 {
-			resume = stop - 1
-		}
-		if used.total > resume {
-			return waiting("ssd_watermark")
-		}
-		s.watermark.Store(false)
-	}
-	// Initial reservation is small and can grow after the engine reports a known total.
-	initial := max(int64(1), min(int64(64<<20), s.SSDBytes/int64(s.MaxRunning), quota/int64(maxUser)))
-	limits, err := s.storageHeadroom(ctx, tx, w.owner, w.attempt, used)
-	if err != nil {
-		return false, err
-	}
-	if reason := limits.exceeded(initial); reason != "" {
+	if reason != "" {
 		return waiting(reason)
 	}
 	var permitted []string
@@ -201,7 +199,7 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 		explore    bool
 	}
 	var choices []candidate
-	eligible := 0
+	eligible, mapped := 0, 0
 	for _, engine := range s.Engines {
 		if !allowedEngine(permitted, engine.ID) || !engine.supports(source, w.requested) {
 			continue
@@ -210,6 +208,10 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 			continue
 		}
 		eligible++
+		if volume == raidVolume && engine.RAIDAdapter == nil {
+			continue
+		}
+		mapped++
 		var count, recent, inFlight int
 		host := sourceHost(source)
 		if err := tx.QueryRowContext(ctx, `SELECT COALESCE(sum(state IN ('dispatching','running','reconciling','finalizing','cancel_requested')),0),COALESCE(sum(source_host=? AND started_at>=?),0),COALESCE(sum(source_host=? AND state IN ('dispatching','running','reconciling','finalizing','cancel_requested')),0) FROM tasks WHERE backend=?`, host, time.Now().Add(-24*time.Hour).Unix(), host, engine.ID).Scan(&count, &recent, &inFlight); err != nil {
@@ -229,6 +231,9 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 		if eligible == 0 {
 			return waiting("no_eligible_downloader")
 		}
+		if mapped == 0 {
+			return waiting("raid_unavailable")
+		}
 		return waiting("downloader_capacity")
 	}
 	sort.Slice(choices, func(i, j int) bool {
@@ -247,8 +252,12 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 		return a.id < b.id
 	})
 	next := choices[0].id
+	_, mapping, err := s.stagingRoot(next, volume, "")
+	if err != nil {
+		return false, err
+	}
 	now := time.Now().Unix()
-	result, err := tx.ExecContext(ctx, `UPDATE tasks SET backend=?,state='dispatching',reserved_bytes=?,reason='',started_at=?,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND state='queued'`, next, initial, now, now, w.id, w.attempt)
+	result, err := tx.ExecContext(ctx, `UPDATE tasks SET backend=?,staging_volume=?,staging_map=?,state='dispatching',reserved_bytes=?,reason='',started_at=?,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND state='queued'`, next, volume, mapping, initial, now, now, w.id, w.attempt)
 	if err != nil {
 		return false, err
 	}
@@ -259,7 +268,7 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	if err := tx.Commit(); err != nil {
 		return false, err
 	}
-	w.backend = next
+	w.backend, w.volume, w.mapping = next, volume, mapping
 	return true, nil
 }
 
@@ -269,10 +278,21 @@ func (s Service) wait(ctx context.Context, id, reason string) error {
 }
 
 func (s Service) process(ctx context.Context, w work) error {
+	if _, _, err := s.stagingRoot(w.backend, w.volume, w.mapping); err != nil {
+		return s.recordDiagnostic(ctx, w, err)
+	}
+	if w.volume == raidVolume {
+		if err := s.checkAttemptStorage(w.volume); err != nil {
+			return s.recordDiagnostic(ctx, w, err)
+		}
+	}
 	var adapter downloaders.Adapter
 	for _, engine := range s.Engines {
 		if engine.ID == w.backend {
 			adapter = engine.Adapter
+			if w.volume == raidVolume {
+				adapter = engine.RAIDAdapter
+			}
 			break
 		}
 	}
@@ -305,15 +325,13 @@ func (s Service) process(ctx context.Context, w work) error {
 		}
 		if w.state != "queued" && w.job == "" && !w.submitStarted && (w.state == "dispatching" || w.state == "cancel_requested") {
 			// No native mutation could have occurred. Reset only this attempt's private scratch.
-			if s.StorageCheck != nil {
-				if err := s.StorageCheck(); err != nil {
-					return err
-				}
+			if err := s.checkAttemptStorage(w.volume); err != nil {
+				return err
 			}
-			if err := s.cleanAttempt(w.backend, w.attempt); err != nil {
+			if err := s.cleanAttempt(w.backend, w.attempt, w.volume, w.mapping); err != nil {
 				return s.recordDiagnostic(ctx, w, err)
 			}
-			_, err := s.DB.ExecContext(ctx, `UPDATE tasks SET state=CASE state WHEN 'cancel_requested' THEN 'cancelled' ELSE 'queued' END, reserved_bytes=0,backend='',started_at=NULL,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND submit_started=0 AND state IN ('dispatching','cancel_requested')`, time.Now().Unix(), w.id, w.attempt)
+			_, err := s.DB.ExecContext(ctx, `UPDATE tasks SET state=CASE state WHEN 'cancel_requested' THEN 'cancelled' ELSE 'queued' END, reserved_bytes=0,backend='',staging_volume='ssd',staging_map='',started_at=NULL,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND submit_started=0 AND state IN ('dispatching','cancel_requested')`, time.Now().Unix(), w.id, w.attempt)
 			return err
 		}
 	}
@@ -337,10 +355,8 @@ func (s Service) process(ctx context.Context, w work) error {
 		return s.observe(ctx, w, o, nil)
 	}
 	if w.state == "finalizing" {
-		if s.StorageCheck != nil {
-			if err := s.StorageCheck(); err != nil {
-				return err
-			}
+		if err := s.checkAttemptStorage(w.volume); err != nil {
+			return err
 		}
 		outputs, err := adapter.Outputs(ctx, attempt, w.job)
 		if err != nil {
@@ -353,12 +369,10 @@ func (s Service) process(ctx context.Context, w work) error {
 		stoppedForBudget := budgetStop(w.reason)
 		terminalBudgetJob := stoppedForBudget && (status.Phase == "complete" && err == nil || status.Phase == "failed")
 		if (errors.Is(err, downloaders.ErrJobMissing) && (w.ack || stoppedForBudget)) || (err == nil && status.Phase == "cancelled") || terminalBudgetJob {
-			if s.StorageCheck != nil {
-				if err := s.StorageCheck(); err != nil {
-					return err
-				}
+			if err := s.checkAttemptStorage(w.volume); err != nil {
+				return err
 			}
-			if err := s.cleanAttempt(w.backend, w.attempt); err != nil {
+			if err := s.cleanAttempt(w.backend, w.attempt, w.volume, w.mapping); err != nil {
 				return s.recordDiagnostic(ctx, w, err)
 			}
 			next := "cancelled"
@@ -430,7 +444,7 @@ func (s Service) observe(ctx context.Context, w work, o downloaders.Observation,
 		return err
 	}
 	if next == "failed" || next == "cancelled" {
-		if _, err := tx.ExecContext(ctx, `INSERT INTO staging_cleanup (backend,attempt_id,cleanup_after) SELECT backend,attempt_id,? FROM tasks WHERE id=? AND attempt_id=? AND state IN ('failed','cancelled') ON CONFLICT(attempt_id) DO NOTHING`, time.Now().Add(24*time.Hour).Unix(), w.id, w.attempt); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO staging_cleanup (backend,attempt_id,cleanup_after,staging_volume,staging_map) SELECT backend,attempt_id,?,staging_volume,staging_map FROM tasks WHERE id=? AND attempt_id=? AND state IN ('failed','cancelled') ON CONFLICT(attempt_id) DO NOTHING`, time.Now().Add(24*time.Hour).Unix(), w.id, w.attempt); err != nil {
 			return err
 		}
 	}
@@ -453,7 +467,7 @@ func (s Service) recordSubmitError(ctx context.Context, w work, err error) error
 		return updateErr
 	}
 	if notSent != nil && notSent.Cleanup {
-		if _, updateErr = tx.ExecContext(ctx, `INSERT INTO staging_cleanup(backend,attempt_id,cleanup_after) VALUES(?,?,?) ON CONFLICT(attempt_id) DO NOTHING`, w.backend, w.attempt, time.Now().Unix()); updateErr != nil {
+		if _, updateErr = tx.ExecContext(ctx, `INSERT INTO staging_cleanup(backend,attempt_id,cleanup_after,staging_volume,staging_map) VALUES(?,?,?,?,?) ON CONFLICT(attempt_id) DO NOTHING`, w.backend, w.attempt, time.Now().Unix(), stagingVolume(w.volume), w.mapping); updateErr != nil {
 			return updateErr
 		}
 	}

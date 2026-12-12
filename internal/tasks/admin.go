@@ -62,6 +62,13 @@ func (s Service) registerAdmin(mux *http.ServeMux) {
 		if scratchErr == nil {
 			storage["staging_used_bytes"] = strconv.FormatInt(scratch, 10)
 		}
+		if s.RAIDBytes > 0 {
+			storage["raid_staging_budget_bytes"] = strconv.FormatInt(s.RAIDBytes, 10)
+			storage["raid_staging_used_bytes"] = "missing"
+			if staging, err := s.measureStaging(raidVolume); err == nil {
+				storage["raid_staging_used_bytes"] = strconv.FormatInt(staging.total, 10)
+			}
+		}
 		var mem runtime.MemStats
 		runtime.ReadMemStats(&mem)
 		now, host, process, _ := s.readMetrics()

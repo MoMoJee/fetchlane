@@ -59,15 +59,22 @@ func isPublic(ip netip.Addr) bool {
 }
 
 func (s Service) scratchUsage() (int64, error) {
-	used, err := s.measureStaging()
+	used, err := s.measureStaging(ssdVolume)
 	return used.total, err
 }
 
-func (s Service) measureStaging() (stagingUsage, error) {
+func (s Service) measureStaging(volume string) (stagingUsage, error) {
 	used := stagingUsage{byFolder: make(map[string]int64)}
 	roots := []string{s.SSD}
+	if volume == raidVolume {
+		roots[0] = s.RAID
+	}
 	for _, e := range s.Engines {
-		if e.Adapter != nil && e.LocalRoot != "" {
+		if volume == raidVolume {
+			if e.RAIDAdapter != nil && e.RAIDLocalRoot != "" {
+				roots = append(roots, e.RAIDLocalRoot)
+			}
+		} else if e.Adapter != nil && e.LocalRoot != "" {
 			roots = append(roots, e.LocalRoot)
 		}
 	}
@@ -130,17 +137,21 @@ func (s Service) measureStaging() (stagingUsage, error) {
 }
 
 // Read the private folder when the backend provides no reliable byte counter.
-func (s Service) attemptStagingUsage(backend, attempt string) (int64, error) {
-	if !opaqueID.MatchString(attempt) {
+func (s Service) attemptStagingUsage(w work) (int64, error) {
+	if !opaqueID.MatchString(w.attempt) {
 		return 0, errors.New("invalid attempt ID")
 	}
-	root, err := os.OpenRoot(s.scratch(backend))
+	staging, _, err := s.stagingRoot(w.backend, w.volume, w.mapping)
+	if err != nil {
+		return 0, err
+	}
+	root, err := os.OpenRoot(staging)
 	if err != nil {
 		return 0, err
 	}
 	defer root.Close()
 	var used int64
-	err = fs.WalkDir(root.FS(), attempt, func(_ string, entry fs.DirEntry, err error) error {
+	err = fs.WalkDir(root.FS(), w.attempt, func(_ string, entry fs.DirEntry, err error) error {
 		if errors.Is(err, os.ErrNotExist) {
 			return nil
 		}

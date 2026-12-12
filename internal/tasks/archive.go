@@ -244,10 +244,8 @@ func (s Service) buildArchive(ctx context.Context, id, owner string) error {
 	if err != nil {
 		return err
 	}
-	if s.StorageCheck != nil {
-		if err := s.StorageCheck(); err != nil {
-			return err
-		}
+	if err := s.checkAttemptStorage(ssdVolume); err != nil {
+		return err
 	}
 	limit, err := s.reserveArchiveStorage(ctx, id, owner, items)
 	if err != nil || limit == 0 {

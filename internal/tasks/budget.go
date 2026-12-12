@@ -17,6 +17,7 @@ type stagingUsage struct {
 
 type storageCapacity struct {
 	user, persistent, staging int64
+	volume                    string
 }
 
 func (b storageCapacity) limit() int64 { return min(b.user, b.persistent, b.staging) }
@@ -28,14 +29,14 @@ func (b storageCapacity) exceeded(bytes int64) string {
 	case bytes > b.persistent:
 		return "persistent_budget"
 	case bytes > b.staging:
-		return "ssd_budget"
+		return b.volume + "_budget"
 	default:
 		return ""
 	}
 }
 
 func budgetStop(reason string) bool {
-	return reason == "user_quota" || reason == "persistent_budget" || reason == "ssd_budget"
+	return reason == "user_quota" || reason == "persistent_budget" || reason == "ssd_budget" || reason == "raid_budget"
 }
 
 func budgetProblem(reason string) *httpapi.Problem {
@@ -44,30 +45,37 @@ func budgetProblem(reason string) *httpapi.Problem {
 
 // storageHeadroom returns the most this attempt may reserve across all three budgets.
 // Scratch already written for another attempt counts once even when covered by its reservation.
-func (s Service) storageHeadroom(ctx context.Context, tx *sql.Tx, owner, folder string, used stagingUsage) (storageCapacity, error) {
-	limits := storageCapacity{persistent: s.PersistentBytes, staging: s.SSDBytes - used.total + used.byFolder[folder]}
+func (s Service) storageHeadroom(ctx context.Context, tx *sql.Tx, owner, folder, volume string, used stagingUsage) (storageCapacity, error) {
+	volume = stagingVolume(volume)
+	budget := s.SSDBytes
+	if volume == raidVolume {
+		budget = s.RAIDBytes
+	}
+	limits := storageCapacity{persistent: s.PersistentBytes, staging: budget - used.total + used.byFolder[folder], volume: volume}
 	var persistentUsed, userUsed int64
 	if err := tx.QueryRowContext(ctx, `SELECT COALESCE((SELECT quota_bytes FROM user_policies WHERE user_id=?),?),COALESCE(sum(bytes),0),COALESCE(sum(CASE WHEN owner_id=? THEN bytes END),0) FROM files`, owner, s.QuotaBytes, owner).Scan(&limits.user, &persistentUsed, &userUsed); err != nil {
 		return limits, err
 	}
 	limits.persistent -= persistentUsed
 	limits.user -= userUsed
-	rows, err := tx.QueryContext(ctx, `SELECT attempt_id,owner_id,reserved_bytes FROM tasks WHERE reserved_bytes>0 UNION ALL SELECT 'zip-'||id,owner_id,reserved_bytes FROM archives WHERE reserved_bytes>0`)
+	rows, err := tx.QueryContext(ctx, `SELECT attempt_id,owner_id,reserved_bytes,staging_volume FROM tasks WHERE reserved_bytes>0 UNION ALL SELECT 'zip-'||id,owner_id,reserved_bytes,'ssd' FROM archives WHERE reserved_bytes>0`)
 	if err != nil {
 		return limits, err
 	}
 	defer rows.Close()
 	for rows.Next() {
-		var otherFolder, otherOwner string
+		var otherFolder, otherOwner, otherVolume string
 		var bytes int64
-		if err := rows.Scan(&otherFolder, &otherOwner, &bytes); err != nil {
+		if err := rows.Scan(&otherFolder, &otherOwner, &bytes, &otherVolume); err != nil {
 			return limits, err
 		}
 		if otherFolder == folder {
 			continue
 		}
 		limits.persistent -= bytes
-		limits.staging -= max(int64(0), bytes-used.byFolder[otherFolder])
+		if otherVolume == volume {
+			limits.staging -= max(int64(0), bytes-used.byFolder[otherFolder])
+		}
 		if otherOwner == owner {
 			limits.user -= bytes
 		}
@@ -95,7 +103,7 @@ func (s Service) allowReservationGrowth(ctx context.Context, tx *sql.Tx, w work,
 		return false, nil
 	}
 	if checkActual {
-		actual, err := s.attemptStagingUsage(w.backend, w.attempt)
+		actual, err := s.attemptStagingUsage(w)
 		if err != nil {
 			return false, err
 		}
@@ -104,12 +112,12 @@ func (s Service) allowReservationGrowth(ctx context.Context, tx *sql.Tx, w work,
 	if proposed <= reserved && state != "finalizing" {
 		return true, nil
 	}
-	used, err := s.measureStaging()
+	used, err := s.measureStaging(stagingVolume(w.volume))
 	if err != nil {
 		return false, err
 	}
 	proposed = max(proposed, used.byFolder[w.attempt])
-	limits, err := s.storageHeadroom(ctx, tx, w.owner, w.attempt, used)
+	limits, err := s.storageHeadroom(ctx, tx, w.owner, w.attempt, w.volume, used)
 	if err != nil {
 		return false, err
 	}
@@ -130,11 +138,11 @@ func (s Service) reserveArchiveStorage(ctx context.Context, id, owner string, in
 		return 0, err
 	}
 	defer tx.Rollback()
-	used, err := s.measureStaging()
+	used, err := s.measureStaging(ssdVolume)
 	if err != nil {
 		return 0, err
 	}
-	limits, err := s.storageHeadroom(ctx, tx, owner, "zip-"+id, used)
+	limits, err := s.storageHeadroom(ctx, tx, owner, "zip-"+id, ssdVolume, used)
 	if err != nil {
 		return 0, err
 	}
@@ -161,10 +169,8 @@ func (s Service) reserveArchiveStorage(ctx context.Context, id, owner string, in
 }
 
 func (s Service) releaseArchiveStorage(ctx context.Context, id string) error {
-	if s.StorageCheck != nil {
-		if err := s.StorageCheck(); err != nil {
-			return err
-		}
+	if err := s.checkAttemptStorage(ssdVolume); err != nil {
+		return err
 	}
 	if !opaqueID.MatchString(id) {
 		return errors.New("invalid archive ID")
@@ -179,4 +185,47 @@ func (s Service) releaseArchiveStorage(ctx context.Context, id string) error {
 	}
 	_, err = s.DB.ExecContext(ctx, `UPDATE archives SET reserved_bytes=0 WHERE id=?`, id)
 	return err
+}
+
+// dispatchVolume applies the shared persistent and user limits before considering RAID.
+func (s Service) dispatchVolume(ctx context.Context, tx *sql.Tx, w work, bytes int64) (string, string, error) {
+	used, err := s.measureStaging(ssdVolume)
+	if err != nil {
+		return "", "", err
+	}
+	stop, resume := s.StopAt, s.ResumeAt
+	if stop == 0 {
+		stop, resume = s.SSDBytes, s.SSDBytes-1
+	}
+	if used.total >= stop {
+		s.watermark.Store(true)
+	} else if used.total <= resume {
+		s.watermark.Store(false)
+	}
+	limits, err := s.storageHeadroom(ctx, tx, w.owner, w.attempt, ssdVolume, used)
+	if err != nil {
+		return "", "", err
+	}
+	reason := limits.exceeded(bytes)
+	if reason == "user_quota" || reason == "persistent_budget" {
+		return "", reason, nil
+	}
+	if s.watermark.Load() {
+		reason = "ssd_watermark"
+	}
+	if reason == "" || w.sourceBytes <= 0 || s.RAIDBytes <= 0 {
+		return ssdVolume, reason, nil
+	}
+	if err := s.checkAttemptStorage(raidVolume); err != nil {
+		return "", "raid_unavailable", nil
+	}
+	used, err = s.measureStaging(raidVolume)
+	if err != nil {
+		return "", "", err
+	}
+	limits, err = s.storageHeadroom(ctx, tx, w.owner, w.attempt, raidVolume, used)
+	if err != nil {
+		return "", "", err
+	}
+	return raidVolume, limits.exceeded(bytes), nil
 }

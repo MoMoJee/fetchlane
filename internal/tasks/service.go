@@ -23,31 +23,35 @@ import (
 )
 
 type Engine struct {
-	Capability downloaders.Capability
-	LocalRoot  string
-	ID         string
-	Kinds      []string
-	Slots      int
-	Adapter    downloaders.Adapter
+	Capability                    downloaders.Capability
+	LocalRoot, RemoteRoot         string
+	RAIDLocalRoot, RAIDRemoteRoot string
+	RAIDAdapter                   downloaders.Adapter
+	ID                            string
+	Kinds                         []string
+	Slots                         int
+	Adapter                       downloaders.Adapter
 }
 type Service struct {
-	DB                                    *sql.DB
-	Identity                              identity.Service
-	Engines                               []Engine
-	MaxRunning, UserMaxRunning            int
-	SSD, Persistent                       string
-	QuotaBytes, SSDBytes, PersistentBytes int64
-	FileTTL, ZIPTTL                       int64
-	SourcePolicy                          func(context.Context, downloaders.Source) error
-	StorageCheck                          func() error
-	StopAt, ResumeAt                      int64
-	watermark                             *atomic.Bool
-	MetricInterface                       string
-	MetricInterval                        time.Duration
-	MetricCgroups                         map[string]string
-	metrics                               *metricSampler
-	publishMu                             *sync.Mutex
-	fileMu                                *sync.RWMutex
+	DB                                               *sql.DB
+	Identity                                         identity.Service
+	Engines                                          []Engine
+	MaxRunning, UserMaxRunning                       int
+	SSD, RAID, Persistent                            string
+	QuotaBytes, SSDBytes, RAIDBytes, PersistentBytes int64
+	FileTTL, ZIPTTL                                  int64
+	SourcePolicy                                     func(context.Context, downloaders.Source) error
+	SourceSize                                       func(context.Context, downloaders.Source) int64
+	StorageCheck                                     func() error
+	StorageMountCheck                                func(bool) error
+	StopAt, ResumeAt                                 int64
+	watermark                                        *atomic.Bool
+	MetricInterface                                  string
+	MetricInterval                                   time.Duration
+	MetricCgroups                                    map[string]string
+	metrics                                          *metricSampler
+	publishMu                                        *sync.Mutex
+	fileMu                                           *sync.RWMutex
 }
 
 func New(s Service) Service {
@@ -322,7 +326,7 @@ func (s Service) retry(ctx context.Context, owner, id, key string) (Task, error)
 		if state != "failed" && state != "cancelled" {
 			return Task{}, httpapi.NewProblem(409, "retry_state", "Only stopped tasks can be retried")
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,state='queued',backend='',job_id='',progress=0,error_json=NULL,cancel_ack=0,submit_started=0,reserved_bytes=0,reason='',started_at=NULL,finished_at=NULL,result_bytes=0,revision=revision+1,updated_at=? WHERE id=? AND owner_id=?`, httpapi.RequestID(), time.Now().Unix(), id, owner); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,source_bytes=-1,staging_volume='ssd',staging_map='',state='queued',backend='',job_id='',progress=0,error_json=NULL,cancel_ack=0,submit_started=0,reserved_bytes=0,reason='',started_at=NULL,finished_at=NULL,result_bytes=0,revision=revision+1,updated_at=? WHERE id=? AND owner_id=?`, httpapi.RequestID(), time.Now().Unix(), id, owner); err != nil {
 			return Task{}, err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO task_idempotency VALUES(?,'retry',?,?,?)`, owner, key, id, id); err != nil {
@@ -414,15 +418,6 @@ func (s Service) authorized(handler func(http.ResponseWriter, *http.Request, ide
 			httpapi.WriteError(w, err)
 		}
 	}
-}
-
-func (s Service) scratch(backend string) string {
-	for _, engine := range s.Engines {
-		if engine.ID == backend && engine.LocalRoot != "" {
-			return engine.LocalRoot
-		}
-	}
-	return s.SSD
 }
 
 func sourceHost(source downloaders.Source) string {

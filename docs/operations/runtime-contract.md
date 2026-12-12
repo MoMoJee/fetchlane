@@ -48,11 +48,25 @@ fetchlane serve --config "$FETCHLANE_CONFIG"
 
 ## 空间预算与卷切换
 
-应用使用 `storage.ssd.budget_bytes` 约束所有下载器受管暂存目录和 ZIP 暂存的合计。原版迅雷与 aria2 自行写文件。应用拒绝超预算扩额，记录原生作业并请求停止，确认停止后清理。要在任意写入时点保持物理上限，运维须为受管暂存路径配置专用卷容量或文件系统配额。若多个路径共用一个限额，应验证它们属于同一额度组。为 SQLite、临时文件与文件系统元数据保留空间。持久卷的业务总额度同时计入成品、归档与各自的在途预约。
+应用分别预约 SSD 和可选 RAID 暂存。持久卷的业务总额度计入已登记成品、归档及在途预约；用户额度跨两个暂存卷执行。原版迅雷与 aria2 直接写入受管目录，物理上限由运维设置的专用卷容量或文件系统配额执行。两个 RAID 后端目录若共用项目配额，应验证它们归属同一额度组。RAID 暂存与持久成品可在同一文件系统使用各自的文件夹和物理配额，须给文件系统元数据和 SQLite 保留余量。
 
-SSD 映射或应急 RAID 暂存改动前先停止新任务，让旧路径上的任务结束并完成对账和预留释放。将 `storage.ssd.path`、`mount_point` 和暂存预算指向受控卷，将启用的外置后端 `local_root` 和 `remote_root` 配成同一个专属目录。若临时使用 RAID，单独设置可执行的暂存配额，并为 RAID 持久区保留约定额度。当前版本以一个暂存预算合计各后端目录，运行中的原生任务不跨根迁移。切换后用受控样本检查实际文件位置、预算超限终止、预留释放、清理权限以及重启对账。
+| 配置 | 接入条件 |
+|---|---|
+| `storage.ssd` | 原有 `path`、`mount_point`、`budget_bytes` 和水位。ZIP 始终使用 SSD。 |
+| `storage.raid_staging` | 可选，含 `path`、`mount_point`、`budget_bytes`。使用独立物理额度的暂存专属目录，不能与 SSD、持久成品目录互相包含。启用硬配额，在应用中录入同一个字节预算。 |
+| `downloaders.xunlei.raid_staging.local_root`、`remote_root` | 前者是 RAID 暂存根内由应用服务可写的独立子目录，后者是固定原版容器中的第二个受管映射。容器管理面板须按 `RealPath` 枚举该目录。继续使用同一面板、会话和下载槽位。 |
+| `downloaders.aria2.raid_staging.local_root`、`remote_root` | 两端指向同一 RAID 暂存子目录。应用必须可写，aria2 RPC 会以 `remote_root` 下自动生成的私有尝试目录设置 `dir`。继续使用同一 RPC 实例和槽位。 |
 
-迁移 `0009_archive_reservations.sql` 为 ZIP 持久化预约。新构建统一用 LF 计算迁移校验值，并兼容旧构建记录的 LF 或 CRLF 校验值。升级前用旧构建生成并验证迁移前备份，回退时按隔离恢复流程使用对应数据库。迁移前仍未结清的任务和归档须纳入对账。
+启用 RAID 时，各下载器的原 `local_root` 要落在 `storage.ssd.path` 内。启动前以服务身份核对挂载、两个映射和配额，并确认原版迅雷能枚举第二个目录。省略 RAID 配置时继续使用单卷。只有可在准入来源上直接通过限时 HEAD 读取有效长度的 HTTP(S) 任务会自动选择 RAID。已知长度可由 SSD 容纳时优先 SSD；SSD 容量不足或处于水位暂停时，再从符合原有权限、能力与参数并配置 RAID 映射的下载器中选择。缺少长度时沿用 SSD，超过额度停止并清理。运行中始终沿用尝试记录的卷和目录映射。
+
+切换前停止新派发并对账。若要改原有 SSD 根、停用 RAID 或改任一映射，先排空该映射的运行、待对账和待清理尝试。新候选迁移 `0010_staging_volumes.sql` 将旧尝试和旧清理记录归入原 SSD 映射。以 RC6 回退时需要使用升级前备份和配置；清理新候选留下的 RAID 作业和目录后再切换，避免旧构建遗漏原生任务。原迁移 `0009_archive_reservations.sql` 保存 ZIP 预约。新构建统一用 LF 计算迁移校验值，并兼容旧构建记录的 LF 或 CRLF 校验值。
+
+### E10 和 E11 双卷现场复验
+
+1. 在与正式映射一致的受控实例降低应用 SSD 预算，准备一个来自已准入主机、HEAD 返回正长度且能放入 RAID、用户与持久额度的已知散列文件。以独立幂等键对每个启用 RAID 映射的后端执行 [提交和取回命令](../plan/first-release/verification.md)。
+2. 检查管理员统计的两卷预算与占用。由运维对同一任务只读核对 `tasks.staging_volume`、`reserved_bytes`、`job_id` 和卷内的尝试目录。分别验证小文件走 SSD、大文件走 RAID，并验证 RAID 达额度时已知大文件等待 `raid_budget`。实际消耗不得超过物理限额。
+3. RAID 上执行下载中重启，核对仍为同一原生作业 ID 和目录。等待交付并核对 SHA-256、用户归属、预约归零和暂存目录回收。以另一作业单独验证取消及残片回收。再以 HEAD 缺少长度的受控来源验证继续尝试 SSD、超限后停止。
+
 
 ## 恢复与验收命令
 
@@ -79,7 +93,7 @@ npm --prefix web run build
 mkdir -p dist
 commit=$(git rev-parse HEAD)
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
-  -ldflags "-X main.version=0.1.0-rc6 -X main.commit=$commit" \
+  -ldflags "-X main.version=0.1.0-rc7 -X main.commit=$commit" \
   -o dist/fetchlane-linux-amd64 ./cmd/fetchlane
 (cd dist && sha256sum fetchlane-linux-amd64 > SHA256SUMS)
 ```
