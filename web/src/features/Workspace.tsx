@@ -1202,7 +1202,6 @@ type Overview = {
     queued: number;
     failed: number;
     ready: number;
-    last_error?: Issue;
     telemetry_status: string;
     telemetry?: Record<string, unknown>;
   }[];
@@ -1390,7 +1389,6 @@ function Admin({ session }: { session: Session }) {
                   {item.failed}
                 </p>
                 {item.available && <Gauge label="运行任务 / 槽位" value={item.running} max={item.slots} />}
-                {item.last_error && <IssueMessage issue={item.last_error} />}{' '}
                 <DownloaderAccount id={item.id} session={session} />
                 {item.telemetry && <DashboardFields fields={item.telemetry} />}
                 {item.available && item.configured_slots > 0 && (
