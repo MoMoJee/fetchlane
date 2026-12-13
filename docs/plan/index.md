@@ -13,3 +13,4 @@
 | [2026-12-13-04-baidu-parallel-download](2026-12-13-04-baidu-parallel-download.md) | 百度网盘单文件并行下载 | 本地候选，待现场验收 | [实施与验证](../changelog/2026-12-13-04-baidu-parallel-download.md) |
 | [2026-12-13-05-surge-viewturbo](2026-12-13-05-surge-viewturbo.md) | Surge HTTP/HTTPS 适配、智能选路与代理管理 | ready | [需求登记](../changelog/2026-12-13-05-surge-viewturbo.md) |
 | [2026-12-13-06-surge-routing-policy](2026-12-13-06-surge-routing-policy.md) | 核对 Surge 前置分类和加开时机 | ready | [需求登记](../changelog/2026-12-13-06-surge-routing-policy.md) |
+| [2026-12-13-07-baidu-self-share](2026-12-13-07-baidu-self-share.md) | 核验百度公用账号自分享原件并使用官方分片 | ready | [需求登记](../changelog/2026-12-13-07-baidu-self-share.md) |

@@ -10,6 +10,7 @@
 | [架构](architecture.md) | 数据流、适配器和调度设计 | 规划 |
 | [下载器能力表](downloader-capabilities.md) | 首版后端、声明能力与实测证据 | 已登记 RC12 单文件多路实测 |
 | [百度并行下载](plan/2026-12-13-04-baidu-parallel-download.md) | 分享转存、官方 API、分片选路和现场验收 | 本地候选 |
+| [百度公用账号自分享](plan/2026-12-13-07-baidu-self-share.md) | 自分享原件核验、目录限制及官方分片 | 下一阶段 |
 | [下载器后台账号](downloader-accounts.md) | 管理员页面、管理 API 和适配器接入 | 已完成本地验证 |
 | [Surge 接入与智能下载提速](plan/2026-12-13-05-surge-viewturbo.md) | HTTP/HTTPS 适配、代理测速、并行竞速与后台管理 | 需求与验收计划 |
 | [迅雷适配器最小契约](xunlei-adapter-contract.md) | 平台接口、降级条件与现场验证 | 原版协议与现场结果已登记 |
