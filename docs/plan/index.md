@@ -11,7 +11,7 @@
 | [2026-12-13-02-downloader-card-errors](2026-12-13-02-downloader-card-errors.md) | 移除下载器卡片中的历史任务错误 | done | [变更说明](../changelog/2026-12-13-02-downloader-card-errors.md) |
 | [2026-12-13-03-download-logs](2026-12-13-03-download-logs.md) | 下载日志、批量提交与管理首页 | done | [变更说明](../changelog/2026-12-13-03-download-logs.md) |
 | [2026-12-13-04-baidu-parallel-download](2026-12-13-04-baidu-parallel-download.md) | 百度网盘单文件并行下载 | 本地候选，待现场验收 | [实施与验证](../changelog/2026-12-13-04-baidu-parallel-download.md) |
-| [2026-12-13-05-surge-viewturbo](2026-12-13-05-surge-viewturbo.md) | Surge HTTP/HTTPS 适配、智能选路与成品交付 | 隔离竞速验收通过 | [实施记录](../changelog/2026-12-13-05-surge-viewturbo.md) |
+| [2026-12-13-05-surge-viewturbo](2026-12-13-05-surge-viewturbo.md) | Surge HTTP/HTTPS 适配、智能选路与成品交付 | 已正式发布，网页验收通过 | [实施记录](../changelog/2026-12-13-05-surge-viewturbo.md) |
 | [2026-12-13-06-surge-routing-policy](2026-12-13-06-surge-routing-policy.md) | Surge 前置分类和加开时机 | 隔离竞速验收通过，待吞吐对照 | [实施记录](../changelog/2026-12-13-06-surge-routing-policy.md) |
 | [2026-12-13-07-baidu-self-share](2026-12-13-07-baidu-self-share.md) | 按目录授权取回百度公用账号自分享原件 | ready | [需求登记](../changelog/2026-12-13-07-baidu-self-share.md) |
 | [2026-12-13-08-baidu-root-preflight-retry](2026-12-13-08-baidu-root-preflight-retry.md) | 百度根目录预检错误的有限退避 | ready | [需求登记](../changelog/2026-12-13-08-baidu-root-preflight-retry.md) |
