@@ -15,6 +15,7 @@ type Task = Pick<
   | 'received_bytes'
   | 'total_bytes'
   | 'speed_bps'
+  | 'speed_source'
   | 'average_bps'
   | 'sampled_at'
   | 'native_state'
@@ -55,6 +56,9 @@ export function LogTable({
 const baiduPhases: Record<string, string> = {
   transferring: '转存中',
   waiting_transfer: '等待百度处理',
+  fetching_link: '获取下载链接',
+  probing: '探测下载节点',
+  downloading: '接收正文',
   verifying: '校验中',
   cli_downloading: '使用百度 CLI 下载',
 };
@@ -65,6 +69,7 @@ export function taskState(task: Task) {
     return '已暂停';
   if (task.status === 'running' && task.downloader_id === 'baidu' && task.native_state && baiduPhases[task.native_state])
     return baiduPhases[task.native_state];
+  if (task.status === 'finalizing' && task.downloader_id === 'baidu') return '发布到持久存储';
   if (task.status === 'ready' && task.primary_file_id) return '可取回';
   return stateNames[task.status] ?? task.status;
 }
@@ -97,7 +102,9 @@ export function TaskLog({
         const route = `${admin ? '/admin' : ''}/tasks/${task.id}${search}`;
         const rate =
           task.status === 'running'
-            ? formatRate(task.speed_bps)
+            ? task.speed_source === 'baidu_range_stream' && task.speed_bps != null
+              ? `${formatRate(task.speed_bps)} 接收`
+              : formatRate(task.speed_bps)
             : task.average_bps != null && task.status === 'ready'
               ? `${formatRate(task.average_bps)} 平均`
               : '—';

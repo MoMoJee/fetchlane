@@ -8,11 +8,13 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http/httptrace"
 	"net/netip"
 	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -181,18 +183,28 @@ type cdnMeasurement struct {
 
 func nodeKey(node cdnNode) string { return node.url.Hostname() + "/" + node.ip.String() }
 
+func cdnRate(node cdnNode, history map[string]cdnMeasurement) float64 {
+	m := history[nodeKey(node)]
+	if m.Requests == 0 || m.DurationMS <= 0 || time.Since(m.SampledAt) > 2*time.Minute {
+		return max(1, node.speed)
+	}
+	return max(1, float64(m.Bytes)*1000/float64(m.DurationMS))
+}
+
 func allocateCDNLanes(total int, nodes []cdnNode, history map[string]cdnMeasurement) []int {
+	lanes := make([]int, len(nodes))
+	if len(nodes) == 0 {
+		return lanes
+	}
 	weights := make([]float64, len(nodes))
 	for i, node := range nodes {
-		m := history[nodeKey(node)]
-		weights[i] = 1
-		if m.Requests > 0 && m.DurationMS > 0 {
-			speed := float64(m.Bytes) * 1000 / float64(m.DurationMS)
-			success := 1 - float64(m.Failures)/float64(m.Requests)
-			weights[i] = max(0.25, min(4.0, speed/max(1, node.speed)*success))
-		}
+		weights[i] = cdnRate(node, history)
 	}
-	lanes := make([]int, len(nodes))
+	peak := slices.Max(weights)
+	fastest := slices.Index(weights, peak)
+	for i := range weights {
+		weights[i] = max(1.0/32, weights[i]/peak)
+	}
 	for assigned := 0; assigned < total; assigned++ {
 		best := 0
 		for i := 1; i < len(nodes); i++ {
@@ -200,12 +212,17 @@ func allocateCDNLanes(total int, nodes []cdnNode, history map[string]cdnMeasurem
 				best = i
 			}
 		}
+		// Cap the slower node's share further near completion. Remaining
+		// lanes go to the better measured connection, not idle reservation.
+		if weights[best] < 0.25 && lanes[best] >= max(1, total/12) {
+			best = fastest
+		}
 		lanes[best]++
 	}
 	return lanes
 }
 
-func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name string, meta file, priority int, progress func(int64), verifying func()) (report transferReport, err error) {
+func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name string, meta file, priority int, progress func(int64), activity *fileTransfer) (report transferReport, err error) {
 	f, err := openRangeFile(ctx, folder, meta, p.chunkSize, progress)
 	if err != nil {
 		return report, err
@@ -243,8 +260,10 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 	}
 
 	var nodes []netip.Addr
+	var ranked []cdnNode
 	history := map[string]cdnMeasurement{}
-	fetch := func(i int, dst io.Writer) (string, *url.URL, error) {
+	tried := make(map[int]bool)
+	fetch := func(i int) (string, *url.URL, error) {
 		var last error
 		for n := 0; n < 4; n++ {
 			if err := ctx.Err(); err != nil {
@@ -252,6 +271,7 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 			}
 			trial, cancel := context.WithTimeout(ctx, 90*time.Second)
 			if control.entry == nil {
+				activity.setPhase(fileLink)
 				entry, err := p.officialLink(trial, meta)
 				if err != nil {
 					cancel()
@@ -267,7 +287,12 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 				}
 				control.entry = entry
 			}
-			digest, link, err := p.normal(trial, normal, control.entry, meta, f.span(i), dst, f.initial)
+			dst := activity.observe(io.NewOffsetWriter(f.data, f.span(i).start), func() {
+				activity.setPhase(fileReceiving)
+				f.initial()
+			}, nil, tried[i])
+			tried[i] = true
+			digest, link, err := p.normal(trial, normal, control.entry, meta, f.span(i), dst)
 			cancel()
 			if err == nil {
 				return digest, link, nil
@@ -285,16 +310,15 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 			if err := p.backoff(ctx, err, n); err != nil {
 				return "", nil, err
 			}
-			// Each retry writes back into the same offsets.
-			if dst != io.Discard {
-				dst = io.NewOffsetWriter(f.data, f.span(i).start)
-			}
 		}
 		return "", nil, last
 	}
 	// Initial discovery samples distinct offsets spread across the entire file.
 	// For small fixtures/files at least one range remains for the selected pools.
-	sampleCount := min(8, max(2, f.count()-1), f.count())
+	sampleCount := min(8, 3+f.count()/32, f.count())
+	if f.count() <= 4 {
+		sampleCount = f.count()
+	}
 	samples := make([]int, 0, sampleCount)
 	for step := 0; step < sampleCount; step++ {
 		samples = append(samples, step*(f.count()-1)/max(1, sampleCount-1))
@@ -308,7 +332,7 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 				}
 				continue
 			}
-			digest, link, err := fetch(i, io.NewOffsetWriter(f.data, f.span(i).start))
+			digest, link, err := fetch(i)
 			if err != nil {
 				return err
 			}
@@ -338,7 +362,7 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 				if _, ok := f.state.Parts[candidate]; ok {
 					continue
 				}
-				digest, link, err := fetch(candidate, io.NewOffsetWriter(f.data, f.span(candidate).start))
+				digest, link, err := fetch(candidate)
 				if err != nil {
 					return report, err
 				}
@@ -350,7 +374,12 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 		}
 		failed := int64(0)
 		if len(control.signed) > 0 && len(control.refs) == 2 && noProgress < 2 {
-			ranked := p.rank(ctx, control.signed, meta, control.refs, priority)
+			ranked = slices.DeleteFunc(ranked, func(node cdnNode) bool { return time.Now().After(node.expires) })
+			if len(ranked) == 0 {
+				normal.close()
+				activity.setPhase(fileProbing)
+				ranked = p.rank(ctx, control.signed, meta, control.refs, priority, activity.activity)
+			}
 			if len(ranked) > 0 {
 				for _, node := range ranked {
 					if len(nodes) < 32 && !containsNode(nodes, node.ip) {
@@ -358,7 +387,8 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 					}
 				}
 				var err error
-				failed, err = p.runCDN(ctx, f, meta, ranked, priority, history)
+				activity.setPhase(fileReceiving)
+				failed, err = p.runCDN(ctx, f, meta, ranked, priority, history, tried, activity)
 				control.retries += failed
 				if err != nil {
 					return report, err
@@ -367,13 +397,13 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 		}
 		if len(f.state.Parts) == before {
 			noProgress++
-			control.signed = nil
+			control.signed, ranked = nil, nil
 			// Keep using the paced official path if no signed candidate is usable.
 			for i := 0; i < f.count(); i++ {
 				if _, ok := f.state.Parts[i]; ok {
 					continue
 				}
-				digest, link, err := fetch(i, io.NewOffsetWriter(f.data, f.span(i).start))
+				digest, link, err := fetch(i)
 				if err != nil {
 					return report, err
 				}
@@ -387,8 +417,9 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 			}
 		} else if noProgress < 2 {
 			if failed > 0 {
-				control.signed = nil
 				control.entry = nil
+				// A successful wave can still expose a stalled node. Its live
+				// rate lowers its next allocation without discarding good URLs.
 			}
 			noProgress = 0
 		}
@@ -397,7 +428,7 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 	if err := f.flushLocked(); err != nil {
 		return report, err
 	}
-	verifying()
+	activity.setPhase(fileVerifying)
 	if err := verifyRangeFile(ctx, f.data, meta); err != nil {
 		return report, err
 	}
@@ -426,7 +457,7 @@ func containsNode(list []netip.Addr, ip netip.Addr) bool {
 	return false
 }
 
-func (p *parallelEngine) runCDN(ctx context.Context, f *rangeFile, meta file, nodes []cdnNode, priority int, history map[string]cdnMeasurement) (int64, error) {
+func (p *parallelEngine) runCDN(ctx context.Context, f *rangeFile, meta file, nodes []cdnNode, priority int, history map[string]cdnMeasurement, tried map[int]bool, activity *fileTransfer) (int64, error) {
 	var todo []int
 	for i := 0; i < f.count(); i++ {
 		if _, ok := f.state.Parts[i]; !ok {
@@ -440,7 +471,11 @@ func (p *parallelEngine) runCDN(ctx context.Context, f *rangeFile, meta file, no
 	refresh := time.Now().Add(60 * time.Second)
 	// Each group owns its transport and draws intervals from the same queue.
 	// Faster connections exhaust more work without changing the file layout.
-	plan := allocateCDNLanes(min(p.budget.limit, len(todo)), nodes, history)
+	lanes := min(activity.lanes(len(todo)), len(todo))
+	if len(todo) > lanes*3 {
+		todo = todo[:lanes*3]
+	}
+	plan := allocateCDNLanes(lanes, nodes, history)
 	var reportMu sync.Mutex
 	for i, node := range nodes {
 		workers := plan[i]
@@ -459,10 +494,22 @@ func (p *parallelEngine) runCDN(ctx context.Context, f *rangeFile, meta file, no
 						return
 					}
 					part := todo[index]
-					f.initial()
+					reportMu.Lock()
+					retry := tried[part]
+					tried[part] = true
+					reportMu.Unlock()
+					span := f.span(part)
 					started := time.Now()
-					trial, stop := context.WithTimeout(run, 90*time.Second)
-					hash, redirect, err := p.readRange(trial, pool, node.url, f.span(part), f.state.Size, io.NewOffsetWriter(f.data, f.span(part).start))
+					trial, stop := context.WithDeadline(run, minTime(node.expires, started.Add(90*time.Second)))
+					idle := time.AfterFunc(time.Hour, stop)
+					idle.Stop()
+					// Only measure upstream inactivity after the global TCP budget
+					// admits a connection. A queued Dial is not a stalled CDN.
+					reset := func() { idle.Reset(p.rangeIdle) }
+					trial = httptrace.WithClientTrace(trial, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { reset() }})
+					dst := activity.observe(io.NewOffsetWriter(f.data, span.start), f.initial, reset, retry)
+					hash, redirect, err := p.readRange(trial, pool, node.url, span, f.state.Size, dst)
+					idle.Stop()
 					stop()
 					reportMu.Lock()
 					key := nodeKey(node)

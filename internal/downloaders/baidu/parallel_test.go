@@ -31,6 +31,7 @@ func TestOfficialShareUsesMultipleSignedDomainsAndRecoversExpiry(t *testing.T) {
 	const id = "1234567890abcdef1234567890abcdef"
 	const size = 64 << 10
 	const chunk = 1024
+	const initialDiscoveryRequests = 5
 	cloud := cliInbox + "/" + id + "/iso.bin"
 	data := make([]byte, size)
 	for i := range data {
@@ -62,11 +63,11 @@ func TestOfficialShareUsesMultipleSignedDomainsAndRecoversExpiry(t *testing.T) {
 			requestsMu.Unlock()
 			redirected.Add(1)
 			host := "a.baidupcs.com"
-			if from >= size/2 || redirected.Load() > 8 && from/chunk%2 == 1 {
+			if from >= size/2 || redirected.Load() > initialDiscoveryRequests && from/chunk%2 == 1 {
 				host = "b.baidupcs.com"
 			}
 			signature := "initial"
-			if redirected.Load() > 8 {
+			if redirected.Load() > initialDiscoveryRequests {
 				signature = "renewed"
 			}
 			w.Header().Set("Location", "https://"+host+"/data?sig="+signature)
@@ -78,7 +79,7 @@ func TestOfficialShareUsesMultipleSignedDomainsAndRecoversExpiry(t *testing.T) {
 		}
 		signedProbe.Store(r.Host, true)
 		if _, sample := completed.Load(from); !sample {
-			if r.URL.Query().Get("sig") == "initial" && redirected.Load() == 8 {
+			if r.URL.Query().Get("sig") == "initial" && redirected.Load() == initialDiscoveryRequests {
 				expired.Add(1)
 				w.WriteHeader(403)
 				fmt.Fprint(w, `{"errno":31326,"hitcode":3,"request_id":9223372036854775900,"errmsg":"signature expired"}`)
@@ -157,7 +158,7 @@ func TestOfficialShareUsesMultipleSignedDomainsAndRecoversExpiry(t *testing.T) {
 	if err := a.downloadShare(ctx, at, job); err != nil {
 		t.Fatal(err)
 	}
-	if job.bytes.Load() != size || transfers.Load() != 1 || redirected.Load() <= 8 || expired.Load() == 0 {
+	if job.bytes.Load() != size || transfers.Load() != 1 || redirected.Load() <= initialDiscoveryRequests || expired.Load() == 0 {
 		t.Fatal(job.bytes.Load(), transfers.Load(), redirected.Load(), expired.Load())
 	}
 	for _, domain := range []string{"a.baidupcs.com", "b.baidupcs.com"} {

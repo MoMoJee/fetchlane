@@ -12,8 +12,11 @@ import (
 	"github.com/MoMoJee/fetchlane/internal/httpapi"
 )
 
-func (a *CLIAdapter) fetchOfficial(ctx context.Context, attempt downloaders.Attempt, j *cliJob, folder *os.Root, name string, entry cliFile, ownShare bool, m *cliManifest) error {
+func (a *CLIAdapter) fetchOfficial(ctx context.Context, attempt downloaders.Attempt, j *cliJob, folder *os.Root, entry preparedFile, index int, ownShare bool, schedule *fileSchedule) (transferReport, string, error) {
 	started := time.Now()
+	transfer := &fileTransfer{activity: &j.activity, phase: fileIdle, lanes: func(pending int) int { return schedule.lanes(index, pending) }}
+	transfer.setPhase(fileLink)
+	defer transfer.setPhase(fileIdle)
 	id := entry.StringID
 	if id == "" {
 		id = strings.Trim(string(entry.ID), `"`)
@@ -23,43 +26,53 @@ func (a *CLIAdapter) fetchOfficial(ctx context.Context, attempt downloaders.Atte
 		var err error
 		id, err = c.pathID(ctx, entry.Path)
 		if err != nil {
-			return err
+			return transferReport{}, "", err
 		}
 	}
 	meta, err := c.fileMetadata(ctx, id, entry.Path, ownShare, false)
 	if err != nil {
-		return err
+		if ctx.Err() != nil {
+			return transferReport{}, "", ctx.Err()
+		}
+		return transferReport{}, "", err
 	}
 	if meta.Size != entry.Size || (isMD5(entry.MD5) && isMD5(meta.MD5) && !strings.EqualFold(entry.MD5, meta.MD5)) {
-		return rangeProblem("baidu_file_identity", "Baidu official API and transfer metadata differ")
+		return transferReport{}, "", rangeProblem("baidu_file_identity", "Baidu official API and transfer metadata differ")
+	}
+	if !schedule.claim(id) {
+		return transferReport{}, "", rangeProblem("baidu_file_identity", "Baidu returned the same file identifier for different paths")
 	}
 	logBaiduStage(attempt, "official_metadata", map[string]any{"duration_ms": time.Since(started).Milliseconds(), "bytes": meta.Size})
-	progress := j.bytes.Load()
-	j.state.Store(new("downloading"))
-	report, err := a.official.downloadFile(ctx, folder, name, meta, attempt.Priority, func(n int64) { j.bytes.Add(n) }, func() { j.state.Store(new("verifying")) })
+	var committed int64 // Range commits call progress under the file receipt lock.
+	report, err := a.official.downloadFile(ctx, folder, entry.local, meta, attempt.Priority, func(n int64) { committed += n; j.bytes.Add(n) }, transfer)
 	if err != nil {
-		j.bytes.Store(progress)
-		return err
+		j.bytes.Add(-committed)
+		return report, id, err
 	}
-	m.Report.Bytes += report.Bytes
-	m.Report.Ranges += report.Ranges
-	m.Report.Retries += report.Retries
-	m.Report.Verified = report.Verified
-	if m.Report.First.IsZero() || !report.First.IsZero() && report.First.Before(m.Report.First) {
-		m.Report.First = report.First
+	return report, id, nil
+}
+
+func mergeTransferReport(total *transferReport, report transferReport) {
+	total.Bytes += report.Bytes
+	total.Ranges += report.Ranges
+	total.Retries += report.Retries
+	if report.Verified.After(total.Verified) {
+		total.Verified = report.Verified
 	}
-	if report.Last.After(m.Report.Last) {
-		m.Report.Last = report.Last
+	if total.First.IsZero() || !report.First.IsZero() && report.First.Before(total.First) {
+		total.First = report.First
+	}
+	if report.Last.After(total.Last) {
+		total.Last = report.Last
 	}
 	for _, ip := range report.Nodes {
-		if len(m.Report.Nodes) < 32 && !containsNode(m.Report.Nodes, ip) {
-			m.Report.Nodes = append(m.Report.Nodes, ip)
+		if len(total.Nodes) < 32 && !containsNode(total.Nodes, ip) {
+			total.Nodes = append(total.Nodes, ip)
 		}
 	}
-	if len(m.Report.Measurements) < 32 {
-		m.Report.Measurements = append(m.Report.Measurements, report.Measurements[:min(len(report.Measurements), 32-len(m.Report.Measurements))]...)
+	if len(total.Measurements) < 32 {
+		total.Measurements = append(total.Measurements, report.Measurements[:min(len(report.Measurements), 32-len(total.Measurements))]...)
 	}
-	return saveCLIManifest(folder, *m)
 }
 
 func isMD5(s string) bool {
@@ -94,26 +107,6 @@ func diagnosticForLog(err error) map[string]any {
 		return nil
 	}
 	return map[string]any{"code": p.Code, "http_status": p.HTTPStatus, "hitcode": p.HitCode, "request_id": p.UpstreamRequestID}
-}
-
-func dropRangePartial(folder *os.Root) error {
-	directory, err := folder.Open(".")
-	if err != nil {
-		return err
-	}
-	entries, err := directory.ReadDir(-1)
-	directory.Close()
-	if err != nil {
-		return err
-	}
-	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), ".fetchlane-baidu-range-") {
-			if err := folder.Remove(entry.Name()); err != nil && !errors.Is(err, os.ErrNotExist) {
-				return err
-			}
-		}
-	}
-	return nil
 }
 
 func (a *CLIAdapter) CleanupAttempt(ctx context.Context, id string) error {

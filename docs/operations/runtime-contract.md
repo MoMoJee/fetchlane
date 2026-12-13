@@ -195,4 +195,10 @@ dist/fetchlane-linux-amd64 version
 - 从管理员审计或 SQLite 只读副本取同一任务的 `baidu_submitted` 和 `baidu_published`。两条记录的 `detail.at_ms` 为 Unix 毫秒。差值为端到端耗时。`baidu_published` 包含交付阶段 `publish_ms` 和成品字节数。用成品字节数除以端到端秒数及 `10^6` 得到端到端 MB/s，正文速率同理。
 - 从宿主同一时间窗采集实际数据 TCP 流，包括空闲池、TLS 建连和异常重试。任务日志保留百度原始码、`hitcode`、`upstream_request_id` 和 HTTP 状态。签名地址和授权凭据由适配器持有。
 
+### 多文件候选验收与回退
+
+- 无数据库迁移和新增必填项。并行模式最多同时处理三个文件，区间、探测、重试和空闲池共享 192 条 CDN 数据连接。CLI 身份、OAuth 文件、暂存配额和持久卷沿用现有配置。多文件候选与正式运行版本必须先分别留存。
+- 与现有候选使用同一外部分享，在可比窗口记录正文 `body_ms`、各文件 `file_wait_ms`、`range_received_bytes`、`probe_received_bytes`、`retry_received_bytes`、真实 TCP 峰值和 `publish_ms`。复用 `baidu_published` 和 `baidu_submitted` 审计记录对照。`published` 日志的 `publish_ms` 覆盖数据库提交，`publish_copy_ms` 覆盖复制及校验。核对已验证字节与正文接收速率在 API 与 Web 分开展示，逐个取回并验证 HTTP Range。
+- 当前系统先继续运行。发布负责人按[多文件计划](../plan/2026-12-13-09-baidu-progress-multi-file.md)完成真实用例再切换。回退前暂停派发并排空在途任务，然后恢复上一版二进制及已验证配置。
+
 [百度开放平台分片说明](https://help.baidu.com/question?class=0&id=1002150&prod_id=257) · [官方 Go SDK 下载接口](https://pkg.go.dev/github.com/baidu-netdisk/baidu-drive-sdk-go/baidudriver/api) · [bdpan 转存命令](https://github.com/baidu-netdisk/bdpan-storage/blob/main/skills/baidu-drive/reference/bdpan-commands.md)

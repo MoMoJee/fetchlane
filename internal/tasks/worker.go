@@ -567,9 +567,10 @@ func (s Service) observe(ctx context.Context, w work, o downloaders.Observation,
 	if count, ok := received.(int64); ok {
 		receivedCount = count
 	}
-	if next == "running" && w.requested == "" && (o.NativeState != "transferring" && o.NativeState != "waiting_transfer" && o.NativeState != "verifying") {
+	if next == "running" && w.requested == "" && canMeasureStall(o.NativeState) {
+		receiving := o.SpeedSource == "baidu_range_stream" && o.Speed != nil && *o.Speed > 0
 		var last int64
-		if err := tx.QueryRowContext(ctx, `UPDATE tasks SET progress_at=CASE WHEN ? > progress_high OR ?>received_high THEN ? ELSE COALESCE(progress_at,?) END,progress_high=max(progress_high,?),received_high=max(received_high,?) WHERE id=? AND attempt_id=? RETURNING progress_at`, o.Progress, receivedCount, now.Unix(), now.Unix(), o.Progress, receivedCount, w.id, w.attempt).Scan(&last); err != nil {
+		if err := tx.QueryRowContext(ctx, `UPDATE tasks SET progress_at=CASE WHEN ? > progress_high OR ?>received_high OR ? THEN ? ELSE COALESCE(progress_at,?) END,progress_high=max(progress_high,?),received_high=max(received_high,?) WHERE id=? AND attempt_id=? RETURNING progress_at`, o.Progress, receivedCount, receiving, now.Unix(), now.Unix(), o.Progress, receivedCount, w.id, w.attempt).Scan(&last); err != nil {
 			return err
 		}
 		if now.Sub(time.Unix(last, 0)) >= stallTimeout {
@@ -659,4 +660,13 @@ func encodeDiagnostic(err error, id string) []byte {
 	copy.TaskID = id
 	raw, _ := json.Marshal(&copy)
 	return raw
+}
+
+func canMeasureStall(state string) bool {
+	switch state {
+	case "transferring", "waiting_transfer", "verifying", "fetching_link", "probing":
+		return false
+	default:
+		return true
+	}
 }

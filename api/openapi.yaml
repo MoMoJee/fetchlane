@@ -1210,8 +1210,10 @@ components:
           type: integer
         speed_source:
           type: string
+          description: baidu_range_stream measures streaming Range body bytes, including any retries, separately from verified received_bytes. Probe bytes are excluded.
         native_state:
           type: string
+          description: Downloader or adapter phase. The Baidu adapter can report fetching_link, probing, downloading, verifying, or cli_downloading.
         average_bps:
           type: integer
         sampled_at:

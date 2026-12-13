@@ -649,6 +649,7 @@ function TaskMeter({ task }: { task: Task }) {
       </div>
       <div className="task-facts">
         <span>
+          {task.speed_source === 'baidu_range_stream' && '已验证 '}
           {formatBytes(task.received_bytes)}
           {task.total_bytes && ` / ${formatBytes(task.total_bytes)}`}
           {task.downloader_id === 'xunlei' &&
@@ -658,7 +659,10 @@ function TaskMeter({ task }: { task: Task }) {
             '（估算）'}
         </span>
         {task.status === 'running' && (
-          <span>实时速率 {task.speed_bps != null ? `${formatBytes(task.speed_bps)}/s` : '未提供'}</span>
+          <span>
+            {task.speed_source === 'baidu_range_stream' ? '正文接收速率' : '实时速率'}{' '}
+            {task.speed_bps != null ? `${formatBytes(task.speed_bps)}/s` : '未提供'}
+          </span>
         )}
         {task.status === 'ready' && (
           <span>平均速率 {task.average_bps != null ? `${formatBytes(task.average_bps)}/s` : '未提供'}</span>
