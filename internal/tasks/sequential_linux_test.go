@@ -1,0 +1,112 @@
+//go:build linux && amd64
+
+package tasks
+
+import (
+	"bytes"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/MoMoJee/fetchlane/internal/downloaders"
+)
+
+func TestSequentialStageWritesBeforeFinalAndReclaimsOneFile(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	attempt := strings.Repeat("a", 32)
+	w := work{id: "job", attempt: attempt, owner: "owner"}
+	dir := filepath.Join(attempt, ".fetchlane-v31")
+	b := sequenceBatch{work: w, queue: &sequenceQueue{verify: make(chan struct{}, 16), writes: make(chan struct{}, 6)}, root: root, directory: dir, ready: make(chan struct{}), allocated: 32 << 20}
+	b.allocate(t.Context())
+	if errors.Is(b.err, placementUnavailable) {
+		t.Skipf("filesystem does not support V31 placement: %v", b.err)
+	}
+	if b.err != nil {
+		t.Fatal(b.err)
+	}
+	defer b.file.Close()
+	defer b.closeDirect()
+	type fixture struct {
+		stream  downloaders.RangeStream
+		final   chan downloaders.RangeCompletion
+		changes chan struct{}
+		chunks  []downloaders.RangeChunk
+		part    downloaders.RangeChunk
+		done    chan error
+		mu      sync.Mutex
+	}
+	makeInput := func(name string, fill byte) *fixture {
+		f := &fixture{final: make(chan downloaders.RangeCompletion, 1), changes: make(chan struct{}, 1), done: make(chan error, 1)}
+		data := bytes.Repeat([]byte{fill}, 16<<20)
+		digest := sha256.Sum256(data)
+		f.part = downloaders.RangeChunk{Offset: 0, Length: int64(len(data)), SHA256: hex.EncodeToString(digest[:])}
+		f.stream = downloaders.RangeStream{Output: downloaders.Output{RelativePath: attempt + "/" + name, Size: int64(len(data))}, Source: bytes.NewReader(data), Changes: f.changes, Final: f.final, Snapshot: func(from int) []downloaders.RangeChunk {
+			f.mu.Lock()
+			defer f.mu.Unlock()
+			return append([]downloaders.RangeChunk(nil), f.chunks[from:]...)
+		}}
+		go func() { f.done <- b.stage(t.Context(), f.stream) }()
+		return f
+	}
+	a, c := makeInput("a.bin", 41), makeInput("b.bin", 97)
+	a.mu.Lock()
+	a.chunks = append(a.chunks, a.part)
+	a.mu.Unlock()
+	a.changes <- struct{}{}
+	stop := time.Now().Add(3 * time.Second)
+	for b.received.Load() == 0 && time.Now().Before(stop) {
+		time.Sleep(time.Millisecond)
+	}
+	if b.received.Load() != a.part.Length {
+		t.Fatal("a committed range was not mirrored before the file completed")
+	}
+	if _, err := root.Stat(sequentialIndexPath(a.stream.Output.RelativePath)); !os.IsNotExist(err) {
+		t.Fatalf("index exposed before completion: %v", err)
+	}
+	c.mu.Lock()
+	c.chunks = append(c.chunks, c.part)
+	c.mu.Unlock()
+	c.changes <- struct{}{}
+	for _, f := range []*fixture{a, c} {
+		f.final <- downloaders.RangeCompletion{SourceModified: time.Now()}
+		if err := <-f.done; err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := removeStoredFile(root, a.stream.Output.RelativePath); err != nil {
+		t.Fatal(err)
+	}
+	const spot = 2459
+	var check [1024]byte
+	if _, err := b.file.ReadAt(check[:], spot); err != nil || !bytes.Equal(check[:], make([]byte, len(check))) {
+		t.Fatalf("deleted physical range not reclaimed: %v", err)
+	}
+	f, err := openStoredFile(root, c.stream.Output.RelativePath, w.id, w.owner, c.part.Length, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.Seek(-int64(len(check)), io.SeekEnd); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := io.ReadFull(f, check[:]); err != nil || !bytes.Equal(check[:], bytes.Repeat([]byte{97}, len(check))) {
+		t.Fatalf("sibling range damaged: %v", err)
+	}
+	f.Close()
+	if err := removeStoredFile(root, c.stream.Output.RelativePath); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := root.Stat(filepath.Join(dir, "data")); !os.IsNotExist(err) {
+		t.Fatalf("container was not freed: %v", err)
+	}
+}

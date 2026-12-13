@@ -20,3 +20,14 @@
 - 开发负责实现、单元、集成、竞争检测、构建与运维契约。运维负责隔离实测、生产切换、复验和清理。先验证失败路径与两用户隔离，再验性能。未过门槛时按准备、取链、正文、写盘尾耗时分解并复测。
 - 每件通过 HTTP 获取首部、跨 32 MiB、中部、尾部四个 1 KiB 样本，与 SSD 独立样本对照。核对 11 或 33 件及字节总量。记录 TCP 实收连接、最慢任务 10 秒份额、进度最长间隔、CPU、匿名内存、文件缓存、卷占用和清理前后差值。三任务确有重叠收数。测试结果与此前独立探针分列。
 - 保留旧构建和一致备份，先做回退读取演练。上线复测真实分享、既有下载器和业务入口。仅清除本轮数据与临时转存，保留原件。纯小文件批次另行记录，不由本样本外推。
+
+## 候选构建与现场操作
+
+- V32 开关为 `downloaders.baidu.dynamic_scheduler`，默认 `false`。仅用于官方并行下载。三任务验证设置百度 `slots` 为 `3`，同步核对数据库的后台槽位、全局槽位和测试用户槽位。V31 开关为 `downloaders.baidu.sequential_storage`，默认 `false`。两项可独立开关。百度授权、CLI 路径及账号使用当前配置，CLI 须支持 `transfer list` 与 `transfer select`。无需数据库迁移。
+- 构建时先在 `web` 执行 `npm ci` 和 `npm run build`，再回仓库根目录执行 `CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o fetchlane ./cmd/fetchlane`。记录完整 Git 提交和 `sha256sum fetchlane`，以应用服务身份启动隔离实例，检查 `/healthz`、`/readyz`、登录入口、Web 资源和实际存储挂载。
+- 打开 V31 时，Linux amd64 的持久卷须能以服务身份使用 ext4 顶层目录提示、FIEMAP、预分配、直接写和打洞。应用只在尝试专属私有目录中设置提示。日志 `sequential_placed`、`sequential_placement_unavailable` 区分选区与普通回退。单容器按分片核验完成顺序追加，读取端按索引恢复文件逻辑顺序，单件回收按其已验证的物理范围打洞。多个任务的核验可并行，写入共用最多六个直接写槽。每件只同步索引和回执，整批发布前统一同步数据容器。按原有任务、用户和卷预算准入。
+- `share_inventory`、`selected_transfer_confirmed`、`official_metadata`、`file_verified`、`sequential_index_prepared`、`sequential_batch_synced` 和 `published` 可定位端到端阶段。每五秒核对 `range_scheduler` 的 `task_requests`、`active_requests`、`waiting_requests`、`tcp`、`process_peak_tcp`、`range_received_bytes`、`retry_received_bytes`、`probe_received_bytes`、`verified_bytes` 与 `sequential_write_progress` 的累计写入和队列占用。日志不需要记录分享地址、提取码、临时下载地址或 OAuth 凭据。
+- 现场保留 SSD 到逐件抽查结束。在独立检验流程按已知原件路径读取 SSD 的已完成文件，或按同一文件的分片检查点读取证据。用四处各 1 KiB 的 SSD 摘要与登录态 `Range` 响应比对；断言 HTTP 206、`Content-Range`、响应长度、内容一致。检查删除一件后其他文件可访问，最后一件删除后容器释放。测试取消、进程重启、同名隔离、ZIP、禁新写后存量取回及物理预算受限。
+- `sha256` 保留为字符串，索引成品没有整文件 SHA-256 时为空，按分片摘要复核，标准上游 MD5 存在时验证。普通成品和 ZIP 继续提供整件 SHA-256。没有整件 SHA-256 的成品不发对应 ETag。
+- 回退优先保留同一支持 V31 读取的二进制，关闭新写和动态调度后重启。更早的二进制无法打开索引成品。确需退回早期版本时，使用发布前的一致数据库和持久卷快照，在隔离实例确认可读后切换；切换后新增文件先通过支持 V31 的版本另行保全。保留快照前后版本和恢复演练记录。
+- `mkdir` 独立预检遇到 `20013` 有界重试。`transfer select` 发出后即使返回 `20013` 也先核对尝试专属目录。CLI 列表 `20013` 时仅在受 OAuth 授权的 inbox 范围使用开放平台列表回退。结果未知时不得重发。只有收到明确终态且核实缺项，方可对缺项重试一次。

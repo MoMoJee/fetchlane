@@ -233,12 +233,12 @@ func (s Service) archiveTick(ctx context.Context) error {
 }
 
 type archiveInput struct {
-	id, name, rel, task string
-	bytes               int64
+	id, name, rel, task, hash string
+	bytes                     int64
 }
 
 func (s Service) archiveInputs(ctx context.Context, id, owner string) ([]archiveInput, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT f.id,f.name,f.relative_path,f.task_id,f.bytes FROM archive_inputs a LEFT JOIN files f ON f.id=a.file_id AND f.owner_id=? WHERE a.archive_id=? ORDER BY a.position`, owner, id)
+	rows, err := s.DB.QueryContext(ctx, `SELECT f.id,f.name,f.relative_path,f.task_id,f.bytes,f.sha256 FROM archive_inputs a LEFT JOIN files f ON f.id=a.file_id AND f.owner_id=? WHERE a.archive_id=? ORDER BY a.position`, owner, id)
 	if err != nil {
 		return nil, err
 	}
@@ -246,7 +246,7 @@ func (s Service) archiveInputs(ctx context.Context, id, owner string) ([]archive
 	var items []archiveInput
 	for rows.Next() {
 		var input archiveInput
-		if err := rows.Scan(&input.id, &input.name, &input.rel, &input.task, &input.bytes); err != nil {
+		if err := rows.Scan(&input.id, &input.name, &input.rel, &input.task, &input.bytes, &input.hash); err != nil {
 			return nil, httpapi.NewProblem(404, "archive_source_missing", "An archive input no longer exists")
 		}
 		items = append(items, input)
@@ -348,7 +348,7 @@ func (s Service) buildArchive(ctx context.Context, id, owner string) error {
 		if err != nil {
 			return err
 		}
-		src, err := disk.Open(f.rel)
+		src, err := openStoredFile(disk, f.rel, f.task, owner, f.bytes, f.hash)
 		if err != nil {
 			return err
 		}
@@ -440,7 +440,7 @@ func (s Service) cleanExpired(ctx context.Context) error {
 		return err
 	}
 	defer root.Close()
-	if err = root.Remove(rel); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err = removeStoredFile(root, rel); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	if _, err = tx.ExecContext(ctx, `DELETE FROM files WHERE id=?`, id); err != nil {

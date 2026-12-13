@@ -55,6 +55,7 @@ func (s Service) monitorPublish(ctx context.Context, w work) (context.Context, f
 }
 
 type preparedOutput struct {
+	Indexed        bool `json:",omitempty"`
 	Digest         string
 	Bytes          int64
 	SourceModified int64
@@ -66,37 +67,45 @@ func preparedReceipt(rel string) string {
 	return filepath.Join(filepath.Dir(rel), ".fetchlane-early-"+hex.EncodeToString(sum[:])+".json")
 }
 
-func usePreparedOutput(target *os.Root, rel string, size int64, source *os.Root, local string) (string, error) {
+func usePreparedOutput(target *os.Root, rel string, size int64, source *os.Root, local string) (preparedOutput, error) {
+	var receipt preparedOutput
 	raw, err := target.ReadFile(preparedReceipt(rel))
 	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
+		return preparedOutput{}, nil
 	}
 	if err != nil {
-		return "", err
+		return preparedOutput{}, err
 	}
-	var receipt preparedOutput
-	if json.Unmarshal(raw, &receipt) != nil || receipt.Bytes != size || len(receipt.Digest) != 64 {
-		return "", nil
+	if json.Unmarshal(raw, &receipt) != nil || receipt.Bytes != size || receipt.TargetModified == 0 {
+		return preparedOutput{}, nil
 	}
-	if _, err := hex.DecodeString(receipt.Digest); err != nil {
-		return "", nil
+	if receipt.Indexed {
+		if receipt.Digest != "" || sequentialIndexPath(rel) == "" {
+			return preparedOutput{}, nil
+		}
+	} else if hash, err := hex.DecodeString(receipt.Digest); err != nil || len(hash) != sha256.Size {
+		return preparedOutput{}, nil
 	}
 	in, err := source.Lstat(local)
 	if err != nil {
-		return "", err
+		return preparedOutput{}, err
 	}
-	out, err := target.Lstat(rel)
+	output := rel
+	if receipt.Indexed {
+		output = sequentialIndexPath(rel)
+	}
+	out, err := target.Lstat(output)
 	if errors.Is(err, os.ErrNotExist) {
-		return "", nil
+		return preparedOutput{}, nil
 	}
 	if err != nil {
-		return "", err
+		return preparedOutput{}, err
 	}
-	if !in.Mode().IsRegular() || !out.Mode().IsRegular() || out.Size() != size || in.Size() != size ||
+	if !in.Mode().IsRegular() || !out.Mode().IsRegular() || (!receipt.Indexed && out.Size() != size) || in.Size() != size ||
 		in.ModTime().UnixNano() != receipt.SourceModified || out.ModTime().UnixNano() != receipt.TargetModified {
-		return "", nil
+		return preparedOutput{}, nil
 	}
-	return receipt.Digest, nil
+	return receipt, nil
 }
 
 func (s Service) stageVerifiedOutput(ctx context.Context, w work, output downloaders.Output) error {
@@ -141,7 +150,7 @@ func (s Service) stageVerifiedOutput(ctx context.Context, w work, output downloa
 	}
 	defer target.Close()
 	rel := filepath.Join(w.attempt, local)
-	if reusable, err := usePreparedOutput(target, rel, output.Size, source, local); err != nil || reusable != "" {
+	if reusable, err := usePreparedOutput(target, rel, output.Size, source, local); err != nil || reusable.TargetModified != 0 {
 		return err
 	}
 	info, err := source.Lstat(local)
@@ -155,7 +164,7 @@ func (s Service) stageVerifiedOutput(ctx context.Context, w work, output downloa
 		return err
 	}
 	started := time.Now()
-	digest, err := copyPublishedFileContext(run, source, target, local, rel, output.Size)
+	digest, err := copyOrdinaryOutput(run, source, target, local, rel, output.Size, "")
 	if err != nil {
 		return err
 	}
@@ -163,28 +172,7 @@ func (s Service) stageVerifiedOutput(ctx context.Context, w work, output downloa
 	if err != nil {
 		return err
 	}
-	receipt := preparedReceipt(rel)
-	value, err := json.Marshal(preparedOutput{Digest: digest, Bytes: output.Size, SourceModified: info.ModTime().UnixNano(), TargetModified: copied.ModTime().UnixNano()})
-	if err != nil {
-		return err
-	}
-	tmp := receipt + ".tmp"
-	f, err := target.OpenFile(tmp, os.O_CREATE|os.O_TRUNC|os.O_WRONLY, 0600)
-	if err != nil {
-		return err
-	}
-	defer target.Remove(tmp)
-	_, err = f.Write(value)
-	if err == nil {
-		err = f.Sync()
-	}
-	if err := errors.Join(err, f.Close()); err != nil {
-		return err
-	}
-	if err := target.Rename(tmp, receipt); err != nil {
-		return err
-	}
-	if err := syncDir(target, filepath.Dir(rel)); err != nil {
+	if err := savePreparedOutput(target, rel, preparedOutput{Digest: digest, Bytes: output.Size, SourceModified: info.ModTime().UnixNano(), TargetModified: copied.ModTime().UnixNano()}); err != nil {
 		return err
 	}
 	slog.Info("Baidu transfer stage", "task_id", w.id, "attempt_id", w.attempt, "stage", "prepared_output", "bytes", output.Size, "publish_copy_ms", time.Since(started).Milliseconds())

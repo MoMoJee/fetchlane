@@ -157,12 +157,16 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 		}
 		localName, _ := filepath.Localize(f.name)
 		var digest string
+		var prepared preparedOutput
 		var err error
 		if w.backend == "baidu" {
-			digest, err = usePreparedOutput(target, f.rel, f.size, attemptRoot, localName)
+			prepared, err = usePreparedOutput(target, f.rel, f.size, attemptRoot, localName)
+			digest = prepared.Digest
 		}
-		if err == nil && digest == "" {
-			digest, err = copyVerifiedFileContext(copyCtx, attemptRoot, target, localName, f.rel, f.size, f.expectedDigest)
+		if err == nil && (prepared.TargetModified == 0 || prepared.Indexed && f.expectedDigest != "") {
+			digest, err = copyOrdinaryOutput(copyCtx, attemptRoot, target, localName, f.rel, f.size, f.expectedDigest)
+		} else if err == nil && prepared.Indexed {
+			err = checkIndexedOutput(target, f.rel, w.id, w.owner, f.size, digest)
 		}
 		if errors.Is(err, downloaders.ErrInvalidOutput) {
 			return err
@@ -414,6 +418,12 @@ func (s Service) removeOwnedFile(w http.ResponseWriter, r *http.Request, p ident
 }
 
 func (s Service) cleanupRemovedFile(ctx context.Context) error {
+	if !s.fileMu.TryLock() {
+		return nil
+	}
+	defer s.fileMu.Unlock()
+	s.publishMu.Lock()
+	defer s.publishMu.Unlock()
 	var relative string
 	err := s.DB.QueryRowContext(ctx, `SELECT relative_path FROM file_cleanup ORDER BY rowid LIMIT 1`).Scan(&relative)
 	if errors.Is(err, sql.ErrNoRows) {
@@ -430,7 +440,7 @@ func (s Service) cleanupRemovedFile(ctx context.Context) error {
 		return err
 	}
 	defer root.Close()
-	if err := root.Remove(relative); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := removeStoredFile(root, relative); err != nil && !errors.Is(err, os.ErrNotExist) {
 		return err
 	}
 	_, err = s.DB.ExecContext(ctx, `DELETE FROM file_cleanup WHERE relative_path=?`, relative)
@@ -452,13 +462,19 @@ func (s Service) content(w http.ResponseWriter, r *http.Request, p identity.Prin
 		return err
 	}
 	defer root.Close()
-	content, err := root.Open(f.rel)
+	size, err := strconv.ParseInt(f.Bytes, 10, 64)
+	if err != nil {
+		return err
+	}
+	content, err := openStoredFile(root, f.rel, f.TaskID, p.ID, size, f.Hash)
 	if err != nil {
 		return err
 	}
 	defer content.Close()
 	w.Header().Set("Content-Disposition", "attachment; filename*=UTF-8''"+escapeFilename(f.Name))
-	w.Header().Set("ETag", `"`+f.Hash+`"`)
+	if f.Hash != "" {
+		w.Header().Set("ETag", `"`+f.Hash+`"`)
+	}
 	w.Header().Set("Cache-Control", "private, no-store")
 	writer := &downloadResponse{ResponseWriter: w}
 	if r.Method == http.MethodGet {

@@ -544,6 +544,11 @@ func (s Service) process(ctx context.Context, w work) error {
 	}
 
 	if w.backend == "baidu" {
+		if s.BaiduSequentialStorage {
+			attempt.OpenRangeBatch = func(ctx context.Context, outputs []downloaders.Output) (func(context.Context, downloaders.RangeStream) error, func() error, error) {
+				return s.openSequentialBatch(ctx, w, outputs)
+			}
+		}
 		attempt.StageOutput = func(ctx context.Context, out downloaders.Output) error {
 			return s.stageVerifiedOutput(ctx, w, out)
 		}

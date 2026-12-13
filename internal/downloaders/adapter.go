@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
+	"time"
 )
 
 const MaxTorrentBytes = 2 << 20
@@ -35,8 +37,29 @@ type Attempt struct {
 	// StageOutput may make a durable, unpublished copy of a verified output.
 	// The adapter must finish this call before releasing the attempt to cleanup.
 	StageOutput func(context.Context, Output) error
+	// StageRanges may mirror checked intervals while a backend still receives data.
+	OpenRangeBatch func(context.Context, []Output) (func(context.Context, RangeStream) error, func() error, error)
 	// Folder is the attempt-owned relative folder under the adapter's storage root.
 	Folder string
+}
+
+type RangeChunk struct {
+	Offset, Length int64
+	SHA256         string
+}
+
+type RangeCompletion struct {
+	SourceModified time.Time
+}
+
+// RangeStream is valid only during StageRanges. Snapshot returns newly committed
+// intervals in completion order. Publication requires a successful Final value.
+type RangeStream struct {
+	Output   Output
+	Source   io.ReaderAt
+	Changes  <-chan struct{}
+	Snapshot func(from int) []RangeChunk
+	Final    <-chan RangeCompletion
 }
 
 type Observation struct {

@@ -17,9 +17,11 @@ type connectionBudget struct {
 	mu                 sync.Mutex
 	limit, inUse, peak int
 	waiters            []*connectionWaiter
+	byTask             map[string]int
 }
 
 type connectionWaiter struct {
+	task     string
 	priority int
 	ready    chan struct{}
 	granted  bool
@@ -29,14 +31,16 @@ func (b *connectionBudget) acquire(ctx context.Context, priority int) error {
 	if err := ctx.Err(); err != nil {
 		return err
 	}
+	task, _ := ctx.Value(requestTaskKey{}).(string)
 	b.mu.Lock()
 	if b.inUse < b.limit && len(b.waiters) == 0 {
 		b.inUse++
+		b.trackTask(task, 1)
 		b.peak = max(b.peak, b.inUse)
 		b.mu.Unlock()
 		return nil
 	}
-	w := &connectionWaiter{priority: priority, ready: make(chan struct{})}
+	w := &connectionWaiter{task: task, priority: priority, ready: make(chan struct{})}
 	b.waiters = append(b.waiters, w)
 	b.mu.Unlock()
 	select {
@@ -54,29 +58,68 @@ func (b *connectionBudget) acquire(ctx context.Context, priority int) error {
 			b.mu.Unlock()
 		} else {
 			b.mu.Unlock()
-			b.release()
+			b.releaseTask(task)
 		}
 		return ctx.Err()
 	}
 }
 
-func (b *connectionBudget) release() {
+func (b *connectionBudget) release() { b.releaseTask("") }
+
+func (b *connectionBudget) releaseTask(task string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.trackTask(task, -1)
 	if len(b.waiters) == 0 {
 		b.inUse--
 		return
 	}
 	best := 0
 	for i, w := range b.waiters {
-		if w.priority > b.waiters[best].priority {
+		current := b.waiters[best]
+		if w.task != "" && current.task != "" && b.byTask[w.task] != b.byTask[current.task] {
+			if b.byTask[w.task] < b.byTask[current.task] {
+				best = i
+			}
+		} else if w.priority > current.priority {
 			best = i
 		}
 	}
 	w := b.waiters[best]
 	b.waiters = append(b.waiters[:best], b.waiters[best+1:]...)
+	b.trackTask(w.task, 1)
 	w.granted = true
 	close(w.ready)
+}
+
+func (b *connectionBudget) trackTask(task string, delta int) {
+	if task == "" {
+		return
+	}
+	if b.byTask == nil {
+		b.byTask = make(map[string]int)
+	}
+	b.byTask[task] += delta
+	if b.byTask[task] == 0 {
+		delete(b.byTask, task)
+	}
+}
+
+func (b *connectionBudget) shouldYield(task string) bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	for _, w := range b.waiters {
+		if w.task != "" && w.task != task && b.byTask[w.task] < b.byTask[task] {
+			return true
+		}
+	}
+	return false
+}
+
+func (b *connectionBudget) occupancy() (int, int) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.inUse, b.peak
 }
 
 func (b *connectionBudget) higherWaiting(priority int) bool {
@@ -93,10 +136,15 @@ func (b *connectionBudget) higherWaiting(priority int) bool {
 type budgetConn struct {
 	net.Conn
 	budget *connectionBudget
+	task   string
 	once   sync.Once
 }
 
-func (c *budgetConn) Close() error { err := c.Conn.Close(); c.once.Do(c.budget.release); return err }
+func (c *budgetConn) Close() error {
+	err := c.Conn.Close()
+	c.once.Do(func() { c.budget.releaseTask(c.task) })
+	return err
+}
 
 type dataPool struct {
 	http.Client
@@ -121,12 +169,13 @@ func newDataPool(b *connectionBudget, priority, connections int, host string, ip
 		if err := b.acquire(ctx, priority); err != nil {
 			return nil, err
 		}
+		task, _ := ctx.Value(requestTaskKey{}).(string)
 		conn, err := dialer.DialContext(ctx, network, address)
 		if err != nil {
-			b.release()
+			b.releaseTask(task)
 			return nil, err
 		}
-		return &budgetConn{Conn: conn, budget: b}, nil
+		return &budgetConn{Conn: conn, budget: b, task: task}, nil
 	}
 	return &dataPool{Client: http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, transport: t}
 }

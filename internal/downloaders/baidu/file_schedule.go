@@ -118,6 +118,32 @@ func fileStartOrder(files []preparedFile) []int {
 func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt downloaders.Attempt, j *cliJob, folder *os.Root, files []preparedFile, m *cliManifest, share bool) error {
 	run, cancel := context.WithCancel(ctx)
 	defer cancel()
+	largeLimit := maxLargeFiles
+	if a.official.requests != nil {
+		run = context.WithValue(run, requestTaskKey{}, attempt.ID)
+		largeLimit = 5
+		throttledLog := make(chan struct{})
+		go func() { defer close(throttledLog); a.logRangePressure(run, attempt, j) }()
+		defer func() { cancel(); <-throttledLog }()
+	}
+	var finishBatch func() error
+	if attempt.OpenRangeBatch != nil && m.SelfShareRefusal == nil {
+		outputs := make([]downloaders.Output, 0, len(files))
+		for _, f := range files {
+			outputs = append(outputs, downloaders.Output{RelativePath: attempt.Folder + "/" + filepath.ToSlash(f.local), Size: f.Size, ExactSize: true})
+		}
+		stage, closeBatch, err := attempt.OpenRangeBatch(run, outputs)
+		if err != nil {
+			return err
+		}
+		finishBatch = closeBatch
+		defer func() {
+			if finishBatch != nil {
+				_ = finishBatch()
+			}
+		}()
+		j.stageRanges = stage
+	}
 	order := fileStartOrder(files)
 	readyAt := time.Now()
 	schedule := &fileSchedule{limit: a.official.budget.limit, remaining: make(map[int]int), claimed: make(map[string]bool), links: make(map[string]queuedLink)}
@@ -144,7 +170,7 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 		<-prefetch
 	}
 	startNext := func() bool {
-		position := slices.IndexFunc(order, func(i int) bool { return large < maxLargeFiles || !isLarge(i) })
+		position := slices.IndexFunc(order, func(i int) bool { return large < largeLimit || !isLarge(i) })
 		if position < 0 {
 			return false
 		}
@@ -156,7 +182,7 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 		if isLarge(index) {
 			large++
 		}
-		if watermark <= maxLargeFiles {
+		if watermark <= largeLimit {
 			select {
 			case <-prefetch:
 				topUp()
@@ -199,22 +225,20 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 	}
 	fill()
 	var staged chan struct{}
-	var stageQueue chan int
+	var stageQueue chan downloaders.Output
 	if attempt.StageOutput != nil && refusal == nil {
-		stageQueue = make(chan int, 2)
+		stageQueue = make(chan downloaders.Output, 2)
 		staged = make(chan struct{})
 		go func() {
 			defer close(staged)
-			for index := range stageQueue {
-				entry := files[index]
-				output := downloaders.Output{RelativePath: attempt.Folder + "/" + filepath.ToSlash(entry.local), Size: entry.Size}
+			for output := range stageQueue {
 				if err := attempt.StageOutput(run, output); err != nil {
 					// A slow or unavailable persistent volume can be retried by the
 					// finalizer. Verified SSD outputs remain the source of truth.
 					if run.Err() != nil {
 						break
 					}
-					logBaiduStage(attempt, "prepare_output_deferred", map[string]any{"file_index": index, "error": diagnosticForLog(err)})
+					logBaiduStage(attempt, "prepare_output_deferred", map[string]any{"error": diagnosticForLog(err)})
 				}
 			}
 		}()
@@ -252,7 +276,7 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 			fill()
 			if stageQueue != nil && result.err == nil {
 				select {
-				case stageQueue <- result.index:
+				case stageQueue <- downloaders.Output{RelativePath: attempt.Folder + "/" + filepath.ToSlash(files[result.index].local), Size: files[result.index].Size}:
 				default:
 					// A busy publisher can leave this verified SSD file to finalization.
 					// Never let the bounded copy queue stop refilling download slots.
@@ -268,6 +292,13 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 	cancel()
 	if prefetch != nil {
 		<-prefetch
+	}
+	if finishBatch != nil {
+		err := finishBatch()
+		finishBatch = nil
+		if firstErr == nil {
+			firstErr = err
+		}
 	}
 	if firstErr != nil {
 		return firstErr
@@ -288,6 +319,24 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 		j.bytes.Add(f.Size)
 	}
 	return ctx.Err()
+}
+
+func (a *CLIAdapter) logRangePressure(ctx context.Context, attempt downloaders.Attempt, j *cliJob) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			task, active, waiting := a.official.requests.occupancy(attempt.ID)
+			tcp, peak := a.official.budget.occupancy()
+			logBaiduStage(attempt, "range_scheduler", map[string]any{
+				"task_requests": task, "active_requests": active, "waiting_requests": waiting, "tcp": tcp, "process_peak_tcp": peak,
+				"range_received_bytes": j.activity.body.Load(), "retry_received_bytes": j.activity.retry.Load(), "probe_received_bytes": j.activity.probe.Load(), "verified_bytes": j.bytes.Load(),
+			})
+		}
+	}
 }
 
 func dropRangePartial(folder *os.Root, id string) error {

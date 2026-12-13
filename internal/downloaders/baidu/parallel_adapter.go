@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -15,6 +16,10 @@ import (
 func (a *CLIAdapter) fetchOfficial(ctx context.Context, attempt downloaders.Attempt, j *cliJob, folder *os.Root, entry preparedFile, index int, ownShare bool, refusal *httpapi.Problem, schedule *fileSchedule) (transferReport, string, error) {
 	started := time.Now()
 	transfer := &fileTransfer{activity: &j.activity, phase: fileIdle, lanes: func(pending int) int { return schedule.lanes(index, pending) }}
+	if refusal == nil {
+		transfer.stageRanges = j.stageRanges
+		transfer.output = attempt.Folder + "/" + filepath.ToSlash(entry.local)
+	}
 	if entry.Size <= 4*a.official.chunkSize {
 		transfer.sharedPool = schedule.smallPool
 	}
@@ -150,7 +155,7 @@ func (a *CLIAdapter) CleanupAttempt(ctx context.Context, id string) error {
 	}
 	defer folder.Close()
 	m, err := loadCLIManifest(folder)
-	if err != nil || (!m.TransferDone && m.SelfShareRefusal == nil) {
+	if err != nil || (!m.TransferDone && m.SelfShareRefusal == nil && (m.Selection == nil || len(m.Selection.Pending) != 0 && !m.Selection.Terminal)) {
 		return err
 	}
 	// bdpan may create the isolated inbox before rejecting a self-transfer.

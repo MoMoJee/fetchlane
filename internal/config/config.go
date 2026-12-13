@@ -106,6 +106,8 @@ type Xunlei struct {
 }
 
 type Baidu struct {
+	SequentialStorage   bool   `json:"sequential_storage"`
+	DynamicScheduler    bool   `json:"dynamic_scheduler"`
 	ParallelDownload    bool   `json:"parallel_download"`
 	SelfShareRoot       string `json:"self_share_root"`
 	OAuthTokenFile      string `json:"oauth_token_file"`
@@ -245,6 +247,12 @@ func (s Settings) validate() error {
 		return fmt.Errorf("enabled Xunlei requires panel, remote root, slots and both credential references")
 	}
 	b := s.Downloaders.Baidu
+	if b.SequentialStorage && !b.ParallelDownload {
+		return fmt.Errorf("Baidu sequential storage requires parallel download")
+	}
+	if b.DynamicScheduler && (!b.ParallelDownload || b.Slots < 1 || b.Slots > 3) {
+		return fmt.Errorf("Baidu dynamic scheduler requires parallel download and one to three slots")
+	}
 	if b.CLIPath != "" || b.CLIConfig != "" {
 		if !filepath.IsAbs(b.CLIPath) || !filepath.IsAbs(b.CLIConfig) || !validBaiduCLIRoot(b.AppRoot, b.ParallelDownload) || b.ShareBroker != "" {
 			return fmt.Errorf("Baidu CLI requires absolute executable and config paths, the FetchLane inbox, and no share broker")

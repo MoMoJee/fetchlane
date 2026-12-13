@@ -138,6 +138,24 @@ func (c *Client) metadata(ctx context.Context, source downloaders.Source, attemp
 	return f, nil
 }
 
+func (c *Client) listTransferPage(ctx context.Context, parent string, offset, limit int) ([]cliFile, error) {
+	var data struct {
+		List []file `json:"list"`
+	}
+	err := c.call(ctx, "/file", url.Values{"method": {"list"}, "dir": {parent}, "start": {strconv.Itoa(offset)}, "limit": {strconv.Itoa(limit)}}, &data)
+	if err != nil {
+		return nil, err
+	}
+	results := make([]cliFile, 0, len(data.List))
+	for _, entry := range data.List {
+		if entry.IsDir == nil || (*entry.IsDir != 0 && *entry.IsDir != 1) {
+			return nil, rangeProblem("baidu_list_response", "Baidu returned an invalid file type")
+		}
+		results = append(results, cliFile{Path: entry.Path, ID: entry.ID, Size: entry.Size, MD5: entry.MD5, Dir: *entry.IsDir == 1})
+	}
+	return results, nil
+}
+
 func (c *Client) pathID(ctx context.Context, name string) (string, error) {
 	if !c.inRoot(name) {
 		return "", rangeProblem("baidu_file_scope", "Baidu path is outside the authorized directory")

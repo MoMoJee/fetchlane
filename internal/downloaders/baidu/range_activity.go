@@ -1,6 +1,8 @@
 package baidu
 
 import (
+	"context"
+	"github.com/MoMoJee/fetchlane/internal/downloaders"
 	"io"
 	"sync/atomic"
 )
@@ -18,10 +20,11 @@ const (
 var filePhaseNames = [...]string{"downloading", "probing", "fetching_link", "verifying"}
 
 type rangeActivity struct {
-	phases [fileIdle]atomic.Int32
-	body   atomic.Int64
-	retry  atomic.Int64
-	probe  atomic.Int64
+	phases  [fileIdle]atomic.Int32
+	body    atomic.Int64
+	retry   atomic.Int64
+	probe   atomic.Int64
+	resumed atomic.Int64
 }
 
 func (a *rangeActivity) phase() string {
@@ -34,10 +37,12 @@ func (a *rangeActivity) phase() string {
 }
 
 type fileTransfer struct {
-	activity   *rangeActivity
-	phase      filePhase
-	lanes      func(int) int
-	sharedPool *dataPool
+	activity    *rangeActivity
+	phase       filePhase
+	lanes       func(int) int
+	sharedPool  *dataPool
+	stageRanges func(context.Context, downloaders.RangeStream) error
+	output      string
 }
 
 func (f *fileTransfer) setPhase(next filePhase) {

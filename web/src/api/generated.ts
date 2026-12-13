@@ -954,6 +954,7 @@ export interface components {
             bytes: string;
             /** Format: date-time */
             expires_at: string;
+            /** @description SHA-256 of the complete file when computed. An empty string denotes an indexed artifact verified by byte range. */
             sha256: string;
         };
         Archive: {

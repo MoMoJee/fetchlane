@@ -1074,7 +1074,7 @@ function FileList({ session, taskID }: { session: Session; taskID: string }) {
               <details>
                 <summary>文件信息</summary>
                 <p>{f.bytes} B</p>
-                <p>SHA-256 · {f.sha256}</p>
+                {f.sha256 && <p>SHA-256 · {f.sha256}</p>}
                 {!f.is_archive && (!f.task_title || f.task_title === f.name) && (
                   <Link to={`/tasks/${f.task_id}`}>查看原任务</Link>
                 )}

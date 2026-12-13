@@ -28,6 +28,7 @@ var signedURLPattern = regexp.MustCompile(`https?://[^\s"<>]+`)
 type parallelEngine struct {
 	api       *Client
 	budget    *connectionBudget
+	requests  *requestBudget
 	chunkSize int64
 	rangeIdle time.Duration
 	resolve   func(context.Context, string) (dnsAnswer, error)
@@ -47,6 +48,17 @@ func (r byteRange) header() string { return fmt.Sprintf("bytes=%d-%d", r.start, 
 
 // The CDN response must prove the exact requested range and total size.
 func (p *parallelEngine) readRange(ctx context.Context, client *dataPool, target *url.URL, r byteRange, size int64, dst io.Writer) (digest string, signed *url.URL, err error) {
+	if task, _ := ctx.Value(requestTaskKey{}).(string); p.requests != nil && task != "" {
+		if err := p.requests.acquire(ctx, task); err != nil {
+			return "", nil, err
+		}
+		defer func() {
+			if p.requests.otherWaiting(task) || p.budget.shouldYield(task) {
+				client.close()
+			}
+			p.requests.release(task)
+		}()
+	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, target.String(), nil)
 	if err != nil {
 		return "", nil, rangeProblem("baidu_download_link", "Invalid Baidu download URL")
@@ -135,8 +147,10 @@ func (p *parallelEngine) normal(ctx context.Context, pool *dataPool, entry *url.
 		q.Set("access_token", token)
 		link.RawQuery = q.Encode()
 	}
-	if err := p.api.links.wait(ctx); err != nil {
-		return "", nil, err
+	if p.requests == nil || officialDownloadHost(link.Hostname()) {
+		if err := p.api.links.wait(ctx); err != nil {
+			return "", nil, err
+		}
 	}
 	for i := 0; i < 5; i++ {
 		digest, next, err := p.readRange(ctx, pool, link, r, f.Size, dst)

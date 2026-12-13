@@ -157,7 +157,11 @@ func serve(settings config.Settings) error {
 				return err
 			}
 			accountHealth.BaiduOpen = downloaders.NewSessionMonitor(client.SessionHealth)
-			engines[1].Adapter = baidu.NewParallelAdapter(client, b.CLIPath, b.CLIConfig, settings.Storage.SSD.Path, b.CLICleanup, b.CLIDownloadFallback)
+			adapter := baidu.NewParallelAdapter(client, b.CLIPath, b.CLIConfig, settings.Storage.SSD.Path, b.CLICleanup, b.CLIDownloadFallback)
+			if b.DynamicScheduler {
+				adapter.EnableDynamicScheduler()
+			}
+			engines[1].Adapter = adapter
 			client.ProtectSelfShareRoot(b.SelfShareRoot)
 			engines[1].Kinds = []string{"baidu_path", "baidu_file_id"}
 			if b.CLIPath != "" {
@@ -236,7 +240,7 @@ func serve(settings config.Settings) error {
 			sourceSize = tasks.HTTPSourceSize()
 			storageMountCheck = settings.CheckStorageMounts
 		}
-		worker := tasks.New(tasks.Service{DB: db, Identity: service, Engines: engines, DownloaderHealth: accountHealth, SurgeRouting: routing, SmartHTTP: true, MaxRunning: settings.Scheduler.MaxRunning, UserMaxRunning: settings.Scheduler.UserMaxRunning, SSD: settings.Storage.SSD.Path, RAID: settings.Storage.RAID.Path, RAIDBytes: settings.Storage.RAID.Budget, SourceSize: sourceSize, StorageMountCheck: storageMountCheck, Persistent: settings.Storage.Persistent.Path, SSDBytes: settings.Storage.SSD.Budget, PersistentBytes: settings.Storage.Persistent.Budget, QuotaBytes: settings.Storage.QuotaBytes, FileTTL: settings.Storage.FileTTL, ZIPTTL: settings.Storage.ZIPTTL, MetricInterface: settings.Metrics.Interface, MetricDisks: settings.Metrics.Disks, MetricRAIDLowBytes: settings.Metrics.RAIDLowBytes, MetricInterval: time.Duration(settings.Metrics.IntervalSeconds) * time.Second, MetricCgroups: settings.Metrics.Cgroups, StorageCheck: settings.CheckStorage, StopAt: settings.Storage.SSD.StopAt, ResumeAt: settings.Storage.SSD.ResumeAt})
+		worker := tasks.New(tasks.Service{DB: db, Identity: service, Engines: engines, DownloaderHealth: accountHealth, SurgeRouting: routing, SmartHTTP: true, MaxRunning: settings.Scheduler.MaxRunning, UserMaxRunning: settings.Scheduler.UserMaxRunning, SSD: settings.Storage.SSD.Path, RAID: settings.Storage.RAID.Path, RAIDBytes: settings.Storage.RAID.Budget, SourceSize: sourceSize, StorageMountCheck: storageMountCheck, Persistent: settings.Storage.Persistent.Path, BaiduSequentialStorage: settings.Downloaders.Baidu.SequentialStorage, SSDBytes: settings.Storage.SSD.Budget, PersistentBytes: settings.Storage.Persistent.Budget, QuotaBytes: settings.Storage.QuotaBytes, FileTTL: settings.Storage.FileTTL, ZIPTTL: settings.Storage.ZIPTTL, MetricInterface: settings.Metrics.Interface, MetricDisks: settings.Metrics.Disks, MetricRAIDLowBytes: settings.Metrics.RAIDLowBytes, MetricInterval: time.Duration(settings.Metrics.IntervalSeconds) * time.Second, MetricCgroups: settings.Metrics.Cgroups, StorageCheck: settings.CheckStorage, StopAt: settings.Storage.SSD.StopAt, ResumeAt: settings.Storage.SSD.ResumeAt})
 		if err := enableTestFixture(settings, &worker); err != nil {
 			return err
 		}

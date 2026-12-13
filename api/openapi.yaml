@@ -1553,6 +1553,7 @@ components:
         expires_at: {type: string, format: date-time}
         sha256:
           type: string
+          description: SHA-256 of the complete file when computed. An empty string denotes an indexed artifact verified by byte range.
       required:
       - id
       - task_id

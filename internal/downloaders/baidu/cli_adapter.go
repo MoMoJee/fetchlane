@@ -38,6 +38,7 @@ type CLIAdapter struct {
 }
 
 type cliJob struct {
+	stageRanges  func(context.Context, downloaders.RangeStream) error
 	done         chan struct{}
 	cancel       context.CancelFunc
 	state        atomic.Pointer[string]
@@ -62,6 +63,7 @@ type cliFile struct {
 }
 
 type cliManifest struct {
+	Selection        *shareTransfer       `json:"selected_transfer,omitempty"`
 	Report           transferReport       `json:"report,omitzero"`
 	UsedCLI          bool                 `json:"used_cli,omitempty"`
 	TransferStarted  bool                 `json:"transfer_started"`
@@ -86,6 +88,12 @@ func NewParallelAdapter(client *Client, executable, config, ssd string, cleanup,
 	a.official = newParallelEngine(client, &productionBudget)
 	a.fallback = fallback
 	return a
+}
+
+// EnableDynamicScheduler must be called before starting the adapter.
+func (a *CLIAdapter) EnableDynamicScheduler() {
+	a.official.requests = &productionRequests
+	a.official.chunkSize = 16 << 20
 }
 
 func (a *CLIAdapter) Submit(ctx context.Context, attempt downloaders.Attempt) (downloaders.Observation, error) {
@@ -334,6 +342,7 @@ func (a *CLIAdapter) downloadShare(ctx context.Context, attempt downloaders.Atte
 			j.bytes.Add(f.Size)
 		}
 	}
+
 	m.Outputs = outputs
 	if err := saveCLIManifest(folder, m); err != nil {
 		return err
@@ -345,7 +354,7 @@ func (a *CLIAdapter) downloadShare(ctx context.Context, attempt downloaders.Atte
 	}
 	if a.official != nil {
 		metrics := map[string]any{"report": m.Report, "used_cli": m.UsedCLI, "range_received_bytes": j.activity.body.Load(),
-			"retry_received_bytes": j.activity.retry.Load(), "probe_received_bytes": j.activity.probe.Load()}
+			"retry_received_bytes": j.activity.retry.Load(), "probe_received_bytes": j.activity.probe.Load(), "resumed_prefix_bytes": j.activity.resumed.Load()}
 		if !m.Report.First.IsZero() && m.Report.Last.After(m.Report.First) {
 			duration := m.Report.Last.Sub(m.Report.First)
 			metrics["body_ms"] = duration.Milliseconds()
@@ -360,6 +369,18 @@ func (a *CLIAdapter) downloadShare(ctx context.Context, attempt downloaders.Atte
 func (a *CLIAdapter) prepareShare(ctx context.Context, attempt downloaders.Attempt, j *cliJob, folder *os.Root, m *cliManifest, remote string) error {
 	if m.SelfShareRefusal != nil {
 		return a.prepareSelfShare(ctx, attempt, j, folder, m)
+	}
+	if !m.TransferDone && (m.Selection != nil || !m.TransferStarted && a.official != nil && a.official.requests != nil) {
+		err := a.prepareSelectedShare(ctx, attempt, j, folder, m, remote)
+		var refusal *httpapi.Problem
+		if err != nil && a.official != nil && a.official.api.selfShareRoot != "" && errors.As(err, &refusal) && nativeNumber(refusal.Errno) == "13045" {
+			m.SelfShareRefusal = refusal
+			if err := saveCLIManifest(folder, *m); err != nil {
+				return err
+			}
+			return a.prepareSelfShare(ctx, attempt, j, folder, m)
+		}
+		return err
 	}
 	if !m.TransferDone {
 		if m.TransferStarted {
@@ -455,18 +476,29 @@ func (a *CLIAdapter) listFiles(ctx context.Context, base string) ([]cliFile, err
 		for offset := 0; ; {
 			const pageSize = 1000
 			data, err := a.execute(ctx, 45*time.Second, nil, "ls", parent, "--limit", fmt.Sprint(pageSize), "--start", fmt.Sprint(offset))
-			if err != nil {
-				return nil, err
-			}
 			var page []cliFile
-			if json.Unmarshal(data, &page) != nil {
-				var wrapper struct {
-					Files []cliFile `json:"files"`
+			if err != nil {
+				var native *httpapi.Problem
+				if a.official == nil || !errors.As(err, &native) || nativeNumber(native.Errno) != "20013" || !a.official.api.inRoot(parent) || !a.official.api.inTransferInbox(parent) {
+					return nil, err
 				}
-				if json.Unmarshal(data, &wrapper) != nil || wrapper.Files == nil {
-					return nil, httpapi.NewProblem(502, "baidu_list_response", "bdpan returned invalid file metadata")
+				page, err = a.official.api.listTransferPage(ctx, parent, offset, pageSize)
+				if err != nil {
+					return nil, err
 				}
-				page = wrapper.Files
+			} else {
+				if json.Unmarshal(data, &page) != nil {
+					var wrapper struct {
+						Files []cliFile `json:"files"`
+					}
+					if json.Unmarshal(data, &wrapper) != nil || wrapper.Files == nil {
+						return nil, httpapi.NewProblem(502, "baidu_list_response", "bdpan returned invalid file metadata")
+					}
+					page = wrapper.Files
+				}
+			}
+			if offset == 0 && len(page) == 1 && page[0].Dir && page[0].Path == parent {
+				break
 			}
 			for _, entry := range page {
 				if _, err := localCLIPath(base, entry.Path); err != nil {

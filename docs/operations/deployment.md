@@ -41,3 +41,7 @@ git config --local --get fetchlane.opsWorktree
 ## 智能 HTTP 多引擎竞速
 
 使用 [智能 HTTP 候选验收](smart-http-racing.md) 核对新增迁移、现有槽位预算、专用 API 权限、实际三路进度、停止与回收。
+
+## 百度官方并行下载与索引存储
+
+按 [V31/V32 候选构建、验收与回退](../plan/2026-12-14-03-baidu-storage-scheduler.md#候选构建与现场操作) 分别选择下载调度和新索引成品写入开关。V31 写入关闭后，现有索引成品仍由支持 V31 的版本服务。旧二进制的恢复以一致快照演练为准。

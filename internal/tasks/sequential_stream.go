@@ -1,0 +1,332 @@
+package tasks
+
+import (
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"io"
+	"log/slog"
+	"math"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/MoMoJee/fetchlane/internal/downloaders"
+)
+
+type sequenceQueue struct {
+	verify   chan struct{}
+	writes   chan struct{}
+	appendMu sync.Mutex
+}
+
+type sequenceBatch struct {
+	work            work
+	queue           *sequenceQueue
+	root            *os.Root
+	directory       string
+	ready           chan struct{}
+	err             error
+	file            *os.File
+	direct          io.WriterAt
+	closeDirect     func()
+	allocated, next int64
+	indexed         atomic.Int64
+	received        atomic.Int64
+}
+
+func (s Service) openSequentialBatch(ctx context.Context, w work, outputs []downloaders.Output) (func(context.Context, downloaders.RangeStream) error, func() error, error) {
+	if !opaqueID.MatchString(w.attempt) {
+		return nil, nil, downloaders.ErrInvalidOutput
+	}
+	allowed := make(map[string]int64, len(outputs))
+	var total int64
+	for _, out := range outputs {
+		name, inside := strings.CutPrefix(out.RelativePath, w.attempt+"/")
+		_, err := filepath.Localize(name)
+		if !inside || err != nil || name == "." || strings.ContainsAny(name, "\\\x00") {
+			return nil, nil, downloaders.ErrInvalidOutput
+		}
+		if out.Size < minSequentialSize || out.Size > (maxSequentialIndex/256)*(16<<20) {
+			continue
+		}
+		temp := alignedRange(out.Size)
+		if temp > math.MaxInt64-total {
+			return nil, nil, downloaders.ErrInvalidOutput
+		}
+		total += temp
+		allowed[out.RelativePath] = out.Size
+	}
+	if total == 0 {
+		return nil, nil, nil
+	}
+	root, err := os.OpenRoot(s.Persistent)
+	if err != nil {
+		return nil, nil, err
+	}
+	run, stop := s.monitorPublish(ctx, w)
+	b := &sequenceBatch{work: w, queue: s.sequentialPublish, root: root, directory: filepath.Join(w.attempt, ".fetchlane-v31"), ready: make(chan struct{}), allocated: total}
+	go b.allocate(run)
+	sampled := make(chan struct{})
+	go func() { defer close(sampled); b.sampleWrites(run) }()
+	closeBatch := func() error {
+		stop()
+		<-sampled
+		<-b.ready
+		if b.closeDirect != nil {
+			b.closeDirect()
+		}
+		var finishErr error
+		if b.file != nil {
+			if b.indexed.Load() > 0 {
+				started := time.Now()
+				finishErr = errors.Join(b.file.Truncate(b.next), b.file.Sync())
+				if finishErr == nil {
+					slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_batch_synced", "bytes", b.received.Load(), "files", b.indexed.Load(), "sync_ms", time.Since(started).Milliseconds())
+				}
+			}
+			finishErr = errors.Join(finishErr, b.file.Close())
+		}
+		// Canceled attempts and failed preparation have no published rows.
+		// Existing staging_cleanup reaps any interrupted attempt directory.
+		if b.indexed.Load() == 0 {
+			finishErr = errors.Join(finishErr, root.RemoveAll(b.directory))
+		}
+		return errors.Join(finishErr, root.Close())
+	}
+	stage := func(ctx context.Context, stream downloaders.RangeStream) error {
+		if allowed[stream.Output.RelativePath] != stream.Output.Size {
+			return placementUnavailable
+		}
+		select {
+		case <-b.ready:
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if b.err != nil {
+			return b.err
+		}
+		return b.stage(ctx, stream)
+	}
+	return stage, closeBatch, nil
+}
+
+func (b *sequenceBatch) sampleWrites(ctx context.Context) {
+	ticker := time.NewTicker(5 * time.Second)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-ticker.C:
+			slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_write_progress", "bytes", b.received.Load(), "write_slots", len(b.queue.writes), "verification_slots", len(b.queue.verify))
+		}
+	}
+}
+
+func (b *sequenceBatch) allocate(ctx context.Context) {
+	defer close(b.ready)
+	started := time.Now()
+	err := b.root.RemoveAll(b.directory)
+	if err == nil {
+		err = b.root.MkdirAll(b.directory, 0700)
+	}
+	if err == nil {
+		scratch := filepath.Join(b.directory, "placement")
+		var temp string
+		b.file, temp, err = placeSequentialOutput(ctx, b.root, scratch, b.allocated)
+		if err == nil {
+			err = b.root.Rename(temp, filepath.Join(b.directory, "data"))
+		}
+		if err == nil {
+			err = syncStoredAncestors(b.root, b.directory)
+		}
+		if cleanup := b.root.RemoveAll(scratch); err == nil {
+			err = cleanup
+		}
+	}
+	if err == nil {
+		b.direct, b.closeDirect, err = openSequentialDirect(b.file)
+	}
+	b.err = err
+	stage := "sequential_placed"
+	if err != nil {
+		stage = "sequential_placement_unavailable"
+	}
+	slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", stage, "allocated_bytes", b.allocated, "duration_ms", time.Since(started).Milliseconds())
+}
+
+func (b *sequenceBatch) stage(ctx context.Context, stream downloaders.RangeStream) error {
+	rel := filepath.FromSlash(stream.Output.RelativePath)
+	index := sequentialIndex{Version: 1, Task: b.work.id, Owner: b.work.owner, Relative: filepath.ToSlash(rel), Size: stream.Output.Size}
+	type pieceResult struct {
+		extent sequentialExtent
+		err    error
+	}
+	results := make(chan pieceResult, 16)
+	run, cancel := context.WithCancel(ctx)
+	defer cancel()
+	var pending, seen int
+	var failure error
+	var finished downloaders.RangeCompletion
+	var todo []downloaders.RangeChunk
+	for {
+		if failure == nil && run.Err() != nil {
+			failure = run.Err()
+		}
+		if failure != nil {
+			cancel()
+		}
+		if failure == nil && len(todo) == 0 {
+			todo = stream.Snapshot(seen)
+		}
+		for failure == nil && pending < cap(results) && len(todo) > 0 {
+			chunk := todo[0]
+			todo = todo[1:]
+			seen++
+			pending++
+			go func() {
+				extent, err := b.appendRange(run, stream.Source, chunk, index.Size)
+				results <- pieceResult{extent, err}
+			}()
+		}
+		if pending == 0 && (failure != nil || !finished.SourceModified.IsZero() && len(todo) == 0) {
+			break
+		}
+		signal, final, stopped := stream.Changes, stream.Final, run.Done()
+		if failure != nil {
+			signal, final, stopped = nil, nil, nil
+		}
+		select {
+		case <-stopped:
+		case <-signal:
+		case finished = <-final:
+			if finished.SourceModified.IsZero() {
+				failure = downloaders.ErrInvalidOutput
+			}
+		case result := <-results:
+			pending--
+			if result.extent.Length > 0 {
+				index.Extents = append(index.Extents, result.extent)
+			}
+			if result.err != nil && failure == nil {
+				failure = result.err
+			}
+		}
+	}
+	// Reservations for a file that falls back or is rejected must not retain
+	// private blocks in a container used by other outputs.
+	keep := false
+	defer func() {
+		if !keep {
+			for _, e := range index.Extents {
+				_ = punchSequential(b.file, e.Physical, alignedRange(e.Length))
+			}
+		}
+	}()
+	if failure != nil {
+		return failure
+	}
+	slices.SortFunc(index.Extents, func(a, b sequentialExtent) int {
+		if a.Logical < b.Logical {
+			return -1
+		}
+		if a.Logical > b.Logical {
+			return 1
+		}
+		return 0
+	})
+	if _, err := index.validate(b.work.id, b.work.owner, rel, index.Size, index.Digest, b.allocated); err != nil {
+		return err
+	}
+	started := time.Now()
+	name := sequentialIndexPath(rel)
+	if err := writeStoredJSON(b.root, name, index); err != nil {
+		return err
+	}
+	stat, err := b.root.Lstat(name)
+	if err != nil {
+		return err
+	}
+	if err := b.root.MkdirAll(filepath.Dir(rel), 0700); err != nil {
+		return err
+	}
+	receipt := preparedOutput{Indexed: true, Bytes: index.Size, SourceModified: finished.SourceModified.UnixNano(), TargetModified: stat.ModTime().UnixNano()}
+	if err := savePreparedOutput(b.root, rel, receipt); err != nil {
+		_ = b.root.Remove(name)
+		return err
+	}
+	keep = true
+	b.indexed.Add(1)
+	slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_index_prepared", "bytes", index.Size, "ranges", seen, "index_ms", time.Since(started).Milliseconds())
+	return nil
+}
+
+func (b *sequenceBatch) appendRange(ctx context.Context, source io.ReaderAt, chunk downloaders.RangeChunk, size int64) (sequentialExtent, error) {
+	if chunk.Offset < 0 || chunk.Offset%sequentialAlignment != 0 || chunk.Length <= 0 || chunk.Length > 32<<20 || chunk.Offset > size-chunk.Length {
+		return sequentialExtent{}, downloaders.ErrInvalidOutput
+	}
+	select {
+	case b.queue.verify <- struct{}{}:
+	case <-ctx.Done():
+		return sequentialExtent{}, ctx.Err()
+	}
+	defer func() { <-b.queue.verify }()
+	padded := alignedRange(chunk.Length)
+	buf, free, err := sequentialBuffer(int(padded))
+	if err != nil {
+		return sequentialExtent{}, err
+	}
+	defer free()
+	if _, err := source.ReadAt(buf[:chunk.Length], chunk.Offset); err != nil {
+		return sequentialExtent{}, err
+	}
+	sum := sha256.Sum256(buf[:chunk.Length])
+	if !strings.EqualFold(chunk.SHA256, hex.EncodeToString(sum[:])) {
+		return sequentialExtent{}, downloaders.ErrInvalidOutput
+	}
+	b.queue.appendMu.Lock()
+	if err := ctx.Err(); err != nil {
+		b.queue.appendMu.Unlock()
+		return sequentialExtent{}, err
+	}
+	offset := b.next
+	if offset > b.allocated-padded {
+		b.queue.appendMu.Unlock()
+		return sequentialExtent{}, downloaders.ErrInvalidOutput
+	}
+	b.next += padded
+	extent := sequentialExtent{chunk.Offset, offset, chunk.Length, chunk.SHA256}
+	// Reserve offsets after verification. Enqueue adjacent writes in the same
+	// order while six worker slots issue I/O independently of checksum work.
+	var wg sync.WaitGroup
+	faults := make([]error, (len(buf)-1)/sequentialBlock+1)
+	for start := 0; start < len(buf); start += sequentialBlock {
+		b.queue.writes <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-b.queue.writes }()
+			data := buf[start:min(len(buf), start+sequentialBlock)]
+			n, err := b.direct.WriteAt(data, offset+int64(start))
+			if err == nil && n != len(data) {
+				err = io.ErrShortWrite
+			}
+			faults[start/sequentialBlock] = err
+		})
+	}
+	b.queue.appendMu.Unlock()
+	wg.Wait()
+	err = errors.Join(faults...)
+	if err == nil {
+		b.received.Add(chunk.Length)
+	}
+	return extent, err
+}
+
+func savePreparedOutput(root *os.Root, rel string, receipt preparedOutput) error {
+	return writeStoredJSON(root, preparedReceipt(rel), receipt)
+}

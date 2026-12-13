@@ -20,6 +20,7 @@ import (
 	"sync/atomic"
 	"time"
 
+	"github.com/MoMoJee/fetchlane/internal/downloaders"
 	"github.com/MoMoJee/fetchlane/internal/httpapi"
 )
 
@@ -31,14 +32,16 @@ type rangeManifest struct {
 }
 
 type rangeFile struct {
-	mu       sync.Mutex
-	folder   *os.Root
-	data     *os.File
-	manifest string
-	state    rangeManifest
-	dirty    int
-	flushed  time.Time
-	progress func(int64)
+	mu        sync.Mutex
+	folder    *os.Root
+	data      *os.File
+	manifest  string
+	state     rangeManifest
+	dirty     int
+	flushed   time.Time
+	progress  func(int64)
+	completed []downloaders.RangeChunk
+	notify    chan struct{}
 }
 
 func openRangeFile(ctx context.Context, folder *os.Root, meta file, chunk int64, progress func(int64)) (*rangeFile, error) {
@@ -53,9 +56,10 @@ func openRangeFile(ctx context.Context, folder *os.Root, meta file, chunk int64,
 	state := rangeManifest{ID: id, Path: meta.Path, MD5: meta.MD5, Size: meta.Size, Chunk: chunk, Parts: make(map[int]string)}
 	var saved rangeManifest
 	if raw, err := folder.ReadFile(base + ".json"); err == nil {
-		if json.Unmarshal(raw, &saved) != nil || saved.ID != id || saved.Path != meta.Path || saved.Size != meta.Size || !strings.EqualFold(saved.MD5, meta.MD5) || saved.Chunk != chunk {
+		if json.Unmarshal(raw, &saved) != nil || saved.ID != id || saved.Path != meta.Path || saved.Size != meta.Size || !strings.EqualFold(saved.MD5, meta.MD5) || (saved.Chunk != chunk && !(chunk == 16<<20 && saved.Chunk == rangeBytes || chunk == rangeBytes && saved.Chunk == 16<<20)) {
 			return nil, rangeProblem("baidu_checkpoint_identity", "Baidu file differs from the existing download checkpoint")
 		}
+		state.Chunk = saved.Chunk
 	} else if !errors.Is(err, os.ErrNotExist) {
 		return nil, err
 	}
@@ -116,6 +120,14 @@ func (r *rangeFile) commit(i int, hash string) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.state.Parts[i] = hash
+	if r.notify != nil {
+		span := r.span(i)
+		r.completed = append(r.completed, downloaders.RangeChunk{Offset: span.start, Length: span.length(), SHA256: hash})
+		select {
+		case r.notify <- struct{}{}:
+		default:
+		}
+	}
 	r.state.Last = time.Now().UTC()
 	r.progress(r.span(i).length())
 	r.dirty++
@@ -235,6 +247,36 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 		return report, err
 	}
 	defer f.data.Close()
+	var final chan downloaders.RangeCompletion
+	var staged <-chan error
+	var stageErr error
+	if activity.stageRanges != nil && meta.Size >= 16<<20 {
+		stageCtx, cancelStage := context.WithCancel(ctx)
+		defer cancelStage()
+		final = make(chan downloaders.RangeCompletion, 1)
+		f.notify = make(chan struct{}, 1)
+		for i, digest := range f.state.Parts {
+			span := f.span(i)
+			f.completed = append(f.completed, downloaders.RangeChunk{Offset: span.start, Length: span.length(), SHA256: digest})
+		}
+		done := make(chan error, 1)
+		staged = done
+		stream := downloaders.RangeStream{
+			Output: downloaders.Output{RelativePath: activity.output, Size: meta.Size, ExactSize: true}, Source: f.data, Changes: f.notify, Final: final,
+			Snapshot: func(from int) []downloaders.RangeChunk {
+				f.mu.Lock()
+				defer f.mu.Unlock()
+				return slices.Clone(f.completed[from:])
+			},
+		}
+		go func() { done <- activity.stageRanges(stageCtx, stream) }()
+		defer func() {
+			cancelStage()
+			if staged != nil {
+				<-staged
+			}
+		}()
+	}
 	defer func() {
 		if err != nil && f.dirty > 0 {
 			err = errors.Join(err, f.flushLocked())
@@ -334,6 +376,9 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 	if f.count() <= 4 {
 		sampleCount = f.count()
 	}
+	if p.requests != nil && f.count() > 1 {
+		sampleCount = 2
+	}
 	samples := make([]int, 0, sampleCount)
 	for step := 0; step < sampleCount; step++ {
 		samples = append(samples, step*(f.count()-1)/max(1, sampleCount-1))
@@ -361,16 +406,44 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 		}
 		return nil
 	}
-	if err := discover(); err != nil {
+	requiredRefs := 2
+	if p.requests != nil && f.count() > 2 {
+		requiredRefs = 1
+		activity.setPhase(fileProbing)
+		// One short trusted reference starts the first wave. After expiry,
+		// the normal path can discover additional signed domains by offset.
+		if control.entry == nil {
+			control.entry, _ = p.officialLink(ctx, meta)
+		}
+		if control.entry != nil {
+			span := f.span(f.count() / 2)
+			span.end = min(span.end, span.start+(256<<10)-1)
+			trial, stop := context.WithTimeout(ctx, 10*time.Second)
+			dst := observedWriter{Writer: io.Discard, onWrite: func(n int) { activity.activity.probe.Add(int64(n)) }}
+			digest, signed, err := p.normal(trial, normal, control.entry, meta, span, dst)
+			stop()
+			if err == nil {
+				remember(signed)
+				control.refs = append(control.refs, rangeReference{span, digest})
+			}
+		}
+		if len(control.refs) < requiredRefs || len(control.signed) == 0 {
+			control.entry = nil
+			if err := discover(); err != nil {
+				return report, err
+			}
+		}
+	} else if err := discover(); err != nil {
 		return report, err
 	}
+
 	noProgress := 0
 	for len(f.state.Parts) < f.count() {
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
 		before := len(f.state.Parts)
-		if len(control.signed) == 0 && len(control.refs) >= 2 && noProgress < 2 {
+		if len(control.signed) == 0 && len(control.refs) >= requiredRefs && noProgress < 2 {
 			// After a restart or expiry, renew through normal requests on distinct pending offsets.
 			for i := 0; i < f.count() && len(f.state.Parts)-before < min(sampleCount, 4); i++ {
 				candidate := (i + f.count()/2) % f.count()
@@ -388,7 +461,7 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 			}
 		}
 		failed := int64(0)
-		if len(control.signed) > 0 && len(control.refs) == 2 && noProgress < 2 {
+		if len(control.signed) > 0 && len(control.refs) >= requiredRefs && noProgress < 2 {
 			ranked = slices.DeleteFunc(ranked, func(node cdnNode) bool { return time.Now().After(node.expires) })
 			if len(ranked) == 0 {
 				normal.close()
@@ -407,6 +480,9 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 				if previousLanes == 0 {
 					// Ranking already checked file-specific reference bytes on each node.
 					waveLanes = initialCDNLanes(meta.Size, len(ranked))
+					if p.requests != nil {
+						waveLanes = p.requests.limit
+					}
 				}
 				lanes := min(waveLanes, activity.lanes(pending), pending)
 				waveStarted := time.Now()
@@ -463,6 +539,18 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 	if err := verifyRangeFile(ctx, f.data, meta); err != nil {
 		return report, err
 	}
+	if staged != nil {
+		info, err := f.data.Stat()
+		if err != nil {
+			return report, err
+		}
+		final <- downloaders.RangeCompletion{SourceModified: info.ModTime()}
+		stageErr = <-staged
+		staged = nil
+		if stageErr != nil && errors.Is(stageErr, downloaders.ErrInvalidOutput) {
+			return report, stageErr
+		}
+	}
 	if err := f.data.Close(); err != nil {
 		return report, err
 	}
@@ -503,10 +591,11 @@ func (p *parallelEngine) runCDNWithLanes(ctx context.Context, f *rangeFile, meta
 	// Each group owns its transport and draws intervals from the same queue.
 	// Faster connections exhaust more work without changing the file layout.
 	lanes := min(budget, len(todo))
-	if len(todo) > lanes*3 {
+	if p.requests == nil && len(todo) > lanes*3 {
 		todo = todo[:lanes*3]
 	}
 	plan := allocateCDNLanes(lanes, nodes, history)
+	task, _ := ctx.Value(requestTaskKey{}).(string)
 	var reportMu sync.Mutex
 	for i, node := range nodes {
 		workers := plan[i]
@@ -516,10 +605,18 @@ func (p *parallelEngine) runCDNWithLanes(ctx context.Context, f *rangeFile, meta
 		pool := p.pool(priority, workers, node.url.Hostname(), node.ip)
 		pool.expireDialsAt(node.expires)
 		defer pool.close()
-		for range workers {
+		for worker := range workers {
 			wg.Go(func() {
 				consecutive := 0
 				for run.Err() == nil && time.Now().Before(minTime(refresh, node.expires)) {
+					if p.requests != nil && task != "" && worker > 0 {
+						wait, done := context.WithDeadline(run, minTime(refresh, node.expires))
+						err := p.requests.waitWorker(wait, task, worker, workers)
+						done()
+						if err != nil {
+							return
+						}
+					}
 					index := int(next.Add(1) - 1)
 					if index >= len(todo) {
 						return
@@ -538,10 +635,63 @@ func (p *parallelEngine) runCDNWithLanes(ctx context.Context, f *rangeFile, meta
 					// admits a connection. A queued Dial is not a stalled CDN.
 					reset := func() { idle.Reset(p.rangeIdle) }
 					trial = httptrace.WithClientTrace(trial, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { reset() }})
-					dst := activity.observe(io.NewOffsetWriter(f.data, span.start), f.initial, reset, retry)
+					var received atomic.Int64
+					writer := io.NewOffsetWriter(f.data, span.start)
+					// Count successfully written bytes only, and acquire a fresh
+					// request permit if the tail moves to another CDN node.
+					dst := activity.observe(countingRangeWriter{writer, &received}, f.initial, reset, retry)
+					var stalled atomic.Bool
+					var watchOnce sync.Once
+					var watchDone chan struct{}
+					if p.requests != nil && len(nodes) > 1 && !retry {
+						watchDone = make(chan struct{})
+						trial = httptrace.WithClientTrace(trial, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+							watchOnce.Do(func() {
+								go func() {
+									defer close(watchDone)
+									tick := time.NewTicker(time.Second)
+									defer tick.Stop()
+									started := time.Now()
+									var previous int64
+									for {
+										select {
+										case <-trial.Done():
+											return
+										case <-tick.C:
+											written := received.Load()
+											if time.Since(started) >= 4*time.Second && next.Load() >= int64(len(todo)) && written-previous < 1<<20 && span.length()-written > 2<<20 {
+												stalled.Store(true)
+												stop()
+												return
+											}
+											previous = written
+										}
+									}
+								}()
+							})
+						}})
+					}
 					hash, redirect, err := p.readRange(trial, pool, node.url, span, f.state.Size, dst)
 					idle.Stop()
 					stop()
+					// If GotConn was never called, no watcher owns the channel.
+					if watchDone != nil {
+						watchOnce.Do(func() { close(watchDone) })
+						<-watchDone
+					}
+					saved := received.Load()
+					if err != nil && stalled.Load() && run.Err() == nil && saved > 0 && saved < span.length() {
+						for _, alternate := range nodes {
+							if nodeKey(alternate) == nodeKey(node) || time.Until(alternate.expires) < time.Second {
+								continue
+							}
+							hash, redirect, err = p.finishRangeTail(run, f, span, saved, alternate, priority, activity)
+							if err == nil && redirect == nil {
+								activity.activity.resumed.Add(saved)
+							}
+							break
+						}
+					}
 					reportMu.Lock()
 					key := nodeKey(node)
 					measure := history[key]
@@ -578,7 +728,7 @@ func (p *parallelEngine) runCDNWithLanes(ctx context.Context, f *rangeFile, meta
 						cancel(err)
 						return
 					}
-					if p.budget.higherWaiting(priority) {
+					if p.requests == nil && p.budget.higherWaiting(priority) {
 						pool.close()
 						return
 					}
@@ -588,6 +738,35 @@ func (p *parallelEngine) runCDNWithLanes(ctx context.Context, f *rangeFile, meta
 	}
 	wg.Wait()
 	return failures.Load(), context.Cause(run)
+}
+
+type countingRangeWriter struct {
+	dst   io.Writer
+	bytes *atomic.Int64
+}
+
+func (w countingRangeWriter) Write(data []byte) (int, error) {
+	n, err := w.dst.Write(data)
+	w.bytes.Add(int64(n))
+	return n, err
+}
+
+func (p *parallelEngine) finishRangeTail(ctx context.Context, f *rangeFile, span byteRange, saved int64, alt cdnNode, priority int, activity *fileTransfer) (string, *url.URL, error) {
+	tail := byteRange{span.start + saved, span.end}
+	pool := p.pool(priority, 1, alt.url.Hostname(), alt.ip)
+	defer pool.close()
+	pool.expireDialsAt(alt.expires)
+	trial, cancel := context.WithDeadline(ctx, minTime(alt.expires, time.Now().Add(30*time.Second)))
+	defer cancel()
+	_, redirect, err := p.readRange(trial, pool, alt.url, tail, f.state.Size, activity.observe(io.NewOffsetWriter(f.data, tail.start), f.initial, nil, true))
+	if err != nil || redirect != nil {
+		return "", redirect, err
+	}
+	h := sha256.New()
+	if n, err := io.Copy(h, io.NewSectionReader(f.data, span.start, span.length())); err != nil || n != span.length() {
+		return "", nil, errors.Join(err, io.ErrUnexpectedEOF)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil, nil
 }
 
 func isWriteFailure(err error) bool { var pathError *os.PathError; return errors.As(err, &pathError) }
@@ -625,18 +804,17 @@ func verifyRangeFile(ctx context.Context, data *os.File, meta file) error {
 	if info.Size() != meta.Size {
 		return rangeProblem("baidu_integrity", "Baidu download size did not match")
 	}
-	md5Bytes, err := hex.DecodeString(meta.MD5)
-	if err != nil || len(md5Bytes) != md5.Size {
+	if !isMD5(meta.MD5) {
 		return ctx.Err()
 	}
-	hash := md5.New()
-	reader := io.NewSectionReader(data, 0, meta.Size)
+	md5Hash := md5.New()
 	buf := make([]byte, 1<<20)
+	reader := io.NewSectionReader(data, 0, meta.Size)
 	for ctx.Err() == nil {
 		n, err := reader.Read(buf)
-		_, _ = hash.Write(buf[:n])
+		_, _ = md5Hash.Write(buf[:n])
 		if errors.Is(err, io.EOF) {
-			if !strings.EqualFold(hex.EncodeToString(hash.Sum(nil)), meta.MD5) {
+			if !strings.EqualFold(hex.EncodeToString(md5Hash.Sum(nil)), meta.MD5) {
 				return rangeProblem("baidu_integrity", "Baidu download MD5 did not match")
 			}
 			return nil
