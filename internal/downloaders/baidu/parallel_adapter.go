@@ -143,9 +143,11 @@ func (a *CLIAdapter) CleanupAttempt(ctx context.Context, id string) error {
 	}
 	defer folder.Close()
 	m, err := loadCLIManifest(folder)
-	if err != nil || !m.TransferDone || m.SelfShareRefusal != nil {
+	if err != nil || (!m.TransferDone && m.SelfShareRefusal == nil) {
 		return err
 	}
+	// bdpan may create the isolated inbox before rejecting a self-transfer.
+	// The removal target is always derived from the attempt, never the original.
 	_, err = a.execute(ctx, 45*time.Second, nil, "rm", "--force", path.Join(cliInbox, id))
 	var native *httpapi.Problem
 	if errors.As(err, &native) && nativeNumber(native.Errno) == "-9" {

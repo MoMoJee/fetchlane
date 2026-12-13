@@ -38,11 +38,11 @@ func newSelfShareTestAdapter(t *testing.T, server *httptest.Server) *CLIAdapter 
 }
 
 func selfShareTransferError(code string) error {
-	_, err := parseCLI([]byte(`{"code":1,"http_status":403,"error":"prohibit transfer self share link","errno":`+code+`}`), "", nil, errors.New("CLI failed"))
+	_, err := parseCLI([]byte(`{"code":1,"http_status":403,"error":"baidupan: API error errno=`+code+`: prohibit transfer self share link"}`), "", nil, nil)
 	return err
 }
 
-func TestVerifiedSelfShareUsesOfficialRangeWithoutRemoteCleanup(t *testing.T) {
+func TestVerifiedSelfShareCleansOnlyAttemptInbox(t *testing.T) {
 	data := bytes.Repeat([]byte("verified original\n"), 200)
 	checksum := fmt.Sprintf("%x", md5.Sum(data))
 	parent := selfShareTestRoot + "/manual-folder"
@@ -76,7 +76,7 @@ func TestVerifiedSelfShareUsesOfficialRangeWithoutRemoteCleanup(t *testing.T) {
 	a.official.budget = &connectionBudget{limit: 4}
 	a.official.chunkSize = 1024
 	a.official.pool = testPool(t, srv, a.official.budget)
-	transfers, shareListings, ownerListings := 0, 0, 0
+	transfers, shareListings, ownerListings, removals := 0, 0, 0, 0
 	url := "https://pan.baidu.com/s/fixture-share"
 	a.execute = func(_ context.Context, _ time.Duration, sensitive []string, args ...string) (json.RawMessage, error) {
 		switch {
@@ -92,6 +92,12 @@ func TestVerifiedSelfShareUsesOfficialRangeWithoutRemoteCleanup(t *testing.T) {
 		case args[0] == "transfer":
 			transfers++
 			return nil, selfShareTransferError(`13045`)
+		case args[0] == "rm":
+			removals++
+			if len(args) != 3 || args[2] != cliInbox+"/"+selfShareAttempt {
+				t.Fatalf("cleanup escaped attempt inbox: %v", args)
+			}
+			return json.RawMessage(`{}`), nil
 		case args[0] == "ls" && args[1] == parent:
 			ownerListings++
 			return json.RawMessage(fmt.Sprintf(`[{"fs_id":%s,"fsid":%q,"server_filename":"iso.bin","path":%q,"size":%d,"md5":%q,"isdir":false}]`, selfShareTestID, selfShareTestID, cloud, len(data), checksum)), nil
@@ -116,8 +122,8 @@ func TestVerifiedSelfShareUsesOfficialRangeWithoutRemoteCleanup(t *testing.T) {
 	if got, err := os.ReadFile(output); err != nil || !bytes.Equal(got, data) || bodyRequests.Load() < 2 {
 		t.Fatalf("Range output differs, requests=%d, error=%v", bodyRequests.Load(), err)
 	}
-	if err := a.CleanupAttempt(ctx, selfShareAttempt); err != nil {
-		t.Fatal(err)
+	if err := a.CleanupAttempt(ctx, selfShareAttempt); err != nil || removals != 1 {
+		t.Fatalf("expected isolated inbox cleanup, got %d: %v", removals, err)
 	}
 	folder, err := os.OpenRoot(filepath.Dir(output))
 	if err != nil {
@@ -219,6 +225,11 @@ func TestSelfShareKeepsOriginalRefusalWithoutCompleteProof(t *testing.T) {
 				case args[0] == "transfer":
 					transfer++
 					return nil, selfShareTransferError(tt.code)
+				case args[0] == "rm" && tt.code == "13045":
+					if args[2] != cliInbox+"/"+selfShareAttempt {
+						t.Fatalf("cleanup escaped attempt inbox: %v", args)
+					}
+					return json.RawMessage(`{}`), nil
 				case args[0] == "ls":
 					owner++
 					return json.RawMessage(tt.owner), nil
@@ -235,7 +246,7 @@ func TestSelfShareKeepsOriginalRefusalWithoutCompleteProof(t *testing.T) {
 			for range 2 {
 				err := a.downloadShare(ctx, at, &cliJob{})
 				var p *httpapi.Problem
-				if !errors.As(err, &p) || nativeNumber(p.Code) != tt.code || nativeNumber(p.Errno) != tt.code || p.HTTPStatus != 403 || p.RawMessage != "prohibit transfer self share link" {
+				if !errors.As(err, &p) || nativeNumber(p.Code) != tt.code || nativeNumber(p.Errno) != tt.code || p.HTTPStatus != 403 || p.RawMessage != "baidupan: API error errno="+tt.code+": prohibit transfer self share link" {
 					t.Fatalf("refusal changed: %+v", p)
 				}
 			}
