@@ -1,5 +1,6 @@
 import { AdminOverview } from './AdminOverview';
 import { DownloaderAccount } from './DownloaderAccount';
+import { DownloaderSessionHealth, SurgeDownloaderHealth } from './DownloaderHealth';
 import { SubmissionDetails, TaskLog, taskState } from './Logs';
 import { Retrieve } from './Retrieve';
 import { Gauge, OverviewCharts } from './Charts';
@@ -58,6 +59,12 @@ const waitingNames: Record<string, string> = {
   no_eligible_downloader: '暂无可用下载器',
   user_disabled: '账号已停用',
   downloader_unavailable: '下载器未就绪',
+  surge_switch_in_progress: 'Surge 正在切换节点',
+  surge_restore_pending: 'Surge 正在等待验证恢复结果',
+  surge_fault_stopping: '正在停止并核对旧 Surge 作业',
+  surge_login_required: 'Surge 正在等待管理员处理登录',
+  surge_all_candidates_failed: 'Surge 的配置候选均不可用',
+  surge_proxy_unavailable: 'Surge 代理未就绪',
   race_primary_failed: '等待另一条下载路径',
   failover_stopping: '正在切换下载器',
   failover_no_eligible_downloader: '没有其他可用下载器',
@@ -1490,7 +1497,8 @@ function Admin({ session }: { session: Session }) {
                   {item.failed}
                 </p>
                 {item.available && <Gauge label="运行任务 / 槽位" value={item.running} max={item.slots} />}
-                <DownloaderAccount id={item.id} session={session} />
+                {item.id === 'surge' ? <SurgeDownloaderHealth session={session} /> : <DownloaderAccount id={item.id} session={session} />}
+                {(item.id === 'baidu' || item.id === 'xunlei') && <DownloaderSessionHealth id={item.id} />}
                 {item.telemetry && <DashboardFields fields={item.telemetry} />}
                 {item.available && item.configured_slots > 0 && (
                   <SlotForm

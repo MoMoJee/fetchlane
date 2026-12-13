@@ -1,3 +1,9 @@
-# 登记下载器会话健康与 ViewTurbo 节点管理
+# 下载器会话健康与 ViewTurbo 节点管理
 
 明确 Surge 管理页的登录状态、当前节点、代理健康、节点清单和切换验收，登记百度网盘与迅雷认证检查、故障恢复、低速试切候补及运维告警联调。[实施计划](../plan/2026-12-14-01-downloader-session-node-health.md)
+
+## 候选交付
+
+- Surge 管理页展示实际节点、地区、候选健康、代理状态与登录状态。节点操作在派发排空后才可授权，按操作 ID 去重，重启后从 SQLite 对账。故障停止沿用现有取消与清理流程，恢复派发时保留任务 ID。
+- 新增百度 CLI、开放平台与迅雷的会话巡检，按实际下载路径门控明确失效。受限采集入口使用独立 Bearer 凭据。 [健康采集契约](../operations/downloader-health.md)
+- 通过 Windows Go 和浏览器回归、Linux race，以及固定 ViewTurbo CLI 的空卷只读联调。真实手动切换、故障换节点和会话失效复验依赖上游开放能力。 [验证与待办](../plan/2026-12-14-01-downloader-session-node-health.md#实施记录)

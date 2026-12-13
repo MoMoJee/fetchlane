@@ -17,4 +17,4 @@
 | 2026-12-13 | [登记百度根目录预检有限退避](2026-12-13-08-baidu-root-preflight-retry.md) |
 | 2026-12-13 | [登记百度速率、进度与多文件调度](2026-12-13-09-baidu-progress-multi-file.md) |
 | 2026-12-13 | [管理员切换 ViewTurbo 节点](2026-12-13-10-viewturbo-node-management.md) |
-| 2026-12-14 | [登记下载器会话健康与 ViewTurbo 节点管理](2026-12-14-01-downloader-session-node-health.md) |
+| 2026-12-14 | [下载器会话健康与 ViewTurbo 节点管理候选](2026-12-14-01-downloader-session-node-health.md) |

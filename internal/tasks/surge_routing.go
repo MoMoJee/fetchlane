@@ -204,21 +204,22 @@ type deliveryEvidence struct {
 
 func (s Service) routingEvidence(ctx context.Context, tx *sql.Tx, source downloaders.Source, cohort selectionCohort, backend string, now time.Time) (deliveryEvidence, error) {
 	var data deliveryEvidence
-	stats, err := cohort.stats(ctx, tx, backend, now)
+	node := s.surgeNodeID(backend)
+	stats, err := cohort.stats(ctx, tx, backend, node, now)
 	if err != nil {
 		return data, err
 	}
 	data.failures = stats.failures
 	const evidence = `SELECT COALESCE(avg(1.0*result_bytes/max(1,updated_at-started_at)),0) FROM (
-		SELECT result_bytes,started_at,updated_at FROM tasks WHERE backend=? AND source_host=? AND state='ready' AND result_bytes>0
+		SELECT result_bytes,started_at,updated_at FROM tasks WHERE backend=? AND surge_node_id=? AND source_host=? AND state='ready' AND result_bytes>0
 		AND updated_at>=? AND started_at IS NOT NULL AND (?<=0 OR (result_bytes>=?)=(?>=?))
 		AND json_extract(CAST(source_json AS TEXT),'$.kind')='url' AND lower(substr(json_extract(CAST(source_json AS TEXT),'$.url'),1,5)) IN ('http:','https')
 		ORDER BY updated_at DESC LIMIT 12)`
-	if err := tx.QueryRowContext(ctx, evidence, backend, cohort.host, now.Add(-7*24*time.Hour).Unix(), cohort.bytes, largeTransferBytes, cohort.bytes, largeTransferBytes).Scan(&data.rate); err != nil {
+	if err := tx.QueryRowContext(ctx, evidence, backend, node, cohort.host, now.Add(-7*24*time.Hour).Unix(), cohort.bytes, largeTransferBytes, cohort.bytes, largeTransferBytes).Scan(&data.rate); err != nil {
 		return data, err
 	}
 	var alternateFailures int
-	if err := tx.QueryRowContext(ctx, `SELECT min(2,count(*)) FROM task_races r JOIN tasks t ON t.id=r.task_id WHERE r.backend=? AND t.source_host=? AND r.started_at>=? AND r.phase='failed' AND r.submit_started=1`, backend, cohort.host, now.Add(-24*time.Hour).Unix()).Scan(&alternateFailures); err != nil {
+	if err := tx.QueryRowContext(ctx, `SELECT min(2,count(*)) FROM task_races r JOIN tasks t ON t.id=r.task_id WHERE r.backend=? AND r.surge_node_id=? AND t.source_host=? AND r.started_at>=? AND r.phase='failed' AND r.submit_started=1`, backend, node, cohort.host, now.Add(-24*time.Hour).Unix()).Scan(&alternateFailures); err != nil {
 		return data, err
 	}
 	data.failures = min(2, data.failures+alternateFailures)
@@ -226,10 +227,10 @@ func (s Service) routingEvidence(ctx context.Context, tx *sql.Tx, source downloa
 	// than a host average. Signed and otherwise unclassified URLs do not qualify.
 	if s.SurgeRouting.replayable(source) {
 		const query = `SELECT 1.0*result_bytes/max(1,updated_at-started_at) FROM tasks
-			WHERE backend=? AND source_host=? AND state='ready' AND result_bytes>0 AND started_at IS NOT NULL
+			WHERE backend=? AND surge_node_id=? AND source_host=? AND state='ready' AND result_bytes>0 AND started_at IS NOT NULL
 			AND updated_at>=? AND json_extract(CAST(source_json AS TEXT),'$.url')=?
 			AND (?<=0 OR result_bytes=?) ORDER BY updated_at DESC LIMIT 1`
-		err = tx.QueryRowContext(ctx, query, backend, cohort.host, now.Add(-48*time.Hour).Unix(), source.URL, cohort.bytes, cohort.bytes).Scan(&data.rate)
+		err = tx.QueryRowContext(ctx, query, backend, node, cohort.host, now.Add(-48*time.Hour).Unix(), source.URL, cohort.bytes, cohort.bytes).Scan(&data.rate)
 		if err == nil {
 			data.resource = true
 		} else if err != sql.ErrNoRows {
@@ -237,9 +238,9 @@ func (s Service) routingEvidence(ctx context.Context, tx *sql.Tx, source downloa
 		}
 	}
 	const firstByte = `SELECT COALESCE(avg(first_byte_at-started_at),0) FROM (
-		SELECT first_byte_at,started_at FROM tasks WHERE backend=? AND source_host=? AND first_byte_at IS NOT NULL
+		SELECT first_byte_at,started_at FROM tasks WHERE backend=? AND surge_node_id=? AND source_host=? AND first_byte_at IS NOT NULL
 		AND updated_at>=? ORDER BY updated_at DESC LIMIT 12)`
-	err = tx.QueryRowContext(ctx, firstByte, backend, cohort.host, now.Add(-7*24*time.Hour).Unix()).Scan(&data.firstSec)
+	err = tx.QueryRowContext(ctx, firstByte, backend, node, cohort.host, now.Add(-7*24*time.Hour).Unix()).Scan(&data.firstSec)
 	return data, err
 }
 

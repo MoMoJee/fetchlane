@@ -89,6 +89,8 @@ func TestNativeAccountWatchAndReconnect(t *testing.T) {
 	read(downloaders.AccountAuthorizationRequired, "")
 	setUser(`null`)
 	read(downloaders.AccountAuthorizationRequired, "")
+	setUser(`{"name":"Partial response"}`)
+	read(downloaders.AccountUnverified, "")
 	setUser("")
 	read(downloaders.AccountUnverified, "")
 }

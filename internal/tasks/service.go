@@ -36,6 +36,7 @@ type Engine struct {
 	Adapter                       downloaders.Adapter
 	Account                       downloaders.AccountProvider
 	Ready                         func() bool
+	SourceReady                   func(downloaders.Source) bool
 	AcceptSource                  func(downloaders.Source) bool
 }
 type Service struct {
@@ -43,6 +44,7 @@ type Service struct {
 	Identity                                         identity.Service
 	Engines                                          []Engine
 	SurgeRouting                                     *SurgeRouting
+	DownloaderHealth                                 *DownloaderHealth
 	MaxRunning, UserMaxRunning                       int
 	SSD, RAID, Persistent                            string
 	QuotaBytes, SSDBytes, RAIDBytes, PersistentBytes int64
@@ -144,6 +146,10 @@ func (e Engine) supports(source downloaders.Source, selected string) bool {
 }
 
 func (e Engine) ready() bool { return e.Ready == nil || e.Ready() }
+
+func (e Engine) readyFor(source downloaders.Source) bool {
+	return e.ready() && (e.SourceReady == nil || e.SourceReady(source))
+}
 
 type policyReader interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
@@ -381,7 +387,7 @@ func (s Service) cancel(ctx context.Context, owner, id string) (Task, error) {
 	if _, err := tx.ExecContext(ctx, `UPDATE task_failovers SET state='aborted' WHERE task_id=? AND state='stopping' AND EXISTS(SELECT 1 FROM tasks WHERE id=? AND owner_id=? AND reason='failover_stopping')`, id, id, owner); err != nil {
 		return Task{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'cancel_requested' END,reason=CASE WHEN reason IN ('failover_stopping','race_primary_failed','race_resume_dispatch') THEN '' ELSE reason END,revision=revision+1,updated_at=? WHERE id=? AND owner_id=? AND (state IN ('queued','dispatching','running','reconciling','finalizing') OR (state='cancel_requested' AND reason='failover_stopping'))`, time.Now().Unix(), id, owner); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'cancel_requested' END,reason=CASE WHEN reason IN ('failover_stopping','surge_fault_stopping','race_primary_failed','race_resume_dispatch') THEN '' ELSE reason END,revision=revision+1,updated_at=? WHERE id=? AND owner_id=? AND (state IN ('queued','dispatching','running','reconciling','finalizing') OR (state='cancel_requested' AND reason IN ('failover_stopping','surge_fault_stopping')))`, time.Now().Unix(), id, owner); err != nil {
 		return Task{}, err
 	}
 	if err := tx.Commit(); err != nil {

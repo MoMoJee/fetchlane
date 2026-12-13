@@ -426,6 +426,54 @@ export interface paths {
         patch: operations["adminUserStatus"];
         trace?: never;
     };
+    "/api/v1/ops/downloader-health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["downloaderHealthForOps"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/downloaders/{id}/health": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get: operations["adminDownloaderHealth"];
+        put?: never;
+        post?: never;
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
+    "/api/v1/admin/downloaders/surge/node-switch": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        post: operations["adminSurgeNodeSwitch"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/admin/downloaders/{id}/account": {
         parameters: {
             query?: never;
@@ -737,6 +785,78 @@ export interface components {
         };
         /** @enum {string} */
         DownloaderAccountAction: "reconnect" | "refresh_authorization";
+        SessionHealth: {
+            /** @enum {string} */
+            state: "valid" | "reauth_required" | "unknown" | "not_applicable";
+            reason: string;
+            /** Format: date-time */
+            sampled_at: string | null;
+        };
+        BaiduSessionHealth: {
+            cli: components["schemas"]["SessionHealth"];
+            open_platform: components["schemas"]["SessionHealth"];
+        };
+        XunleiSessionHealth: {
+            session: components["schemas"]["SessionHealth"];
+        };
+        SurgeHealthSummary: {
+            /** @enum {string} */
+            pool: "healthy" | "degraded" | "all_failed" | "switching" | "reauth_required" | "waiting_for_login" | "unknown" | "not_applicable";
+            /** @enum {string} */
+            session: "valid" | "reauth_required" | "waiting_for_login" | "unknown" | "not_applicable";
+            /** @enum {string} */
+            proxy: "available" | "unavailable" | "unknown" | "not_applicable";
+            configured_candidates: number | null;
+            /** Format: date-time */
+            sampled_at: string | null;
+            reason: string;
+        };
+        DownloaderHealth: {
+            /** @enum {integer} */
+            schema_version: 1;
+            surge: components["schemas"]["SurgeHealthSummary"];
+            baidu: components["schemas"]["BaiduSessionHealth"];
+            xunlei: components["schemas"]["XunleiSessionHealth"];
+        };
+        SurgeNodeHealth: {
+            id: string;
+            displayName: string;
+            region: string;
+            candidate: boolean;
+            active: boolean;
+            /** @enum {string} */
+            health: "healthy" | "unhealthy" | "unknown";
+            /** Format: date-time */
+            checkedAt: string | null;
+            reason: string;
+            evidence: string;
+        };
+        SurgeNodeOperation: {
+            id: string;
+            /** @enum {string} */
+            mode: "manual" | "failover";
+            target_node_id: string;
+            previous_node_id: string;
+            actual_node_id: string;
+            /** @enum {string} */
+            state: "draining" | "authorized" | "succeeded" | "restored" | "failed";
+            reason: string;
+            /** @description Unix seconds */
+            created_at: number;
+            /** @description Unix seconds */
+            finished_at: number | null;
+        };
+        SurgeAdminHealth: {
+            summary: components["schemas"]["SurgeHealthSummary"];
+            current_node_id: string;
+            current_node: string;
+            /** Format: date-time */
+            session_checked_at: string | null;
+            nodes: components["schemas"]["SurgeNodeHealth"][];
+            can_switch: boolean;
+            dispatch_paused: boolean;
+            operation?: components["schemas"]["SurgeNodeOperation"];
+        };
         DownloaderAccount: {
             /** @enum {string} */
             status: "authorized" | "authorization_required" | "expired" | "unverified" | "unavailable" | "not_configured" | "not_applicable";
@@ -1869,6 +1989,91 @@ export interface operations {
         responses: {
             /** @description User status saved */
             204: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    downloaderHealthForOps: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cached, restricted downloader health snapshot */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["DownloaderHealth"];
+                };
+            };
+            /** @description Dedicated health credential missing or invalid */
+            401: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content?: never;
+            };
+        };
+    };
+    adminDownloaderHealth: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: "baidu" | "xunlei" | "surge";
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Cached downloader health for an administrator */
+            200: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["BaiduSessionHealth"] | components["schemas"]["XunleiSessionHealth"] | components["schemas"]["SurgeAdminHealth"];
+                };
+            };
+        };
+    };
+    adminSurgeNodeSwitch: {
+        parameters: {
+            query?: never;
+            header: {
+                "X-CSRF-Token": string;
+            };
+            path?: never;
+            cookie?: never;
+        };
+        requestBody: {
+            content: {
+                "application/json": {
+                    id: string;
+                    node_id: string;
+                };
+            };
+        };
+        responses: {
+            /** @description Accepted or previously recorded operation */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["SurgeNodeOperation"];
+                };
+            };
+            /** @description Another operation is active, the ID conflicts, or switching is unavailable */
+            409: {
                 headers: {
                     [name: string]: unknown;
                 };

@@ -195,6 +195,10 @@ dist/fetchlane-linux-amd64 version
 - 从管理员审计或 SQLite 只读副本取同一任务的 `baidu_submitted` 和 `baidu_published`。两条记录的 `detail.at_ms` 为 Unix 毫秒。差值为端到端耗时。`baidu_published` 包含交付阶段 `publish_ms` 和成品字节数。用成品字节数除以端到端秒数及 `10^6` 得到端到端 MB/s，正文速率同理。
 - 从宿主同一时间窗采集实际数据 TCP 流，包括空闲池、TLS 建连和异常重试。任务日志保留百度原始码、`hitcode`、`upstream_request_id` 和 HTTP 状态。签名地址和授权凭据由适配器持有。
 
+### 下载器会话健康
+
+[下载器健康采集契约](downloader-health.md)定义 `server.downloader_health_token_env`、ViewTurbo 管理接线和只读状态样例。迁移 `0018` 登记节点操作并按实际节点隔离 Surge 的历史性能证据。
+
 ### 自分享目录授权候选
 
 `downloaders.baidu.self_share_root` 缺省关闭，启用值为现有 FetchLane 应用目录，需配置正式 CLI、现有 OAuth 和 `parallel_download`，`app_root` 须覆盖该目录。建议使用已有授权下最窄的 FetchLane 应用目录。普通用户无法直接提交原件路径或 ID。验收与回退见[自分享计划](../plan/2026-12-13-07-baidu-self-share.md#候选交接)。

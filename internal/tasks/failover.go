@@ -36,7 +36,7 @@ func (s Service) startFailover(ctx context.Context, tx *sql.Tx, w work, job, cau
 		return false, err
 	}
 	for _, engine := range s.Engines {
-		if engine.ID == w.backend || !engine.ready() || !allowedEngine(allowed, engine.ID) || !engine.supports(source, "") {
+		if engine.ID == w.backend || !engine.readyFor(source) || !allowedEngine(allowed, engine.ID) || !engine.supports(source, "") {
 			continue
 		}
 		if (isTorrent(source) && engine.ID == "xunlei" && w.torrentMagnet == "") || (w.volume == raidVolume && engine.RAIDAdapter == nil) {
@@ -55,7 +55,7 @@ func (s Service) startFailover(ctx context.Context, tx *sql.Tx, w work, job, cau
 		if err != nil || n != 1 {
 			return false, err
 		}
-		_, err = tx.ExecContext(ctx, `INSERT INTO task_failovers(task_id,previous_attempt_id,previous_backend,previous_selection_reason,protocol,source_host,cause,error_json,state,created_at) SELECT id,attempt_id,backend,selection_reason,?,?,?,?,'stopping',? FROM tasks WHERE id=?`, cohort.protocol, cohort.host, cause, diagnostic, now, w.id)
+		_, err = tx.ExecContext(ctx, `INSERT INTO task_failovers(task_id,previous_attempt_id,previous_backend,previous_surge_node_id,previous_selection_reason,protocol,source_host,cause,error_json,state,created_at) SELECT id,attempt_id,backend,surge_node_id,selection_reason,?,?,?,?,'stopping',? FROM tasks WHERE id=?`, cohort.protocol, cohort.host, cause, diagnostic, now, w.id)
 		return err == nil, err
 	}
 	return false, nil
@@ -71,8 +71,10 @@ func (s Service) finishStoppedAttempt(ctx context.Context, w work, nativeDiagnos
 	if err := s.checkAttemptStorage(w.volume); err != nil {
 		return s.recordDiagnostic(ctx, w, err)
 	}
-	if err := s.cleanupProviderAttempt(ctx, w.backend, w.attempt, w.volume); err != nil {
-		return s.recordDiagnostic(ctx, w, err)
+	if w.reason != surgeStopReason || w.submitStarted || w.job != "" {
+		if err := s.cleanupProviderAttempt(ctx, w.backend, w.attempt, w.volume); err != nil {
+			return s.recordDiagnostic(ctx, w, err)
+		}
 	}
 	if err := s.cleanAttempt(w.backend, w.attempt, w.volume, w.mapping); err != nil {
 		return s.recordDiagnostic(ctx, w, err)
@@ -116,6 +118,15 @@ func (s Service) finishStoppedAttempt(ctx context.Context, w work, nativeDiagnos
 		}
 		return tx.Commit()
 	}
+	if reason == surgeStopReason {
+		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,state='queued',backend='',job_id='',reserved_bytes=0,cancel_ack=0,submit_started=0,progress=0,progress_at=NULL,first_byte_at=NULL,progress_high=0,received_high=0,received_bytes=NULL,byte_total=NULL,speed_bps=NULL,speed_source='',sample_at=NULL,native_state='',started_at=NULL,finished_at=NULL,staging_volume='ssd',staging_map='',reason='surge_proxy_unavailable',selection_reason='',error_json=NULL,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=?`, httpapi.RequestID(), now, w.id, w.attempt); err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `INSERT INTO audit_events(action,subject_id,created_at,detail_json) VALUES('surge_attempt_requeued',?,?,json_object('previous_attempt_id',?))`, w.id, now, w.attempt); err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
 	state := "cancelled"
 	if budgetStop(reason) || reason == "invalid_output" {
 		state = "failed"
@@ -134,7 +145,7 @@ func (s Service) keepCompletedAttempt(ctx context.Context, w work) error {
 	}
 	defer tx.Rollback()
 	now := time.Now().Unix()
-	result, err := tx.ExecContext(ctx, `UPDATE tasks SET state='finalizing',reason='',error_json=NULL,finished_at=COALESCE(finished_at,?),revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND state='cancel_requested' AND reason='failover_stopping'`, now, now, w.id, w.attempt)
+	result, err := tx.ExecContext(ctx, `UPDATE tasks SET state='finalizing',reason='',error_json=NULL,finished_at=COALESCE(finished_at,?),revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND state='cancel_requested' AND reason IN ('failover_stopping','surge_fault_stopping')`, now, now, w.id, w.attempt)
 	if err != nil {
 		return err
 	}

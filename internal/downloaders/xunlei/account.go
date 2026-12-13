@@ -44,7 +44,10 @@ func (a Adapter) AccountStatus(ctx context.Context) (downloaders.AccountInfo, er
 		return downloaders.AccountInfo{}, err
 	}
 	id := nativeScalar(user.ID)
-	if id == "" || id == "0" {
+	if id == "" {
+		return downloaders.AccountInfo{State: downloaders.AccountUnverified}, nil
+	}
+	if id == "0" {
 		return downloaders.AccountInfo{State: downloaders.AccountAuthorizationRequired}, nil
 	}
 	identity := user.Name

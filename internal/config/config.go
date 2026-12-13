@@ -18,9 +18,10 @@ import (
 
 type Settings struct {
 	Server struct {
-		Listen         string   `json:"listen"`
-		Origin         string   `json:"origin"`
-		TrustedProxies []string `json:"trusted_proxies"`
+		DownloaderHealthTokenEnv string   `json:"downloader_health_token_env"`
+		Listen                   string   `json:"listen"`
+		Origin                   string   `json:"origin"`
+		TrustedProxies           []string `json:"trusted_proxies"`
 	} `json:"server"`
 	Database struct {
 		Path string `json:"path"`
@@ -72,22 +73,25 @@ type StagingMapping struct {
 }
 
 type Surge struct {
-	Enabled              bool           `json:"enabled"`
-	Endpoint             string         `json:"endpoint"`
-	TokenEnv             string         `json:"token_env"`
-	ReadinessURL         string         `json:"readiness_url"`
-	PublicEgressEnforced bool           `json:"public_egress_enforced"`
-	LocalRoot            string         `json:"local_root"`
-	RemoteRoot           string         `json:"remote_root"`
-	RAID                 StagingMapping `json:"raid_staging"`
-	Slots                int            `json:"slots"`
-	Workers              int            `json:"workers"`
-	ReplayHosts          []string       `json:"replay_hosts"`
-	ProxyRules           string         `json:"proxy_rules_file"`
-	DirectRules          string         `json:"direct_rules_file"`
-	GFWRules             string         `json:"gfw_rules_file"`
-	ProxyNetworks        []string       `json:"proxy_networks"`
-	DirectNetworks       []string       `json:"direct_networks"`
+	Enabled                bool           `json:"enabled"`
+	Endpoint               string         `json:"endpoint"`
+	TokenEnv               string         `json:"token_env"`
+	ReadinessURL           string         `json:"readiness_url"`
+	ViewTurboEndpoint      string         `json:"viewturbo_endpoint"`
+	ViewTurboTokenEnv      string         `json:"viewturbo_token_env"`
+	ViewTurboWriteTokenEnv string         `json:"viewturbo_operation_token_env"`
+	PublicEgressEnforced   bool           `json:"public_egress_enforced"`
+	LocalRoot              string         `json:"local_root"`
+	RemoteRoot             string         `json:"remote_root"`
+	RAID                   StagingMapping `json:"raid_staging"`
+	Slots                  int            `json:"slots"`
+	Workers                int            `json:"workers"`
+	ReplayHosts            []string       `json:"replay_hosts"`
+	ProxyRules             string         `json:"proxy_rules_file"`
+	DirectRules            string         `json:"direct_rules_file"`
+	GFWRules               string         `json:"gfw_rules_file"`
+	ProxyNetworks          []string       `json:"proxy_networks"`
+	DirectNetworks         []string       `json:"direct_networks"`
 }
 
 type Xunlei struct {
@@ -199,6 +203,12 @@ func (s Settings) validate() error {
 	if s.Server.Listen == "" || s.Scheduler.MaxRunning < 1 || s.Scheduler.UserMaxRunning < 1 || s.Scheduler.UserMaxRunning > s.Scheduler.MaxRunning {
 		return fmt.Errorf("invalid listen address or scheduler limits")
 	}
+	if env := s.Server.DownloaderHealthTokenEnv; env != "" {
+		token := os.Getenv(env)
+		if len(token) < 32 || strings.ContainsAny(token, " \t\r\n") {
+			return fmt.Errorf("downloader health credential must have at least 32 bytes and no whitespace")
+		}
+	}
 	for _, cidr := range s.Server.TrustedProxies {
 		prefix, err := netip.ParsePrefix(cidr)
 		if err != nil || prefix.Bits() == 0 {
@@ -268,6 +278,15 @@ func (s Settings) validate() error {
 		os.Getenv(sg.TokenEnv) == "" || !filepath.IsAbs(sg.LocalRoot) || !path.IsAbs(sg.RemoteRoot) ||
 		path.Clean(sg.RemoteRoot) == "/" || sg.Slots < 1 || sg.Workers < 1 || sg.Workers > 64) {
 		return fmt.Errorf("enabled Surge requires enforced public egress, control and readiness endpoints, a token reference, staging roots, slots and 1–64 workers")
+	}
+	if sg.ViewTurboEndpoint != "" || sg.ViewTurboTokenEnv != "" || sg.ViewTurboWriteTokenEnv != "" {
+		if !sg.Enabled || !surge.ManagementURL(sg.ViewTurboEndpoint) || os.Getenv(sg.ViewTurboTokenEnv) == "" || (sg.ViewTurboWriteTokenEnv != "" && os.Getenv(sg.ViewTurboWriteTokenEnv) == "") {
+			return fmt.Errorf("ViewTurbo health requires enabled Surge, a management endpoint and configured credential references")
+		}
+	}
+	health := os.Getenv(s.Server.DownloaderHealthTokenEnv)
+	if health != "" && (health == os.Getenv(sg.ViewTurboTokenEnv) || health == os.Getenv(sg.ViewTurboWriteTokenEnv) || health == os.Getenv(sg.TokenEnv)) {
+		return fmt.Errorf("downloader health requires a separate credential")
 	}
 	raid := s.Storage.RAID
 	if raid != (Volume{}) && (raid.Path == "" || raid.Budget <= 0 || raid.StopAt != 0 || raid.ResumeAt != 0) {

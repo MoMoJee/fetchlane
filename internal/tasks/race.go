@@ -50,21 +50,26 @@ type raceWork struct {
 	parentState, savedState     string
 	started, received, reserved int64
 	speed                       *int64
+	node                        string
 }
 
 func (s Service) loadRace(ctx context.Context, id string) (r raceWork, err error) {
 	r.id = id
 	err = s.DB.QueryRowContext(ctx, `SELECT t.owner_id,t.state,r.saved_state,t.source_json,t.options_json,t.source_bytes,r.attempt_id,r.backend,r.job_id,r.phase,
-		r.submit_started,r.cancel_ack,r.staging_volume,r.staging_map,r.started_at,r.received_bytes,r.reserved_bytes,r.speed_bps
+		r.submit_started,r.cancel_ack,r.staging_volume,r.staging_map,r.started_at,r.received_bytes,r.reserved_bytes,r.speed_bps,r.surge_node_id
 		FROM task_races r JOIN tasks t ON t.id=r.task_id WHERE r.task_id=?`, id).Scan(
 		&r.owner, &r.parentState, &r.savedState, &r.source, &r.options, &r.sourceBytes, &r.attempt, &r.backend, &r.job, &r.state, &r.submitStarted, &r.ack,
-		&r.volume, &r.mapping, &r.started, &r.received, &r.reserved, &r.speed)
+		&r.volume, &r.mapping, &r.started, &r.received, &r.reserved, &r.speed, &r.node)
 	return
 }
 
 func (s Service) admitRace(ctx context.Context, id string, now time.Time) (bool, error) {
 	if s.SurgeRouting == nil {
 		return false, nil
+	}
+	if c := s.surgeControl(); c != nil {
+		c.admission.Lock()
+		defer c.admission.Unlock()
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -123,7 +128,7 @@ func (s Service) admitRace(ctx context.Context, id string, now time.Time) (bool,
 	var primaryAvailable bool
 	for _, engine := range s.Engines {
 		if engine.ID == w.backend {
-			primaryAvailable = engine.ready()
+			primaryAvailable = engine.readyFor(source)
 			break
 		}
 	}
@@ -136,7 +141,7 @@ func (s Service) admitRace(ctx context.Context, id string, now time.Time) (bool,
 	for _, engine := range s.Engines {
 		if engine.ID == w.backend ||
 			(engine.ID != "surge" && engine.ID != "aria2" && engine.ID != "xunlei") ||
-			!engine.ready() || !allowedEngine(permitted, engine.ID) || !engine.supports(source, "") || (w.volume == raidVolume && engine.RAIDAdapter == nil) {
+			!engine.readyFor(source) || !allowedEngine(permitted, engine.ID) || !engine.supports(source, "") || (w.volume == raidVolume && engine.RAIDAdapter == nil) {
 			continue
 		}
 		if _, err := engine.Capability.RPCOptions(options); err != nil {
@@ -185,8 +190,8 @@ func (s Service) admitRace(ctx context.Context, id string, now time.Time) (bool,
 	if err != nil {
 		return false, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO task_races(task_id,attempt_id,backend,phase,staging_volume,staging_map,reserved_bytes,started_at)
-		VALUES(?,?,?,'dispatching',?,?,?,?)`, id, w.attempt, next, volume, mapping, lease, now.Unix()); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO task_races(task_id,attempt_id,backend,surge_node_id,phase,staging_volume,staging_map,reserved_bytes,started_at)
+		VALUES(?,?,?,?,'dispatching',?,?,?,?)`, id, w.attempt, next, s.surgeNodeID(next), volume, mapping, lease, now.Unix()); err != nil {
 		return false, err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO audit_events(action,subject_id,created_at,detail_json) VALUES('task_race_started',?,?,json_object('primary',?,'alternate',?,'volume',?,'reserved_bytes',?))`, id, now.Unix(), w.backend, next, volume, lease); err != nil {
@@ -239,6 +244,12 @@ func (s Service) raceStep(ctx context.Context, id string) error {
 	}
 	if r.state == "stopped" || r.state == "failed" {
 		return s.finishRace(ctx, r, r.state, nil)
+	}
+	if r.backend == "surge" && (r.state == "dispatching" || r.state == "running" || r.state == "reconciling" || r.state == "standby") && s.stopForSurgeFault() {
+		if _, err := s.DB.ExecContext(ctx, `UPDATE task_races SET phase='stopping' WHERE task_id=? AND attempt_id=? AND phase=?`, r.id, r.attempt, r.state); err != nil {
+			return err
+		}
+		return s.stopRace(ctx, r, attempt, adapter)
 	}
 	if r.state == "stopping" || r.parentState == "cancel_requested" || r.parentState == "ready" || r.parentState == "failed" || r.parentState == "cancelled" {
 		return s.stopRace(ctx, r, attempt, adapter)
@@ -516,7 +527,8 @@ func (s Service) promoteRace(ctx context.Context, w work, r raceWork) error {
 	var reserved, started, received int64
 	var first, speed any
 	var diagnostic []byte
-	if err := tx.QueryRowContext(ctx, `SELECT reserved_bytes,COALESCE(started_at,?),first_byte_at,COALESCE(received_bytes,0),speed_bps,error_json FROM tasks WHERE id=? AND attempt_id=?`, time.Now().Unix(), w.id, w.attempt).Scan(&reserved, &started, &first, &received, &speed, &diagnostic); err != nil {
+	var previousNode string
+	if err := tx.QueryRowContext(ctx, `SELECT surge_node_id,reserved_bytes,COALESCE(started_at,?),first_byte_at,COALESCE(received_bytes,0),speed_bps,error_json FROM tasks WHERE id=? AND attempt_id=?`, time.Now().Unix(), w.id, w.attempt).Scan(&previousNode, &reserved, &started, &first, &received, &speed, &diagnostic); err != nil {
 		return err
 	}
 	newState, loserPhase, winnerReason, reason := "finalizing", "standby", "race_winner", ""
@@ -530,10 +542,10 @@ func (s Service) promoteRace(ctx context.Context, w work, r raceWork) error {
 			reason = "race_resume_dispatch"
 		}
 	}
-	result, err := tx.ExecContext(ctx, `UPDATE tasks SET state=?,attempt_id=?,backend=?,job_id=?,reserved_bytes=?,staging_volume=?,staging_map=?,reason=?,selection_reason=?,
+	result, err := tx.ExecContext(ctx, `UPDATE tasks SET state=?,attempt_id=?,backend=?,surge_node_id=?,job_id=?,reserved_bytes=?,staging_volume=?,staging_map=?,reason=?,selection_reason=?,
 		progress=CASE WHEN ?='finalizing' THEN 100 ELSE 0 END,native_state='',started_at=?,first_byte_at=(SELECT first_byte_at FROM task_races WHERE task_id=?),finished_at=(SELECT completed_at FROM task_races WHERE task_id=?),
 		received_bytes=?,byte_total=?,speed_bps=NULL,speed_source='',sample_at=?,submit_started=?,cancel_ack=?,error_json=NULL,revision=revision+1,updated_at=?
-		WHERE id=? AND attempt_id=? AND state IN ('dispatching','reconciling','running','finalizing')`, newState, r.attempt, r.backend, r.job, r.reserved, r.volume, r.mapping, reason, winnerReason, newState, r.started, r.id, r.id, r.received, r.received, time.Now().Unix(), r.submitStarted, r.ack, time.Now().Unix(), w.id, w.attempt)
+		WHERE id=? AND attempt_id=? AND state IN ('dispatching','reconciling','running','finalizing')`, newState, r.attempt, r.backend, r.node, r.job, r.reserved, r.volume, r.mapping, reason, winnerReason, newState, r.started, r.id, r.id, r.received, r.received, time.Now().Unix(), r.submitStarted, r.ack, time.Now().Unix(), w.id, w.attempt)
 	if err != nil {
 		return err
 	}
@@ -542,9 +554,9 @@ func (s Service) promoteRace(ctx context.Context, w work, r raceWork) error {
 		return err
 	}
 	// Retain the other attempt's lease until the winner is delivered and the old writer is stopped.
-	if _, err := tx.ExecContext(ctx, `UPDATE task_races SET attempt_id=?,backend=?,job_id=?,phase=?,saved_state=?,submit_started=?,cancel_ack=?,
+	if _, err := tx.ExecContext(ctx, `UPDATE task_races SET attempt_id=?,backend=?,surge_node_id=?,job_id=?,phase=?,saved_state=?,submit_started=?,cancel_ack=?,
 		staging_volume=?,staging_map=?,reserved_bytes=?,started_at=?,first_byte_at=?,received_bytes=?,completed_at=NULL,speed_bps=?,error_json=? WHERE task_id=? AND attempt_id=?`,
-		w.attempt, w.backend, w.job, loserPhase, saved, w.submitStarted, w.ack, w.volume, w.mapping, reserved, started, first, received, speed, diagnostic, r.id, r.attempt); err != nil {
+		w.attempt, w.backend, previousNode, w.job, loserPhase, saved, w.submitStarted, w.ack, w.volume, w.mapping, reserved, started, first, received, speed, diagnostic, r.id, r.attempt); err != nil {
 		return err
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO audit_events(action,subject_id,created_at,detail_json) VALUES('task_race_selected',?,?,json_object('backend',?,'previous_backend',?))`, r.id, time.Now().Unix(), r.backend, w.backend); err != nil {

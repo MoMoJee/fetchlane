@@ -246,7 +246,7 @@ func TestE09PublicBTIgnoresHTTPAndSmallSamples(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	got, err := newSelectionCohort(source, magnet, 4<<30).stats(ctx, tx, "aria2", now)
+	got, err := newSelectionCohort(source, magnet, 4<<30).stats(ctx, tx, "aria2", "", now)
 	tx.Rollback()
 	if err != nil || got.rate != 0 || got.recent != 1 {
 		t.Fatalf("BT stats: %+v %v", got, err)

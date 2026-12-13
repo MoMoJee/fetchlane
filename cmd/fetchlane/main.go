@@ -84,6 +84,7 @@ func serve(settings config.Settings) error {
 	var ready func() error
 	var taskService *tasks.Service
 	var surgeClient *surge.Client
+	var viewTurbo *surge.ViewTurbo
 	if settings.Database.Path != "" {
 		lock, err := store.LockDatabase(settings.Database.Path)
 		if err != nil {
@@ -119,6 +120,7 @@ func serve(settings config.Settings) error {
 				return fmt.Errorf("OIDC discovery: %w", err)
 			}
 		}
+		accountHealth := tasks.NewDownloaderHealth(os.Getenv(settings.Server.DownloaderHealthTokenEnv))
 		engines := []tasks.Engine{{ID: "xunlei", Kinds: []string{"url"}, Slots: settings.Downloaders.Xunlei.Slots}, {ID: "baidu", Kinds: []string{"baidu_path", "baidu_file_id", "baidu_share"}, Slots: settings.Downloaders.Baidu.Slots}}
 		if x := settings.Downloaders.Xunlei; x.Enabled {
 			client, err := xunlei.NewClient(x.PanelBase, os.Getenv(x.UsernameEnv), os.Getenv(x.PasswordEnv), nil)
@@ -129,7 +131,10 @@ func serve(settings config.Settings) error {
 			if localRoot == "" {
 				localRoot = settings.Storage.SSD.Path
 			}
-			engines[0].Adapter = xunlei.Adapter{Client: client, RemoteRoot: x.RemoteRoot, LocalRoot: localRoot}
+			adapter := xunlei.Adapter{Client: client, RemoteRoot: x.RemoteRoot, LocalRoot: localRoot}
+			engines[0].Adapter = adapter
+			accountHealth.Xunlei = downloaders.NewSessionMonitor(downloaders.CheckAccount(adapter))
+			engines[0].Ready = accountHealth.Xunlei.AllowsDispatch
 			engines[0].LocalRoot, engines[0].RemoteRoot = localRoot, x.RemoteRoot
 			engines[0].Capability = downloaders.URLCapability()
 			engines[0].Capability.Protocols = append(engines[0].Capability.Protocols, "ftp", "thunder", "ed2k", "magnet", "torrent_file", "torrent_url")
@@ -142,12 +147,16 @@ func serve(settings config.Settings) error {
 		b := settings.Downloaders.Baidu
 		if b.CLIPath != "" {
 			engines[1].Account = baidu.CLI{Path: b.CLIPath, Config: b.CLIConfig}
+			if b.Enabled {
+				accountHealth.BaiduCLI = downloaders.NewSessionMonitor(downloaders.CheckAccount(engines[1].Account))
+			}
 		}
 		if b.Enabled && b.ParallelDownload {
 			client, err := baidu.NewOAuthClient(os.Getenv(b.AccessTokenEnv), b.OAuthTokenFile, b.AppRoot, b.UserAgent, nil)
 			if err != nil {
 				return err
 			}
+			accountHealth.BaiduOpen = downloaders.NewSessionMonitor(client.SessionHealth)
 			engines[1].Adapter = baidu.NewParallelAdapter(client, b.CLIPath, b.CLIConfig, settings.Storage.SSD.Path, b.CLICleanup, b.CLIDownloadFallback)
 			client.ProtectSelfShareRoot(b.SelfShareRoot)
 			engines[1].Kinds = []string{"baidu_path", "baidu_file_id"}
@@ -170,11 +179,15 @@ func serve(settings config.Settings) error {
 			if err != nil {
 				return err
 			}
+			accountHealth.BaiduOpen = downloaders.NewSessionMonitor(client.SessionHealth)
 			engines[1].Adapter = baidu.NewAdapter(client, settings.Storage.SSD.Path)
 			engines[1].Kinds = []string{"baidu_path", "baidu_file_id"}
 			if broker != nil {
 				engines[1].Kinds = append(engines[1].Kinds, "baidu_share")
 			}
+		}
+		engines[1].SourceReady = func(source downloaders.Source) bool {
+			return accountHealth.BaiduOpen.AllowsDispatch() && (source.Kind != "baidu_share" || accountHealth.BaiduCLI.AllowsDispatch())
 		}
 		if a := settings.Downloaders.Aria2; a.Enabled {
 			adapter, err := aria2.New(a.Endpoint, os.Getenv(a.SecretEnv), a.RemoteRoot)
@@ -197,13 +210,20 @@ func serve(settings config.Settings) error {
 			if err != nil {
 				return err
 			}
+			if sg.ViewTurboEndpoint != "" {
+				viewTurbo, err = surge.NewViewTurbo(sg.ViewTurboEndpoint, os.Getenv(sg.ViewTurboTokenEnv), os.Getenv(sg.ViewTurboWriteTokenEnv))
+				if err != nil {
+					return err
+				}
+			}
+			accountHealth.Surge = tasks.NewSurgeControl(db, viewTurbo, surgeClient.Ready)
 			routing, err = tasks.LoadSurgeRouting(sg)
 			if err != nil {
 				return err
 			}
 			engine := tasks.Engine{ID: "surge", Capability: surge.Capability(), LocalRoot: sg.LocalRoot, RemoteRoot: sg.RemoteRoot,
 				Kinds: []string{"url"}, Slots: sg.Slots, Adapter: surge.Adapter{Client: surgeClient, LocalRoot: sg.LocalRoot, RemoteRoot: sg.RemoteRoot, Workers: sg.Workers},
-				Ready: surgeClient.Ready, AcceptSource: surge.AcceptsSource}
+				Ready: accountHealth.Surge.Ready, AcceptSource: surge.AcceptsSource}
 			if sg.RAID.LocalRoot != "" {
 				engine.RAIDLocalRoot, engine.RAIDRemoteRoot = sg.RAID.LocalRoot, sg.RAID.RemoteRoot
 				engine.RAIDAdapter = surge.Adapter{Client: surgeClient, LocalRoot: sg.RAID.LocalRoot, RemoteRoot: sg.RAID.RemoteRoot, Workers: sg.Workers}
@@ -216,7 +236,7 @@ func serve(settings config.Settings) error {
 			sourceSize = tasks.HTTPSourceSize()
 			storageMountCheck = settings.CheckStorageMounts
 		}
-		worker := tasks.New(tasks.Service{DB: db, Identity: service, Engines: engines, SurgeRouting: routing, MaxRunning: settings.Scheduler.MaxRunning, UserMaxRunning: settings.Scheduler.UserMaxRunning, SSD: settings.Storage.SSD.Path, RAID: settings.Storage.RAID.Path, RAIDBytes: settings.Storage.RAID.Budget, SourceSize: sourceSize, StorageMountCheck: storageMountCheck, Persistent: settings.Storage.Persistent.Path, SSDBytes: settings.Storage.SSD.Budget, PersistentBytes: settings.Storage.Persistent.Budget, QuotaBytes: settings.Storage.QuotaBytes, FileTTL: settings.Storage.FileTTL, ZIPTTL: settings.Storage.ZIPTTL, MetricInterface: settings.Metrics.Interface, MetricDisks: settings.Metrics.Disks, MetricRAIDLowBytes: settings.Metrics.RAIDLowBytes, MetricInterval: time.Duration(settings.Metrics.IntervalSeconds) * time.Second, MetricCgroups: settings.Metrics.Cgroups, StorageCheck: settings.CheckStorage, StopAt: settings.Storage.SSD.StopAt, ResumeAt: settings.Storage.SSD.ResumeAt})
+		worker := tasks.New(tasks.Service{DB: db, Identity: service, Engines: engines, DownloaderHealth: accountHealth, SurgeRouting: routing, MaxRunning: settings.Scheduler.MaxRunning, UserMaxRunning: settings.Scheduler.UserMaxRunning, SSD: settings.Storage.SSD.Path, RAID: settings.Storage.RAID.Path, RAIDBytes: settings.Storage.RAID.Budget, SourceSize: sourceSize, StorageMountCheck: storageMountCheck, Persistent: settings.Storage.Persistent.Path, SSDBytes: settings.Storage.SSD.Budget, PersistentBytes: settings.Storage.Persistent.Budget, QuotaBytes: settings.Storage.QuotaBytes, FileTTL: settings.Storage.FileTTL, ZIPTTL: settings.Storage.ZIPTTL, MetricInterface: settings.Metrics.Interface, MetricDisks: settings.Metrics.Disks, MetricRAIDLowBytes: settings.Metrics.RAIDLowBytes, MetricInterval: time.Duration(settings.Metrics.IntervalSeconds) * time.Second, MetricCgroups: settings.Metrics.Cgroups, StorageCheck: settings.CheckStorage, StopAt: settings.Storage.SSD.StopAt, ResumeAt: settings.Storage.SSD.ResumeAt})
 		if err := enableTestFixture(settings, &worker); err != nil {
 			return err
 		}
@@ -235,6 +255,9 @@ func serve(settings config.Settings) error {
 	server := &http.Server{Addr: settings.Server.Listen, Handler: api.Handler(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if viewTurbo != nil {
+		go viewTurbo.Run(ctx)
+	}
 	if surgeClient != nil {
 		go surgeClient.RunHealth(ctx)
 	}

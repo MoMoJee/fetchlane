@@ -722,6 +722,65 @@ paths:
       responses:
         '204':
           description: User status saved
+  /api/v1/ops/downloader-health:
+    get:
+      operationId: downloaderHealthForOps
+      security: [{downloaderHealthToken: []}]
+      responses:
+        '200':
+          description: Cached, restricted downloader health snapshot
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/DownloaderHealth'}
+        '401':
+          description: Dedicated health credential missing or invalid
+  /api/v1/admin/downloaders/{id}/health:
+    get:
+      operationId: adminDownloaderHealth
+      security: [{session: []}]
+      parameters:
+      - in: path
+        name: id
+        required: true
+        schema: {type: string, enum: [baidu, xunlei, surge]}
+      responses:
+        '200':
+          description: Cached downloader health for an administrator
+          content:
+            application/json:
+              schema:
+                oneOf:
+                - $ref: '#/components/schemas/BaiduSessionHealth'
+                - $ref: '#/components/schemas/XunleiSessionHealth'
+                - $ref: '#/components/schemas/SurgeAdminHealth'
+  /api/v1/admin/downloaders/surge/node-switch:
+    post:
+      operationId: adminSurgeNodeSwitch
+      security: [{session: []}]
+      parameters:
+      - in: header
+        name: X-CSRF-Token
+        required: true
+        schema: {type: string}
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              additionalProperties: false
+              required: [id, node_id]
+              properties:
+                id: {type: string, pattern: '^[0-9a-f]{32}$'}
+                node_id: {type: string, pattern: '^vt-[0-9a-f]{64}$'}
+      responses:
+        '202':
+          description: Accepted or previously recorded operation
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/SurgeNodeOperation'}
+        '409':
+          description: Another operation is active, the ID conflicts, or switching is unavailable
   /api/v1/admin/downloaders/{id}/account:
     parameters:
     - in: path
@@ -1301,6 +1360,82 @@ components:
     DownloaderAccountAction:
       type: string
       enum: [reconnect, refresh_authorization]
+    SessionHealth:
+      type: object
+      required: [state, reason, sampled_at]
+      properties:
+        state: {type: string, enum: [valid, reauth_required, unknown, not_applicable]}
+        reason: {type: string}
+        sampled_at: {type: string, format: date-time, nullable: true}
+    BaiduSessionHealth:
+      type: object
+      required: [cli, open_platform]
+      properties:
+        cli: {$ref: '#/components/schemas/SessionHealth'}
+        open_platform: {$ref: '#/components/schemas/SessionHealth'}
+    XunleiSessionHealth:
+      type: object
+      required: [session]
+      properties:
+        session: {$ref: '#/components/schemas/SessionHealth'}
+    SurgeHealthSummary:
+      type: object
+      required: [pool, session, proxy, configured_candidates, sampled_at, reason]
+      properties:
+        pool: {type: string, enum: [healthy, degraded, all_failed, switching, reauth_required, waiting_for_login, unknown, not_applicable]}
+        session: {type: string, enum: [valid, reauth_required, waiting_for_login, unknown, not_applicable]}
+        proxy: {type: string, enum: [available, unavailable, unknown, not_applicable]}
+        configured_candidates: {type: integer, minimum: 0, nullable: true}
+        sampled_at: {type: string, format: date-time, nullable: true}
+        reason: {type: string}
+    DownloaderHealth:
+      type: object
+      required: [schema_version, surge, baidu, xunlei]
+      properties:
+        schema_version: {type: integer, enum: [1]}
+        surge: {$ref: '#/components/schemas/SurgeHealthSummary'}
+        baidu: {$ref: '#/components/schemas/BaiduSessionHealth'}
+        xunlei: {$ref: '#/components/schemas/XunleiSessionHealth'}
+    SurgeNodeHealth:
+      type: object
+      required: [id, displayName, region, candidate, active, health, checkedAt, reason, evidence]
+      properties:
+        id: {type: string}
+        displayName: {type: string}
+        region: {type: string}
+        candidate: {type: boolean}
+        active: {type: boolean}
+        health: {type: string, enum: [healthy, unhealthy, unknown]}
+        checkedAt: {type: string, format: date-time, nullable: true}
+        reason: {type: string}
+        evidence: {type: string}
+    SurgeNodeOperation:
+      type: object
+      required: [id, mode, target_node_id, previous_node_id, actual_node_id, state, reason, created_at, finished_at]
+      properties:
+        id: {type: string}
+        mode: {type: string, enum: [manual, failover]}
+        target_node_id: {type: string}
+        previous_node_id: {type: string}
+        actual_node_id: {type: string}
+        state: {type: string, enum: [draining, authorized, succeeded, restored, failed]}
+        reason: {type: string}
+        created_at: {type: integer, description: Unix seconds}
+        finished_at: {type: integer, nullable: true, description: Unix seconds}
+    SurgeAdminHealth:
+      type: object
+      required: [summary, current_node_id, current_node, session_checked_at, nodes, can_switch, dispatch_paused]
+      properties:
+        summary: {$ref: '#/components/schemas/SurgeHealthSummary'}
+        current_node_id: {type: string}
+        current_node: {type: string}
+        session_checked_at: {type: string, format: date-time, nullable: true}
+        nodes:
+          type: array
+          items: {$ref: '#/components/schemas/SurgeNodeHealth'}
+        can_switch: {type: boolean}
+        dispatch_paused: {type: boolean}
+        operation: {$ref: '#/components/schemas/SurgeNodeOperation'}
     DownloaderAccount:
       type: object
       required: [status, actions]
@@ -1603,6 +1738,9 @@ components:
       - revoked_at
       - scopes
   securitySchemes:
+    downloaderHealthToken:
+      type: http
+      scheme: bearer
     session:
       type: apiKey
       in: cookie

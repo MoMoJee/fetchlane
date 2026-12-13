@@ -14,6 +14,7 @@
 | [下载器后台账号](downloader-accounts.md) | 管理员页面、管理 API 和适配器接入 | 已完成本地验证 |
 | [Surge 接入与智能下载提速](plan/2026-12-13-05-surge-viewturbo.md) | HTTP/HTTPS 适配、代理就绪、并行竞速与成品交付 | [已正式发布](plan/2026-12-13-05-surge-viewturbo.md#正式发布) |
 | [Surge 联调验收](plan/surge-integration-acceptance.md) | 隔离候选启动、现场用例与报告 | 已用于现场验收 |
+| [下载器健康采集契约](operations/downloader-health.md) | Surge、百度与迅雷的受限健康快照和验收条件 | 只读跨库联调通过 |
 | [迅雷适配器最小契约](xunlei-adapter-contract.md) | 平台接口、降级条件与现场验证 | 原版协议与现场结果已登记 |
 | [Web 面板](plan/first-release/web.md) | 下载日志、批量提交、文件和管理总览 | [RC16 已上线](changelog/2026-12-13-03-download-logs.md#正式发布) |
 | [开发](development.md) | 研发、验证和 Git 流程 | 实施中 |

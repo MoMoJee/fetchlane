@@ -31,6 +31,12 @@ func (s Service) Run(ctx context.Context) {
 	var active sync.Map
 	var wg sync.WaitGroup
 	defer wg.Wait()
+	if s.DownloaderHealth != nil {
+		wg.Go(func() { s.DownloaderHealth.run(ctx) })
+		if c := s.DownloaderHealth.Surge; c != nil {
+			wg.Go(func() { c.run(ctx) })
+		}
+	}
 	wg.Add(1)
 	go func() { defer wg.Done(); s.sampleMetrics(ctx) }()
 	wg.Add(1)
@@ -155,6 +161,10 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	if err := s.checkAttemptStorage(ssdVolume); err != nil {
 		return false, s.wait(ctx, w.id, "storage_unavailable")
 	}
+	if c := s.surgeControl(); c != nil && (w.requested == "" || w.requested == "surge") {
+		c.admission.Lock()
+		defer c.admission.Unlock()
+	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return false, err
@@ -247,7 +257,7 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 			continue
 		}
 		mapped++
-		if !engine.ready() {
+		if !engine.readyFor(source) {
 			continue
 		}
 		available++
@@ -266,7 +276,7 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 			}
 			choice.estimate = choice.evidence.estimate(engine.ID, cohort.bytes, choice.load, hint)
 		} else if w.requested == "" {
-			stats, err := cohort.stats(ctx, tx, engine.ID, time.Now())
+			stats, err := cohort.stats(ctx, tx, engine.ID, s.surgeNodeID(engine.ID), time.Now())
 			if err != nil {
 				return false, err
 			}
@@ -298,6 +308,11 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 			return waiting("raid_unavailable")
 		}
 		if available == 0 {
+			if w.requested == "surge" {
+				if c := s.surgeControl(); c != nil {
+					return waiting(c.waitingReason())
+				}
+			}
 			return waiting("downloader_unavailable")
 		}
 		return waiting("downloader_capacity")
@@ -370,7 +385,7 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 		return false, err
 	}
 	now := time.Now().Unix()
-	result, err := tx.ExecContext(ctx, `UPDATE tasks SET backend=?,staging_volume=?,staging_map=?,selection_reason=?,state='dispatching',reserved_bytes=?,reason='',started_at=?,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND state='queued'`, next, volume, mapping, selection, initial, now, now, w.id, w.attempt)
+	result, err := tx.ExecContext(ctx, `UPDATE tasks SET backend=?,surge_node_id=?,staging_volume=?,staging_map=?,selection_reason=?,state='dispatching',reserved_bytes=?,reason='',started_at=?,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND state='queued'`, next, s.surgeNodeID(next), volume, mapping, selection, initial, now, now, w.id, w.attempt)
 	if err != nil {
 		return false, err
 	}
@@ -394,6 +409,11 @@ func (s Service) wait(ctx context.Context, id, reason string) error {
 }
 
 func (s Service) process(ctx context.Context, w work) error {
+	if w.backend == "surge" && (w.state == "dispatching" || w.state == "running" || w.state == "reconciling") && s.stopForSurgeFault() {
+		_, err := s.DB.ExecContext(ctx, `UPDATE tasks SET state='cancel_requested',reason=?,cancel_ack=NOT submit_started AND job_id='',updated_at=?,revision=revision+1
+   WHERE id=? AND attempt_id=? AND state IN ('dispatching','running','reconciling')`, surgeStopReason, time.Now().Unix(), w.id, w.attempt)
+		return err
+	}
 	if w.state == "dispatching" && w.reason == "race_resume_dispatch" && !w.submitStarted {
 		if err := s.cleanAttempt(w.backend, w.attempt, w.volume, w.mapping); err != nil {
 			return err
@@ -503,6 +523,16 @@ func (s Service) process(ctx context.Context, w work) error {
 		}
 		return s.observe(ctx, w, o, nil)
 	}
+	if w.job == "" && w.state == "cancel_requested" && w.backend == "surge" {
+		// An absent record can precede a late submit. Reconcile until we have a
+		// native ID to stop, or keep the operation fenced until the drain expires.
+		o, err := adapter.Reconcile(ctx, attempt)
+		if (err != nil && o.Phase != "failed") || o.JobID == "" {
+			return s.recordDiagnostic(ctx, w, err)
+		}
+		_, err = s.DB.ExecContext(ctx, `UPDATE tasks SET job_id=? WHERE id=? AND attempt_id=? AND state='cancel_requested'`, o.JobID, w.id, w.attempt)
+		return err
+	}
 	if w.job == "" {
 		o, err := adapter.Reconcile(ctx, attempt)
 		if err != nil && o.Phase != "failed" {
@@ -568,7 +598,7 @@ func (s Service) process(ctx context.Context, w work) error {
 			}
 		}
 		complete := err == nil && status.Phase == "complete"
-		if complete && w.reason == "failover_stopping" {
+		if complete && (w.reason == "failover_stopping" || w.reason == surgeStopReason) {
 			return s.keepCompletedAttempt(ctx, w)
 		}
 		if confirmedMissing || (err == nil && status.Phase == "cancelled") || complete || status.Phase == "failed" {
@@ -688,6 +718,15 @@ func (s Service) observe(ctx context.Context, w work, o downloaders.Observation,
 		if entered {
 			return tx.Commit()
 		}
+		if c := s.surgeControl(); w.backend == "surge" && c != nil && viewFault(c.snapshot()) {
+			// Surge can reach a terminal error before the fault drain timer.
+			// Keep the logical task eligible after the old attempt is reclaimed.
+			if _, err := tx.ExecContext(ctx, `UPDATE tasks SET state='cancel_requested',job_id=?,cancel_ack=1,reason=?,error_json=?,updated_at=?,revision=revision+1
+                WHERE id=? AND attempt_id=? AND state IN ('dispatching','running','reconciling')`, o.JobID, surgeStopReason, diagnostic, now.Unix(), w.id, w.attempt); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET received_bytes=COALESCE(?,received_bytes),byte_total=COALESCE(?,byte_total),speed_bps=?,speed_source=?,sample_at=?,native_state=?,first_byte_at=CASE WHEN ?>0 THEN COALESCE(first_byte_at,?) ELSE first_byte_at END WHERE id=? AND attempt_id=?`, received, total, o.Speed, o.SpeedSource, time.Now().Unix(), o.NativeState, receivedCount, now.Unix(), w.id, w.attempt); err != nil {
 		return err
@@ -716,6 +755,21 @@ func (s Service) recordSubmitError(ctx context.Context, w work, err error) error
 	}
 	defer tx.Rollback()
 	if notSent != nil {
+		var issue *httpapi.Problem
+		if w.backend == "surge" && s.surgeControl() != nil && errors.As(err, &issue) && issue.Code == "surge_unavailable" {
+			// The proxy can lose readiness between reservation and the native fence.
+			// Keep this logical task waiting for a functioning route.
+			if handled, markErr := markRacePrimaryFailure(ctx, tx, w, "", encodeDiagnostic(err, w.id)); handled || markErr != nil {
+				if markErr != nil {
+					return markErr
+				}
+				return tx.Commit()
+			}
+			if _, err := tx.ExecContext(ctx, `UPDATE tasks SET state='cancel_requested',cancel_ack=1,reason=?,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND state='dispatching'`, surgeStopReason, time.Now().Unix(), w.id, w.attempt); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
 		if handled, err := markRacePrimaryFailure(ctx, tx, w, "", encodeDiagnostic(err, w.id)); handled || err != nil {
 			if err != nil {
 				return err

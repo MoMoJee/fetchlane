@@ -1,6 +1,6 @@
 # ViewTurbo 节点切换进入管理员面板
 
-> 2026-12-13 · 下一阶段 · [Surge 首期接入](2026-12-13-05-surge-viewturbo.md)
+> 2026-12-14 · FetchLane 本地流程通过，ViewTurbo 写接口待实证 · [Surge 首期接入](2026-12-13-05-surge-viewturbo.md)
 
 ## 交付要求
 
