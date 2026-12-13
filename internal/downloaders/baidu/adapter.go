@@ -133,7 +133,7 @@ func (a *Adapter) Outputs(ctx context.Context, attempt downloaders.Attempt, id s
 }
 
 func (a *Adapter) download(ctx context.Context, attempt downloaders.Attempt, j *job) (string, error) {
-	metadata, err := a.Client.metadata(ctx, attempt.Source, attempt.ID)
+	metadata, err := a.Client.metadata(ctx, attempt.Source, attempt.ID, true)
 	if err != nil {
 		return "", err
 	}
@@ -143,6 +143,11 @@ func (a *Adapter) download(ctx context.Context, attempt downloaders.Attempt, j *
 	}
 	if name == "" || name == "." || name == ".." || strings.ContainsAny(name, "/\\") || strings.HasPrefix(name, ".fetchlane-") || metadata.Size < 0 {
 		return "", httpapi.NewProblem(502, "baidu_file_name", "Baidu returned invalid file metadata")
+	}
+	if attempt.ReserveBytes != nil {
+		if err := attempt.ReserveBytes(ctx, metadata.Size); err != nil {
+			return "", err
+		}
 	}
 	j.total.Store(metadata.Size)
 	root, err := os.OpenRoot(a.SSD)
@@ -185,7 +190,7 @@ func (a *Adapter) download(ctx context.Context, attempt downloaders.Attempt, j *
 	}
 	j.transferred.Store(offset)
 	if offset < metadata.Size {
-		body, err := a.Client.stream(ctx, metadata, offset)
+		body, err := a.Client.stream(ctx, metadata, offset, attempt.Priority)
 		if err != nil {
 			return "", err
 		}

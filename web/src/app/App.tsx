@@ -34,6 +34,8 @@ export function IssueMessage({ issue, status }: { issue: Issue; status?: number 
       {issue.code != null ? `错误码 ${String(issue.code)}` : status != null ? `HTTP ${status}` : '操作失败'}
       {issue.errno != null && ` · errno ${String(issue.errno)}`}
       {issue.http_status != null && ` · HTTP ${String(issue.http_status)}`}
+      {issue.hitcode != null && ` · hitcode ${String(issue.hitcode)}`}
+      {issue.upstream_request_id != null && ` · 百度请求 ID ${String(issue.upstream_request_id)}`}
       {issue.raw_message && (
         <>
           <br />

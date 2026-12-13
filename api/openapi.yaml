@@ -1153,6 +1153,10 @@ components:
       - source
       - retryable
       properties:
+        upstream_request_id:
+          oneOf: [{type: string}, {type: integer, format: int64}]
+        hitcode:
+          oneOf: [{type: string}, {type: integer, format: int64}]
         code:
           oneOf:
           - type: string

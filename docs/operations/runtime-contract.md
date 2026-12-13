@@ -153,3 +153,46 @@ curl -fsS -D range.headers -H "Authorization: Bearer $FETCHLANE_TOKEN" \
 分享转存到独立尝试目录。目录完成后按文件元数据预留本地空间，下载至 SSD 并核验字节数，并在百度提供规范的十六进制 MD5 时对比摘要。交付时登记成品 SHA-256。重启后复用已确认的转存和已校验文件。CLI 若只返回转存已受理，保留真实状态、任务 ID 和错误，禁止自动重复转存该尝试。当前 CLI 无公开的可独立复用转存状态查询命令。上线前实测这种响应并核对已有转存内容。
 
 `cli_cleanup` 默认关闭。仅在专属测试目录验证删除后开启，自动清理仅针对本次已核验的专属转存目录。异步、取消或失败的远端副本需对账处理。CLI 未声明单文件连接数或断点续传参数，应现场测吞吐和连接数。
+
+## 百度官方 API 并行下载
+
+| 应用字段 | 部署值 |
+|---|---|
+| `downloaders.baidu.parallel_download` | 设为 `true` 启用。旧配置省略时使用原方式。 |
+| `downloaders.baidu.oauth_token_file` | 服务身份可读的绝对路径。JSON 含 `access_token`，可含 `expires_at`，支持 RFC 3339 时间或 Unix 秒。授权由运维更新并原子替换文件。可改用 `access_token_env`，两个字段任选其一。 |
+| `downloaders.baidu.cli_path`、`cli_config` | 继续使用原版 `bdpan` 可执行文件和授权配置，负责分享转存和专属目录清理。分享并行模式保留 `share_broker` 为空。 |
+| `downloaders.baidu.app_root` | 官方应用允许读取的路径。仅提供分享时可沿用既有专属目录。若还需开放普通文件路径和 ID，可用已授权的上级目录，再验证其访问范围。分享副本目录内的路径和 ID 不接受由用户直接提交。 |
+| `downloaders.baidu.user_agent` | 继续用百度开放平台要求的 `pan.baidu.com` User-Agent。 |
+| `downloaders.baidu.cli_download_fallback` | 缺省关闭。仅在确认分享已转存、并行与常规官方 Range 均无法读取时，允许在受验环境对 Range 兼容性或传输错误使用 CLI 回退。百度明确的鉴权、限流、权益和完整性错误直接返回。正式高速验收保持关闭。 |
+
+服务通过该授权取得全文件各处的普通分片，从各次签发结果汇总域名，再用该域名 DNS 地址的实测速率和逐段摘要选最多 3 节点。连接仍使用签名域名校验 TLS。Linux 从系统配置的递归 DNS 读取记录 TTL，并按 TTL 更新；无法获得可核验的 TTL、可用地址或摘要时使用常规的官方 `dlink` 分片。专用连接池与普通路径使用同一个 192 条 TCP 上限，空闲也计入。取链在同一授权下按每秒一次节流。
+
+暂存路径为当前卷下的 `<attempt-id>/`。`.fetchlane-baidu.json` 是转存与交付回执。`.fetchlane-baidu-range-<fsid>.part` 与 `.json` 分别保存分片数据和已校验区间。重启重新核对区间摘要，续传尚未确认的部分。完整文件通过大小与可取得的上游 MD5 检查后才交付。FetchLane 发布时生成 SHA-256。启用 `cli_cleanup` 时，已确认的远端任务目录在停止或交付后回收，失败会重试。对缺少确认回执的异步转存，在 bdpan 侧核对后按专属目录处理。
+
+### 构建、升级与回退
+
+从已冻结的候选提交执行以下命令。部署沿用 14 项迁移。先暂停新任务并等待在途百度传输和打包结束，备份并校验数据库与成品，保留当前二进制和启动配置。再核对新配置、迁移状态、`/healthz` 和 `/readyz`。按[并行下载验收计划](../plan/2026-12-13-04-baidu-parallel-download.md)完成真实分享。
+
+```sh
+npm --prefix web ci
+npm --prefix web run api:generate
+git diff --exit-code -- web/src/api/generated.ts
+npm --prefix web run build
+mkdir -p dist
+commit=$(git rev-parse HEAD)
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath \
+  -ldflags "-X main.version=0.1.0-rc17 -X main.commit=$commit" \
+  -o dist/fetchlane-linux-amd64 ./cmd/fetchlane
+(cd dist && sha256sum fetchlane-linux-amd64 > SHA256SUMS)
+dist/fetchlane-linux-amd64 version
+```
+
+应用内切回旧方式可设置 `parallel_download=false`、关闭 `cli_download_fallback`，然后重启。回退到 RC16 时，先等待并行尝试完成或取消并等待停止与清理。切回原二进制和旧配置，保留当前数据库和成品。RC16 的配置文件不包含本节新增字段。启动前用旧二进制核对 14 项迁移，随后复查健康、已完成任务、成品 SHA-256 和 Range。迁移记录与已登记数据保持原状。保存待核对任务的尝试 ID 及授权侧临时目录，避免切回后重复转存。
+
+### 计量与证据
+
+- 从应用日志按任务 ID 查 `Baidu transfer stage`。`transferred` 记录转存时间，`official_metadata` 记录官方文件核对耗时。`verified` 同时记录 `body_started_at`、`body_finished_at`、`verified_at`、`body_ms`、字节数、分片数、重试数、签名域名与节点传输统计。`used_cli` 为 `true` 时另列 CLI 回退。保存已确认使用的分片范围和摘要，待现场验收后回收成品及远端专属副本。
+- 从管理员审计或 SQLite 只读副本取同一任务的 `baidu_submitted` 和 `baidu_published`。两条记录的 `detail.at_ms` 为 Unix 毫秒。差值为端到端耗时。`baidu_published` 包含交付阶段 `publish_ms` 和成品字节数。用成品字节数除以端到端秒数及 `10^6` 得到端到端 MB/s，正文速率同理。
+- 从宿主同一时间窗采集实际数据 TCP 流，包括空闲池、TLS 建连和异常重试。任务日志保留百度原始码、`hitcode`、`upstream_request_id` 和 HTTP 状态。签名地址和授权凭据由适配器持有。
+
+[百度开放平台分片说明](https://help.baidu.com/question?class=0&id=1002150&prod_id=257) · [官方 Go SDK 下载接口](https://pkg.go.dev/github.com/baidu-netdisk/baidu-drive-sdk-go/baidudriver/api) · [bdpan 转存命令](https://github.com/baidu-netdisk/bdpan-storage/blob/main/skills/baidu-drive/reference/bdpan-commands.md)

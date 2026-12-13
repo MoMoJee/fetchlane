@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"os"
 	"path"
@@ -143,6 +144,7 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 	if err := tx.Commit(); err != nil || !accepted {
 		return err
 	}
+	publishStarted := time.Now()
 	for i := range ready {
 		if err := ctx.Err(); err != nil {
 			return err
@@ -183,7 +185,19 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 	if _, err := tx.ExecContext(ctx, `INSERT INTO staging_cleanup(backend,attempt_id,cleanup_after,staging_volume,staging_map) VALUES(?,?,?,?,?) ON CONFLICT(attempt_id) DO NOTHING`, w.backend, w.attempt, time.Now().Unix(), stagingVolume(w.volume), w.mapping); err != nil {
 		return err
 	}
-	return tx.Commit()
+	if w.backend == "baidu" {
+		published := time.Now()
+		if _, err := tx.ExecContext(ctx, `INSERT INTO audit_events(action,subject_id,created_at,detail_json) VALUES('baidu_published',?,?,json_object('at_ms',?,'bytes',?,'publish_ms',?))`, w.id, published.Unix(), published.UnixMilli(), total, published.Sub(publishStarted).Milliseconds()); err != nil {
+			return err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	if w.backend == "baidu" {
+		slog.Info("Baidu transfer stage", "task_id", w.id, "attempt_id", w.attempt, "stage", "published", "publish_ms", time.Since(publishStarted).Milliseconds(), "bytes", total)
+	}
+	return nil
 }
 
 func publishFile(source, target *os.Root, rel string, expected int64) (string, error) {
@@ -470,6 +484,10 @@ func (s Service) cleanupStaleAttempts(ctx context.Context) error {
 	if err := s.checkAttemptStorage(volume); err != nil {
 		return err
 	}
+	if err := s.cleanupProviderAttempt(ctx, backend, attempt, volume); err != nil {
+		_, _ = s.DB.ExecContext(ctx, `UPDATE staging_cleanup SET cleanup_after=? WHERE attempt_id=?`, time.Now().Add(time.Minute).Unix(), attempt)
+		return err
+	}
 	if err := s.cleanAttempt(backend, attempt, volume, mapping); err != nil {
 		_, _ = s.DB.ExecContext(ctx, `UPDATE staging_cleanup SET cleanup_after=? WHERE attempt_id=?`, time.Now().Add(time.Minute).Unix(), attempt)
 		return err
@@ -486,4 +504,21 @@ func (s Service) cleanupStaleAttempts(ctx context.Context) error {
 		return err
 	}
 	return tx.Commit()
+}
+
+func (s Service) cleanupProviderAttempt(ctx context.Context, backend, id, volume string) error {
+	for _, e := range s.Engines {
+		if e.ID != backend {
+			continue
+		}
+		adapter := e.Adapter
+		if volume == raidVolume {
+			adapter = e.RAIDAdapter
+		}
+		if cleaner, ok := adapter.(downloaders.AttemptCleaner); ok {
+			return cleaner.CleanupAttempt(ctx, id)
+		}
+		break
+	}
+	return nil
 }

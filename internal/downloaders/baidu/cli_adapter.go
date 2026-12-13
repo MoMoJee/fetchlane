@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"math"
 	"net/url"
 	"os"
@@ -28,11 +29,13 @@ const cliPart = ".fetchlane-baidu.partial"
 // CLIAdapter accepts share links only. The administrator's existing cloud files
 // are not exposed by path or ID with this backend.
 type CLIAdapter struct {
-	execute func(context.Context, time.Duration, []string, ...string) (json.RawMessage, error)
-	ssd     string
-	cleanup bool
-	mu      sync.Mutex
-	jobs    map[string]*cliJob
+	execute  func(context.Context, time.Duration, []string, ...string) (json.RawMessage, error)
+	ssd      string
+	cleanup  bool
+	official *parallelEngine
+	fallback bool
+	mu       sync.Mutex
+	jobs     map[string]*cliJob
 }
 
 type cliJob struct {
@@ -48,13 +51,17 @@ type cliJob struct {
 }
 
 type cliFile struct {
-	Path string `json:"path"`
-	Size int64  `json:"size"`
-	MD5  string `json:"md5"`
-	Dir  bool   `json:"isdir"`
+	Path     string          `json:"path"`
+	ID       json.RawMessage `json:"fs_id,omitempty"`
+	StringID string          `json:"fsid,omitempty"`
+	Size     int64           `json:"size"`
+	MD5      string          `json:"md5"`
+	Dir      bool            `json:"isdir"`
 }
 
 type cliManifest struct {
+	Report          transferReport       `json:"report,omitzero"`
+	UsedCLI         bool                 `json:"used_cli,omitempty"`
 	TransferStarted bool                 `json:"transfer_started"`
 	TransferDone    bool                 `json:"transfer_done"`
 	Files           []cliFile            `json:"files,omitempty"`
@@ -67,14 +74,27 @@ func NewCLIAdapter(executable, config, ssd string, cleanup bool) *CLIAdapter {
 	return &CLIAdapter{execute: cli.run, ssd: ssd, cleanup: cleanup, jobs: make(map[string]*cliJob)}
 }
 
+func NewParallelAdapter(client *Client, executable, config, ssd string, cleanup, fallback bool) *CLIAdapter {
+	a := NewCLIAdapter(executable, config, ssd, cleanup)
+	if executable != "" {
+		client.transferRoot = cliInbox
+	}
+	a.official = newParallelEngine(client, &productionBudget)
+	a.fallback = fallback
+	return a
+}
+
 func (a *CLIAdapter) Submit(ctx context.Context, attempt downloaders.Attempt) (downloaders.Observation, error) {
-	if !attemptName.MatchString(attempt.ID) || attempt.ID != attempt.Folder || attempt.Source.Kind != "baidu_share" {
+	if !attemptName.MatchString(attempt.ID) || attempt.ID != attempt.Folder || (attempt.Source.Kind != "baidu_share" && (a.official == nil || (attempt.Source.Kind != "baidu_path" && attempt.Source.Kind != "baidu_file_id"))) {
 		return downloaders.Observation{}, &downloaders.Unsubmitted{Err: errors.New("invalid Baidu share attempt")}
 	}
-	u, err := url.Parse(attempt.Source.URL)
-	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Hostname() == "" {
-		return downloaders.Observation{}, &downloaders.Unsubmitted{Err: errors.New("invalid Baidu share URL")}
+	if attempt.Source.Kind == "baidu_share" {
+		u, err := url.Parse(attempt.Source.URL)
+		if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.User != nil || u.Hostname() == "" {
+			return downloaders.Observation{}, &downloaders.Unsubmitted{Err: errors.New("invalid Baidu share URL")}
+		}
 	}
+
 	a.mu.Lock()
 	if a.jobs[attempt.ID] != nil {
 		a.mu.Unlock()
@@ -106,7 +126,7 @@ func (a *CLIAdapter) Query(_ context.Context, id string) (downloaders.Observatio
 	o := downloaders.Observation{JobID: id, Phase: "running", Bytes: j.bytes.Load(), Total: j.total.Load()}
 	if state := j.state.Load(); state != nil {
 		o.NativeState = *state
-		if *state == "downloading" {
+		if *state == "cli_downloading" || (a.official == nil && *state == "downloading") {
 			if info, err := os.Lstat(filepath.Join(a.ssd, id, cliPart)); err == nil && info.Mode().IsRegular() {
 				o.Bytes = min(o.Total, o.Bytes+info.Size())
 			}
@@ -117,7 +137,7 @@ func (a *CLIAdapter) Query(_ context.Context, id string) (downloaders.Observatio
 	}
 	j.sampleMu.Lock()
 	if now := time.Now(); j.sampleTime.IsZero() || now.Sub(j.sampleTime) >= 500*time.Millisecond {
-		if !j.sampleTime.IsZero() && o.Bytes >= j.sampleBytes && o.NativeState == "downloading" {
+		if !j.sampleTime.IsZero() && o.Bytes >= j.sampleBytes && (o.NativeState == "downloading" || o.NativeState == "cli_downloading") {
 			speed := int64(float64(o.Bytes-j.sampleBytes) / now.Sub(j.sampleTime).Seconds())
 			o.Speed, o.SpeedSource = &speed, "staging_delta"
 		}
@@ -193,23 +213,7 @@ func loadCLIManifest(folder *os.Root) (cliManifest, error) {
 }
 
 func saveCLIManifest(folder *os.Root, m cliManifest) error {
-	raw, err := json.Marshal(m)
-	if err != nil {
-		return err
-	}
-	const temp = cliReceipt + ".tmp"
-	f, err := folder.OpenFile(temp, os.O_WRONLY|os.O_CREATE|os.O_TRUNC, 0600)
-	if err != nil {
-		return err
-	}
-	_, err = f.Write(raw)
-	if err == nil {
-		err = f.Sync()
-	}
-	if err = errors.Join(err, f.Close()); err != nil {
-		return err
-	}
-	return folder.Rename(temp, cliReceipt)
+	return saveAtomicJSON(folder, cliReceipt, m)
 }
 
 func (a *CLIAdapter) downloadShare(ctx context.Context, attempt downloaders.Attempt, j *cliJob) error {
@@ -240,56 +244,20 @@ func (a *CLIAdapter) downloadShare(ctx context.Context, attempt downloaders.Atte
 		return nil
 	}
 	remote := cliInbox + "/" + attempt.ID
-	if !m.TransferDone {
-		if m.TransferStarted {
-			return httpapi.NewProblem(409, "baidu_transfer_unconfirmed", "Baidu transfer was interrupted before confirmation")
-		}
-		m.TransferStarted = true
-		if err := saveCLIManifest(folder, m); err != nil {
+	isShare := attempt.Source.Kind == "baidu_share"
+	if isShare {
+		if err := a.prepareShare(ctx, attempt, j, folder, &m, remote); err != nil {
 			return err
 		}
-		j.state.Store(new("transferring"))
-		args := []string{"transfer", "--dir", remote}
-		if attempt.Source.ExtractionCode != "" {
-			args = append(args, "--pwd="+attempt.Source.ExtractionCode)
-		}
-		data, err := a.execute(ctx, 10*time.Minute, []string{attempt.Source.URL, attempt.Source.ExtractionCode}, append(args, attempt.Source.URL)...)
-		if err == nil {
-			var state cliState
-			if err := json.Unmarshal(data, &state); err != nil {
-				return err
-			}
-			if state.Status == "submitted" || state.Status == "pending" {
-				message := state.Message
-				if len(state.TaskID) != 0 && string(state.TaskID) != "null" {
-					message = strings.TrimSpace(message + " task_id=" + string(state.TaskID))
-				}
-				err = cliProblem(nil, nil, state.HTTPStatus, state, message, []string{attempt.Source.URL, attempt.Source.ExtractionCode})
-			}
-		}
-		if err != nil {
-			if errors.As(err, &m.Failure) {
-				_ = saveCLIManifest(folder, m)
-			}
-			return err
-		}
-		m.TransferDone = true
-		if err := saveCLIManifest(folder, m); err != nil {
-			return err
-		}
-	}
-	if len(m.Files) == 0 {
-		m.Files, err = a.listFiles(ctx, remote)
+	} else {
+		f, err := a.official.api.metadata(ctx, attempt.Source, attempt.ID, false)
 		if err != nil {
 			return err
 		}
-		if len(m.Files) == 0 {
-			return httpapi.NewProblem(502, "baidu_empty_transfer", "Baidu transfer contains no files")
-		}
-		if err := saveCLIManifest(folder, m); err != nil {
-			return err
-		}
+		remote = path.Dir(f.Path)
+		m.Files = []cliFile{{Path: f.Path, Size: f.Size, MD5: f.MD5, ID: f.ID}}
 	}
+
 	for _, f := range m.Files {
 		if f.Size < 0 || f.Size > math.MaxInt64-j.total.Load() {
 			return httpapi.NewProblem(502, "baidu_file_size", "Baidu returned an invalid file size")
@@ -309,24 +277,116 @@ func (a *CLIAdapter) downloadShare(ctx context.Context, attempt downloaders.Atte
 			return err
 		}
 		slashName := filepath.ToSlash(name)
-		if !matchesCLIFile(ctx, folder, name, f) {
+		if matchesCLIFile(ctx, folder, name, f) {
+			j.bytes.Add(f.Size)
+		} else if a.official != nil {
+			err := a.fetchOfficial(ctx, attempt, j, folder, name, f, isShare, &m)
+			if err != nil {
+				if !isShare || !a.fallback || !mayCLIFallback(err) || ctx.Err() != nil {
+					return err
+				}
+				m.UsedCLI = true
+				j.state.Store(new("cli_downloading"))
+				logBaiduStage(attempt, "cli_fallback", map[string]any{"error": diagnosticForLog(err)})
+				if cleanupErr := dropRangePartial(folder); cleanupErr != nil {
+					return errors.Join(err, cleanupErr)
+				}
+				if cliErr := a.fetchFile(ctx, folder, filepath.Join(a.ssd, attempt.Folder, cliPart), name, f); cliErr != nil {
+					return errors.Join(cliErr, err)
+				}
+				j.bytes.Add(f.Size)
+			}
+		} else {
 			if err := a.fetchFile(ctx, folder, filepath.Join(a.ssd, attempt.Folder, cliPart), name, f); err != nil {
 				return err
 			}
+			j.bytes.Add(f.Size)
 		}
-		j.bytes.Add(f.Size)
 		outputs = append(outputs, downloaders.Output{RelativePath: attempt.Folder + "/" + slashName, Size: f.Size})
 	}
 	m.Outputs = outputs
 	if err := saveCLIManifest(folder, m); err != nil {
 		return err
 	}
-	if a.cleanup {
+	if a.cleanup && isShare && a.official == nil {
 		// The CLI receives only a generated attempt directory under the service's inbox.
 		// Delivery is already recoverable from the local receipt if remote cleanup fails.
 		_, _ = a.execute(ctx, 45*time.Second, nil, "rm", "--force", remote)
 	}
+	if a.official != nil {
+		metrics := map[string]any{"report": m.Report, "used_cli": m.UsedCLI}
+		if !m.Report.First.IsZero() && m.Report.Last.After(m.Report.First) {
+			duration := m.Report.Last.Sub(m.Report.First)
+			metrics["body_ms"] = duration.Milliseconds()
+			metrics["body_bytes_per_second"] = float64(m.Report.Bytes) / duration.Seconds()
+		}
+		logBaiduStage(attempt, "verified", metrics)
+	}
 	return nil
+}
+
+func (a *CLIAdapter) prepareShare(ctx context.Context, attempt downloaders.Attempt, j *cliJob, folder *os.Root, m *cliManifest, remote string) error {
+	if !m.TransferDone {
+		if m.TransferStarted {
+			return httpapi.NewProblem(409, "baidu_transfer_unconfirmed", "Baidu transfer was interrupted before confirmation")
+		}
+		m.TransferStarted = true
+		if err := saveCLIManifest(folder, *m); err != nil {
+			return err
+		}
+		j.state.Store(new("transferring"))
+		started := time.Now()
+		args := []string{"transfer", "--dir", remote}
+		if attempt.Source.ExtractionCode != "" {
+			args = append(args, "--pwd="+attempt.Source.ExtractionCode)
+		}
+		data, err := a.execute(ctx, 10*time.Minute, []string{attempt.Source.URL, attempt.Source.ExtractionCode}, append(args, attempt.Source.URL)...)
+		if err == nil {
+			var state cliState
+			if err := json.Unmarshal(data, &state); err != nil {
+				return err
+			}
+			if state.Status == "submitted" || state.Status == "pending" {
+				j.state.Store(new("waiting_transfer"))
+				message := state.Message
+				if len(state.TaskID) != 0 && string(state.TaskID) != "null" {
+					message = strings.TrimSpace(message + " task_id=" + string(state.TaskID))
+				}
+				err = cliProblem(nil, nil, state.HTTPStatus, state, message, []string{attempt.Source.URL, attempt.Source.ExtractionCode})
+			}
+		}
+		if err != nil {
+			if errors.As(err, &m.Failure) {
+				_ = saveCLIManifest(folder, *m)
+			}
+			return err
+		}
+		m.TransferDone = true
+		if a.official != nil {
+			logBaiduStage(attempt, "transferred", map[string]any{"duration_ms": time.Since(started).Milliseconds()})
+		}
+		if err := saveCLIManifest(folder, *m); err != nil {
+			return err
+		}
+	}
+	if len(m.Files) == 0 {
+		var err error
+		m.Files, err = a.listFiles(ctx, remote)
+		if err != nil {
+			return err
+		}
+		if len(m.Files) == 0 {
+			return httpapi.NewProblem(502, "baidu_empty_transfer", "Baidu transfer contains no files")
+		}
+		if err := saveCLIManifest(folder, *m); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func logBaiduStage(attempt downloaders.Attempt, stage string, detail map[string]any) {
+	slog.Info("Baidu transfer stage", "task_id", attempt.TaskID, "attempt_id", attempt.ID, "stage", stage, "detail", detail)
 }
 
 func localCLIPath(base, cloudPath string) (string, error) {

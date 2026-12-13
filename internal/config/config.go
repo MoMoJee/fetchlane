@@ -81,6 +81,9 @@ type Xunlei struct {
 }
 
 type Baidu struct {
+	ParallelDownload    bool   `json:"parallel_download"`
+	OAuthTokenFile      string `json:"oauth_token_file"`
+	CLIDownloadFallback bool   `json:"cli_download_fallback"`
 	CLIPath             string `json:"cli_path"`
 	CLIConfig           string `json:"cli_config"`
 	CLICleanup          bool   `json:"cli_cleanup"`
@@ -211,16 +214,26 @@ func (s Settings) validate() error {
 	}
 	b := s.Downloaders.Baidu
 	if b.CLIPath != "" || b.CLIConfig != "" {
-		if !filepath.IsAbs(b.CLIPath) || !filepath.IsAbs(b.CLIConfig) || b.AppRoot != "/apps/bdpan/FetchLane/inbox" || b.ShareBroker != "" {
+		if !filepath.IsAbs(b.CLIPath) || !filepath.IsAbs(b.CLIConfig) || !validBaiduCLIRoot(b.AppRoot, b.ParallelDownload) || b.ShareBroker != "" {
 			return fmt.Errorf("Baidu CLI requires absolute executable and config paths, the FetchLane inbox, and no share broker")
 		}
 	}
 	if b.Enabled && b.Slots < 1 {
 		return fmt.Errorf("enabled Baidu requires at least one slot")
 	}
-	if b.Enabled && b.CLIPath == "" && (b.AppRoot == "" || b.UserAgent == "" || os.Getenv(b.AccessTokenEnv) == "") {
-		return fmt.Errorf("enabled Baidu requires app root, User-Agent and OAuth credential reference")
+	if b.OAuthTokenFile != "" && (!filepath.IsAbs(b.OAuthTokenFile) || b.AccessTokenEnv != "") {
+		return fmt.Errorf("Baidu OAuth file must be absolute and exclusive with access_token_env")
 	}
+	if b.CLIDownloadFallback && (!b.ParallelDownload || b.CLIPath == "") {
+		return fmt.Errorf("Baidu CLI fallback requires parallel download and CLI configuration")
+	}
+	if b.ParallelDownload && b.ShareBroker != "" {
+		return fmt.Errorf("Baidu parallel share requires bdpan CLI")
+	}
+	if b.Enabled && (b.CLIPath == "" || b.ParallelDownload) && (b.AppRoot == "" || b.UserAgent == "" || (b.OAuthTokenFile == "" && os.Getenv(b.AccessTokenEnv) == "")) {
+		return fmt.Errorf("enabled Baidu official API requires app root, User-Agent and OAuth credential reference")
+	}
+
 	a := s.Downloaders.Aria2
 	if a.Enabled && (a.Endpoint == "" || a.RemoteRoot == "" || a.Slots < 1 || os.Getenv(a.SecretEnv) == "") {
 		return fmt.Errorf("enabled aria2 requires RPC endpoint, remote root, slots and credential reference")
@@ -440,4 +453,9 @@ func writable(folder string) error {
 		return closeErr
 	}
 	return removeErr
+}
+
+func validBaiduCLIRoot(root string, parallel bool) bool {
+	const inbox = "/apps/bdpan/FetchLane/inbox"
+	return root == inbox || parallel && (root == "/apps/bdpan" || root == "/apps/bdpan/FetchLane")
 }

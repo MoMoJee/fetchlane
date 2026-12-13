@@ -67,6 +67,9 @@ func (s Service) finishStoppedAttempt(ctx context.Context, w work, nativeDiagnos
 	if err := s.checkAttemptStorage(w.volume); err != nil {
 		return s.recordDiagnostic(ctx, w, err)
 	}
+	if err := s.cleanupProviderAttempt(ctx, w.backend, w.attempt, w.volume); err != nil {
+		return s.recordDiagnostic(ctx, w, err)
+	}
 	if err := s.cleanAttempt(w.backend, w.attempt, w.volume, w.mapping); err != nil {
 		return s.recordDiagnostic(ctx, w, err)
 	}

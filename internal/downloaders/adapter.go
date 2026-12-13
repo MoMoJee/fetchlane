@@ -21,10 +21,11 @@ type Source struct {
 }
 
 type Attempt struct {
-	ID      string
-	TaskID  string
-	Source  Source
-	Options map[string]json.RawMessage
+	ID       string
+	TaskID   string
+	Priority int
+	Source   Source
+	Options  map[string]json.RawMessage
 	// BeforeSubmit commits a fence before the first native task mutation.
 	BeforeSubmit func(context.Context) error
 	// ReserveBytes admits a known total before an adapter starts writing payload data.
@@ -65,3 +66,8 @@ type Unsubmitted struct {
 
 func (e *Unsubmitted) Error() string { return e.Err.Error() }
 func (e *Unsubmitted) Unwrap() error { return e.Err }
+
+// AttemptCleaner removes provider-side staging after the attempt has stopped.
+type AttemptCleaner interface {
+	CleanupAttempt(context.Context, string) error
+}

@@ -234,7 +234,8 @@ func (s Service) create(ctx context.Context, owner, key string, input createInpu
 			return Task{}, err
 		}
 		taskID = httpapi.RequestID()
-		now := time.Now().Unix()
+		created := time.Now()
+		now := created.Unix()
 		stored := struct {
 			downloaders.Source
 			OriginalURL string `json:"original_url,omitempty"`
@@ -248,6 +249,11 @@ func (s Service) create(ctx context.Context, owner, key string, input createInpu
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO tasks(id,owner_id,source_json,requested_backend,attempt_id,state,created_at,updated_at,source_host,options_json) VALUES(?,?,?,?,?,'queued',?,?,?,?)`, taskID, owner, encoded, input.Selection.Backend, httpapi.RequestID(), now, now, sourceHost(input.Source), options); err != nil {
 			return Task{}, err
+		}
+		if strings.HasPrefix(input.Source.Kind, "baidu_") {
+			if _, err := tx.ExecContext(ctx, `INSERT INTO audit_events(actor_id,action,subject_id,created_at,detail_json) VALUES(?,'baidu_submitted',?,?,json_object('at_ms',?))`, owner, taskID, now, created.UnixMilli()); err != nil {
+				return Task{}, err
+			}
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO task_idempotency VALUES(?,'create',?,?,?)`, owner, key, hash, taskID); err != nil {
 			return Task{}, err

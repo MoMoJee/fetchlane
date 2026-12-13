@@ -664,6 +664,8 @@ export interface components {
             role: "user" | "admin";
         };
         Problem: {
+            upstream_request_id?: string | number;
+            hitcode?: string | number;
             code: string | number;
             errno?: string | number;
             raw_message?: string;
