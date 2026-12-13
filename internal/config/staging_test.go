@@ -83,6 +83,19 @@ func TestSurgeRequiresPublicEgressAndDedicatedMappings(t *testing.T) {
 	if err := settings.CheckStorage(); err != nil {
 		t.Fatal(err)
 	}
+	surge := &settings.Downloaders.Surge
+	surge.ViewTurboEndpoint = "http://127.0.0.1:39002"
+	surge.ViewTurboTokenEnv = "FETCHLANE_TEST_VIEW_READ"
+	surge.ViewTurboWriteTokenEnv = "FETCHLANE_TEST_VIEW_WRITE"
+	t.Setenv(surge.ViewTurboTokenEnv, "same")
+	t.Setenv(surge.ViewTurboWriteTokenEnv, "same")
+	if err := settings.validate(); err == nil || !strings.Contains(err.Error(), "separate from status reads") {
+		t.Fatalf("shared read/write token accepted: %v", err)
+	}
+	t.Setenv(surge.ViewTurboWriteTokenEnv, "different")
+	if err := settings.validate(); err != nil {
+		t.Fatal(err)
+	}
 	settings.Downloaders.Surge.RAID.LocalRoot = ssd
 	if err := settings.CheckStorage(); err == nil {
 		t.Fatal("overlapping SSD and RAID mappings accepted")

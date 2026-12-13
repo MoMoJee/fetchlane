@@ -283,6 +283,9 @@ func (s Settings) validate() error {
 		if !sg.Enabled || !surge.ManagementURL(sg.ViewTurboEndpoint) || os.Getenv(sg.ViewTurboTokenEnv) == "" || (sg.ViewTurboWriteTokenEnv != "" && os.Getenv(sg.ViewTurboWriteTokenEnv) == "") {
 			return fmt.Errorf("ViewTurbo health requires enabled Surge, a management endpoint and configured credential references")
 		}
+		if sg.ViewTurboWriteTokenEnv != "" && os.Getenv(sg.ViewTurboWriteTokenEnv) == os.Getenv(sg.ViewTurboTokenEnv) {
+			return fmt.Errorf("ViewTurbo operations require a credential separate from status reads")
+		}
 	}
 	health := os.Getenv(s.Server.DownloaderHealthTokenEnv)
 	if health != "" && (health == os.Getenv(sg.ViewTurboTokenEnv) || health == os.Getenv(sg.ViewTurboWriteTokenEnv) || health == os.Getenv(sg.TokenEnv)) {

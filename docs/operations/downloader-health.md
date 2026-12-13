@@ -44,4 +44,4 @@ Surge `pool` 取 `healthy`、`degraded`（有单节点失败证据）、`all_fai
 
 ViewTurbo `0.2.0`（`ddcca3b`）发布的节点能力为只读，`nodeSwitch`、`nodeFailover` 和确切的失效检测均关闭。只读候选可做合法凭据检查、仅宿主采集与状态展示验收。上线节点切换需先在隔离已登录会话中开放并验证写契约，再验收双向实际切换、端到端探针、失败回退、全坏与恢复告警、同任务单份交付。当前版本的多候选全坏不能由单个活动节点的失败复现。
 
-FetchLane 写流程另要求单独配置 `viewturbo_operation_token_env`，并要求上游明确声明相应能力及 `nodeOperationVersion: 1`。候选接线使用 `POST /v1/node-operations`、`GET /v1/node-operations/{id}`。上游须按同一操作 ID 持久去重、拒绝并行变更，并返回可核对的最终状态和实际节点。自动恢复须按健康证据和配置顺序逐个实际探测有限候选。该接线待上游实现和共同确认，现有只读接口始终保留。
+FetchLane 写流程另要求单独配置 `viewturbo_operation_token_env`，并要求上游明确声明相应能力及 `nodeOperationVersion: 1`。候选接线使用 `POST /v1/node-operations`、`GET /v1/node-operations/{id}`。上游须按同一操作 ID 持久去重、拒绝并行变更，并返回可核对的最终状态和实际节点。自动恢复须按健康证据和配置顺序逐个实际探测有限候选。上游实验路由与本方案一致。正式能力启用与实机验收见[节点操作候选交接](surge-node-acceptance.md)。

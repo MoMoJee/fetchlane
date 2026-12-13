@@ -150,7 +150,7 @@ func TestSurgeSwitchFencesAdmissionAndReconcilesAfterRestart(t *testing.T) {
 		t.Fatal("restart opened the gate before reconciliation")
 	}
 	view.result = surge.NodeOperationResult{State: "succeeded", ActualID: target}
-	if err := restarted.tick(ctx); err != nil || restarted.Ready() || len(view.requests) != 1 || view.requests[0].ID != id {
+	if err := restarted.tick(ctx); err != nil || restarted.Ready() || len(view.requests) != 1 || view.requests[0].ID != id || view.requests[0].RestoreID != view.snapshot.Status.CurrentID {
 		t.Fatal(err, view.requests)
 	}
 	afterAuthorization := time.Unix(*restarted.latest.Load().Authorized+1, 0).UTC()
@@ -241,5 +241,31 @@ func TestSurgeUnverifiedExitFenceSurvivesNewDrainFailure(t *testing.T) {
 	view.snapshot.Status.CurrentID = previous
 	if !restarted.Ready() {
 		t.Fatal("verified original exit did not recover")
+	}
+}
+
+func TestSurgeSwitchDoesNotOfferUnconfiguredExitForRestore(t *testing.T) {
+	ctx := context.Background()
+	s, _, mux := setup(t)
+	admin, _, _ := login(t, s, mux, "surge-unconfigured", "admin")
+	view := &testSurgeView{snapshot: testViewSnapshot()}
+	view.snapshot.Nodes[0].Candidate = false
+	control := &SurgeControl{db: s.DB, view: view, basicReady: func() bool { return true }}
+	if err := control.tick(ctx); err != nil {
+		t.Fatal(err)
+	}
+	id := strings.Repeat("d", 32)
+	if _, err := control.enqueue(ctx, id, admin.ID, "manual", view.snapshot.Nodes[1].ID); err != nil {
+		t.Fatal(err)
+	}
+	if err := control.tick(ctx); err != nil || control.latest.Load().State != "authorized" {
+		t.Fatal(err, control.latest.Load())
+	}
+	view.result = surge.NodeOperationResult{State: "failed", ActualID: view.snapshot.Status.CurrentID, RequiresVerification: true}
+	if err := control.tick(ctx); err != nil || len(view.requests) != 1 {
+		t.Fatal(err, view.requests)
+	}
+	if view.requests[0].RestoreID != "" || control.Ready() {
+		t.Fatal(view.requests, "unverified former exit was reopened")
 	}
 }

@@ -115,7 +115,9 @@ func (c *SurgeControl) nodeFence(view surge.ViewSnapshot, op *surgeOperation) bo
 	// After an authorized write, only a verified return to the former exit or
 	// a subsequent verified operation can clear the fence.
 	lastWrite := c.lastWrite.Load()
-	return op.active() || (lastWrite != nil && lastWrite.State == "failed" && !observedExit(view, lastWrite.Previous, *lastWrite.Authorized))
+	// A failed receipt can describe a partially applied operation. Require an
+	// observation newer than the receipt before reopening the former exit.
+	return op.active() || (lastWrite != nil && lastWrite.State == "failed" && (lastWrite.Finished == nil || !observedExit(view, lastWrite.Previous, *lastWrite.Finished)))
 }
 
 func observedExit(view surge.ViewSnapshot, node string, since int64) bool {
@@ -213,6 +215,9 @@ func (c *SurgeControl) tick(ctx context.Context) error {
 	if !surge.NodeID.MatchString(actual) {
 		actual = ""
 	}
+	if result.RequiresVerification && (result.State == "succeeded" || result.State == "restored") {
+		return c.transition(ctx, *op, "failed", "upstream_operation_failed", actual)
+	}
 	switch result.State {
 	case "succeeded":
 		if (op.Mode == "manual" && actual != op.Target) || !observedExit(view, actual, *op.Authorized) {
@@ -250,20 +255,16 @@ func (c *SurgeControl) enqueue(ctx context.Context, id, actor, mode, target stri
 	if !operationSupport(view, mode) || !surge.Fresh(view.Status.SampledAt, time.Now()) || view.Status.Session == "waiting_for_login" || view.Status.Session == "reauthentication_required" {
 		return nil, httpapi.NewProblem(409, "node_switch_unavailable", "ViewTurbo node switching is unavailable")
 	}
-	if mode == "manual" && (target == view.Status.CurrentID || !slices.ContainsFunc(view.Nodes, func(n surge.NodeHealth) bool { return n.ID == target && n.Health != "unhealthy" })) {
+	if mode == "manual" && (target == view.Status.CurrentID || !slices.ContainsFunc(view.Nodes, func(n surge.NodeHealth) bool { return n.ID == target && n.Candidate && n.Health != "unhealthy" })) {
 		return nil, httpapi.NewProblem(409, "node_not_selectable", "The selected node is no longer eligible")
 	}
-	restore := ""
-	if view.Status.Ready != nil && *view.Status.Ready {
-		restore = view.Status.CurrentID
-	}
-	op := surgeOperation{ID: id, Actor: actor, Mode: mode, Target: target, Previous: view.Status.CurrentID, Restore: restore, State: "draining", Reason: "draining_attempts", Created: time.Now().Unix()}
+	op := surgeOperation{ID: id, Actor: actor, Mode: mode, Target: target, Previous: view.Status.CurrentID, State: "draining", Reason: "draining_attempts", Created: time.Now().Unix()}
 	tx, err := c.db.BeginTx(ctx, nil)
 	if err != nil {
 		return nil, err
 	}
 	defer tx.Rollback()
-	if _, err = tx.ExecContext(ctx, `INSERT INTO surge_node_operations(id,actor_id,mode,target_node_id,previous_node_id,restore_node_id,state,reason,created_at) VALUES(?,?,?,?,?,?,?,?,?)`, id, actor, mode, target, op.Previous, restore, op.State, op.Reason, op.Created); err != nil {
+	if _, err = tx.ExecContext(ctx, `INSERT INTO surge_node_operations(id,actor_id,mode,target_node_id,previous_node_id,restore_node_id,state,reason,created_at) VALUES(?,?,?,?,?,?,?,?,?)`, id, actor, mode, target, op.Previous, "", op.State, op.Reason, op.Created); err != nil {
 		return nil, err
 	}
 	if err := auditSurge(ctx, tx, op); err != nil {
@@ -302,6 +303,16 @@ func (c *SurgeControl) drain(ctx context.Context, op surgeOperation, view surge.
 	if view.Status.Session == "waiting_for_login" || view.Status.Session == "reauthentication_required" {
 		return nil
 	}
+	if op.Mode == "manual" && !slices.ContainsFunc(view.Nodes, func(n surge.NodeHealth) bool {
+		return n.ID == op.Target && n.Candidate && n.Health != "unhealthy"
+	}) {
+		return c.transition(ctx, op, "failed", "node_not_selectable", view.Status.CurrentID)
+	}
+	if observedExit(view, op.Previous, 0) && slices.ContainsFunc(view.Nodes, func(n surge.NodeHealth) bool {
+		return n.ID == op.Previous && n.Candidate
+	}) {
+		op.Restore = op.Previous
+	}
 	return c.transition(ctx, op, "authorized", "verifying_exit", view.Status.CurrentID)
 }
 
@@ -318,7 +329,7 @@ func (c *SurgeControl) transition(ctx context.Context, op surgeOperation, state,
 	} else if op.Authorized == nil {
 		op.Authorized = &now
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE surge_node_operations SET state=?,reason=?,actual_node_id=?,authorized_at=?,finished_at=? WHERE id=?`, state, reason, actual, op.Authorized, op.Finished, op.ID); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE surge_node_operations SET state=?,reason=?,actual_node_id=?,restore_node_id=?,authorized_at=?,finished_at=? WHERE id=?`, state, reason, actual, op.Restore, op.Authorized, op.Finished, op.ID); err != nil {
 		return err
 	}
 	if err := auditSurge(ctx, tx, op); err != nil {

@@ -7,3 +7,7 @@
 - Surge 管理页展示实际节点、地区、候选健康、代理状态与登录状态。节点操作在派发排空后才可授权，按操作 ID 去重，重启后从 SQLite 对账。故障停止沿用现有取消与清理流程，恢复派发时保留任务 ID。
 - 新增百度 CLI、开放平台与迅雷的会话巡检，按实际下载路径门控明确失效。受限采集入口使用独立 Bearer 凭据。 [健康采集契约](../operations/downloader-health.md)
 - 通过 Windows Go 和浏览器回归、Linux race，以及固定 ViewTurbo CLI 的空卷只读联调。真实手动切换、故障换节点和会话失效复验依赖上游开放能力。 [验证与待办](../plan/2026-12-14-01-downloader-session-node-health.md#实施记录)
+
+## 续作候选
+
+对齐 ViewTurbo 独立写令牌、配置池约束和回退目标约束。新增管理员网页往返切换、SHA-256 与故障原任务恢复的现场验收脚本。实际 FetchLane 进程和浏览器通过受控的写接口试件，ViewTurbo 宣告版本 `0` 时脚本在发起变更之前退出。 [候选部署、回滚与验收命令](../operations/surge-node-acceptance.md)

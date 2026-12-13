@@ -16,9 +16,10 @@ type NodeOperationRequest struct {
 }
 
 type NodeOperationResult struct {
-	ID       string `json:"id"`
-	State    string `json:"state"`
-	ActualID string `json:"actualNodeId"`
+	ID                   string `json:"id"`
+	State                string `json:"state"`
+	ActualID             string `json:"actualNodeId"`
+	RequiresVerification bool   `json:"requiresVerification"`
 }
 
 func (v *ViewTurbo) NodeOperation(ctx context.Context, request NodeOperationRequest) (NodeOperationResult, error) {

@@ -131,7 +131,7 @@ export function SurgeDownloaderHealth({ session }: { session: Session }) {
   const operation = health?.operation;
   const summary = health?.summary;
   const current = health?.nodes.find((node) => node.id === health.current_node_id);
-  const candidates = health?.nodes.filter((node) => !node.active && node.health !== 'unhealthy') ?? [];
+  const candidates = health?.nodes.filter((node) => node.candidate && !node.active && node.health !== 'unhealthy') ?? [];
   const actualName = operation?.actual_node_id && (health?.nodes.find((node) => node.id === operation.actual_node_id)?.displayName
     || (operation.actual_node_id === health?.current_node_id ? health.current_node : '') || '名称未知');
   return (

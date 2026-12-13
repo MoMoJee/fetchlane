@@ -17,4 +17,4 @@
 | [2026-12-13-08-baidu-root-preflight-retry](2026-12-13-08-baidu-root-preflight-retry.md) | 百度根目录预检错误的有限退避 | ready | [需求登记](../changelog/2026-12-13-08-baidu-root-preflight-retry.md) |
 | [2026-12-13-09-baidu-progress-multi-file](2026-12-13-09-baidu-progress-multi-file.md) | 分开统计流式速率与验证进度，优化百度多文件调度。RC18 已上线，速率稳定性优化待实施 | ready | [需求登记](../changelog/2026-12-13-09-baidu-progress-multi-file.md) |
 | [2026-12-13-10-viewturbo-node-management](2026-12-13-10-viewturbo-node-management.md) | FetchLane 管理员面板切换 ViewTurbo 节点 | 下一阶段 | [需求登记](../changelog/2026-12-13-10-viewturbo-node-management.md) |
-| [2026-12-14-01-downloader-session-node-health](2026-12-14-01-downloader-session-node-health.md) | 下载器登录健康、ViewTurbo 节点管理与故障恢复 | 只读联调通过，节点写接口待上游 | [实施与验证](../changelog/2026-12-14-01-downloader-session-node-health.md) |
+| [2026-12-14-01-downloader-session-node-health](2026-12-14-01-downloader-session-node-health.md) | 下载器登录健康、ViewTurbo 节点管理与故障恢复 | 只读通过，节点操作验收候选待正式能力 | [实施与验证](../changelog/2026-12-14-01-downloader-session-node-health.md) |
