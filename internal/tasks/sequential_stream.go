@@ -132,6 +132,7 @@ func (b *sequenceBatch) sampleWrites(ctx context.Context) {
 func (b *sequenceBatch) allocate(ctx context.Context) {
 	defer close(b.ready)
 	started := time.Now()
+	var placement placementResult
 	err := b.root.RemoveAll(b.directory)
 	if err == nil {
 		err = b.root.MkdirAll(b.directory, 0700)
@@ -139,7 +140,7 @@ func (b *sequenceBatch) allocate(ctx context.Context) {
 	if err == nil {
 		scratch := filepath.Join(b.directory, "placement")
 		var temp string
-		b.file, temp, err = placeSequentialOutput(ctx, b.root, scratch, b.allocated)
+		b.file, temp, placement, err = placeSequentialOutput(ctx, b.root, scratch, b.allocated)
 		if err == nil {
 			err = b.root.Rename(temp, filepath.Join(b.directory, "data"))
 		}
@@ -158,7 +159,18 @@ func (b *sequenceBatch) allocate(ctx context.Context) {
 	if err != nil {
 		stage = "sequential_placement_unavailable"
 	}
-	slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", stage, "allocated_bytes", b.allocated, "duration_ms", time.Since(started).Milliseconds())
+	for i, candidate := range placement.attempts {
+		slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt,
+			"stage", "sequential_placement_candidate", "candidate", i+1, "outcome", candidate.outcome, placementLog(candidate.stats))
+	}
+	slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt,
+		"stage", stage, "allocated_bytes", b.allocated, "duration_ms", time.Since(started).Milliseconds(),
+		"probe_count", placement.probes, "best_probe_pct", placement.bestProbe.Weighted, "expanded_count", len(placement.attempts), placementLog(placement.selected))
+}
+
+func placementLog(s placementStats) slog.Attr {
+	return slog.Group("placement", "first_pct", s.First, "last_pct", s.Last, "min_pct", s.Min, "max_pct", s.Max,
+		"weighted_pct", s.Weighted, "bytes_in_front_15_pct", s.Front15, "extents", s.Extents, "physical_runs", s.Runs)
 }
 
 func (b *sequenceBatch) stage(ctx context.Context, stream downloaders.RangeStream) error {

@@ -149,10 +149,25 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 	schedule := &fileSchedule{limit: a.official.budget.limit, remaining: make(map[int]int), claimed: make(map[string]bool), links: make(map[string]queuedLink)}
 	schedule.smallPool = a.official.pool(attempt.Priority, min(maxParallelFiles, a.official.budget.limit), "", netip.Addr{})
 	defer schedule.smallPool.close()
-	results := make(chan fileResult, maxParallelFiles)
+	maxOpen := maxParallelFiles
+	earlyRelease := a.official.requests != nil || j.stageRanges != nil
+	if earlyRelease {
+		maxOpen += maxParallelFiles
+	}
+	results := make(chan fileResult, maxOpen)
+	bodyFinished := make(chan int, maxOpen)
+	receiving := make(map[int]bool, maxParallelFiles)
 	active, large := 0, 0
 	refusal := m.SelfShareRefusal
 	isLarge := func(index int) bool { return files[index].Size > 4*a.official.chunkSize }
+	leaveReceiving := func(index int) {
+		if receiving[index] {
+			delete(receiving, index)
+			if isLarge(index) {
+				large--
+			}
+		}
+	}
 	watermark := 0
 	var prefetch <-chan struct{}
 	topUp := func() {
@@ -194,6 +209,7 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 		ranges := int((max(entry.Size, 1)-1)/a.official.chunkSize + 1)
 		fileQueuedMS := time.Since(readyAt).Milliseconds()
 		schedule.start(index, ranges)
+		receiving[index] = true
 		active++
 		go func() {
 			result := fileResult{index: index}
@@ -201,7 +217,14 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 				schedule.prefetched(entry, entryID(entry))
 				j.bytes.Add(entry.Size)
 			} else {
-				result.report, result.id, result.err = a.fetchOfficial(run, attempt, j, folder, entry, index, share, refusal, schedule)
+				var onBody func()
+				if earlyRelease {
+					onBody = func() {
+						schedule.finish(index)
+						bodyFinished <- index
+					}
+				}
+				result.report, result.id, result.err = a.fetchOfficial(run, attempt, j, folder, entry, index, share, refusal, schedule, onBody)
 				if result.err == nil {
 					detail := map[string]any{"file_index": index, "bytes": entry.Size, "file_queue_ms": fileQueuedMS}
 					if !result.report.First.Before(readyAt) && !result.report.First.IsZero() {
@@ -220,7 +243,7 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 		return true
 	}
 	fill := func() {
-		for run.Err() == nil && active < maxParallelFiles && startNext() {
+		for run.Err() == nil && active < maxOpen && len(receiving) < maxParallelFiles && startNext() {
 		}
 	}
 	fill()
@@ -246,11 +269,25 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 	var firstErr error
 	var fallbacks []fileResult
 	for active > 0 {
-		result := <-results
-		active--
-		if isLarge(result.index) {
-			large--
+		var result fileResult
+		select {
+		case index := <-bodyFinished:
+			if !receiving[index] {
+				continue
+			}
+			leaveReceiving(index)
+			if firstErr == nil {
+				fill()
+			}
+			logBaiduStage(attempt, "file_body_complete", map[string]any{
+				"file_index": index, "bytes": files[index].Size, "receiving_files": len(receiving),
+				"receiving_large_files": large, "awaiting_verification_or_storage": active - len(receiving),
+			})
+			continue
+		case result = <-results:
 		}
+		active--
+		leaveReceiving(result.index)
 		if result.err == nil {
 			if !result.report.Verified.IsZero() {
 				key := files[result.index].local

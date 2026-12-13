@@ -26,7 +26,8 @@ type shareChild struct {
 }
 
 type shareTransfer struct {
-	Expected []shareChild
+	Expected      []shareChild
+	LogicalParent string `json:"logical_parent,omitempty"`
 	// Only one destination batch can have been submitted without confirmation.
 	Pending  []shareChild
 	Terminal bool
@@ -118,10 +119,48 @@ func directoryMarker(markers ...json.RawMessage) bool {
 	return present
 }
 
-func missingShareFiles(expected []shareChild, landed []cliFile, root string) ([]shareChild, error) {
-	byPath := make(map[string]shareChild, len(expected))
-	for _, file := range expected {
-		byPath[path.Join(root, file.Relative)] = file
+// A selection with one logical parent can land directly in the attempt
+// directory. Keep the mapping in the receipt so restarts read the same layout.
+func commonShareParent(files []shareChild) string {
+	if len(files) == 0 {
+		return ""
+	}
+	parent := path.Dir(files[0].Relative)
+	if parent == "." {
+		return ""
+	}
+	for _, f := range files[1:] {
+		if path.Dir(f.Relative) != parent {
+			return ""
+		}
+	}
+	return parent
+}
+
+func (x shareTransfer) landedPath(root, relative string) string {
+	if x.LogicalParent != "" {
+		relative = path.Base(relative)
+	}
+	return path.Join(root, relative)
+}
+
+func (x shareTransfer) localPath(root, cloudPath string) (string, error) {
+	if x.LogicalParent == "" {
+		return localCLIPath(root, cloudPath)
+	}
+	if commonShareParent(x.Expected) != x.LogicalParent || path.Dir(cloudPath) != root {
+		return "", rangeProblem("baidu_transfer_identity", "Baidu transfer parent mapping does not match the share")
+	}
+	return localCLIPath(root, path.Join(root, x.LogicalParent, path.Base(cloudPath)))
+}
+
+func (x shareTransfer) missingFiles(landed []cliFile, root string) ([]shareChild, error) {
+	if x.LogicalParent != "" && commonShareParent(x.Expected) != x.LogicalParent {
+		return nil, rangeProblem("baidu_transfer_identity", "Baidu transfer parent mapping does not match the share")
+	}
+	byPath := make(map[string]shareChild, len(x.Expected))
+	for _, f := range x.Expected {
+		byPath[x.landedPath(root, f.Relative)] = f
 	}
 	for _, got := range landed {
 		want, ok := byPath[got.Path]
@@ -131,8 +170,8 @@ func missingShareFiles(expected []shareChild, landed []cliFile, root string) ([]
 		delete(byPath, got.Path)
 	}
 	missing := make([]shareChild, 0, len(byPath))
-	for _, f := range expected {
-		if _, ok := byPath[path.Join(root, f.Relative)]; ok {
+	for _, f := range x.Expected {
+		if _, ok := byPath[x.landedPath(root, f.Relative)]; ok {
 			missing = append(missing, f)
 		}
 	}
@@ -169,11 +208,11 @@ func (a *CLIAdapter) prepareSelectedShare(ctx context.Context, attempt downloade
 			return dirErr
 		}
 		prepared = true
-		m.Selection = &shareTransfer{Expected: files}
+		m.Selection = &shareTransfer{Expected: files, LogicalParent: commonShareParent(files)}
 		if err := saveCLIManifest(folder, *m); err != nil {
 			return err
 		}
-		logBaiduStage(attempt, "share_inventory", map[string]any{"files": len(files), "duration_ms": time.Since(started).Milliseconds()})
+		logBaiduStage(attempt, "share_inventory", map[string]any{"files": len(files), "direct_parent": m.Selection.LogicalParent != "", "duration_ms": time.Since(started).Milliseconds()})
 	}
 	x := m.Selection
 	for {
@@ -191,7 +230,7 @@ func (a *CLIAdapter) prepareSelectedShare(ctx context.Context, attempt downloade
 					return err
 				}
 			}
-			missing, err := missingShareFiles(x.Expected, landed, remote)
+			missing, err := x.missingFiles(landed, remote)
 			if err != nil {
 				return err
 			}
@@ -262,7 +301,7 @@ func (a *CLIAdapter) makeTransferDirectory(ctx context.Context, remote string) e
 
 func (a *CLIAdapter) submitShareBatch(ctx context.Context, source downloaders.Source, secrets []string, j *cliJob, folder *os.Root, m *cliManifest, remote string) error {
 	x := m.Selection
-	dir := path.Join(remote, path.Dir(x.Pending[0].Relative))
+	dir := path.Dir(x.landedPath(remote, x.Pending[0].Relative))
 	if dir != remote {
 		parent := remote
 		for _, component := range strings.Split(path.Dir(x.Pending[0].Relative), "/") {
@@ -299,7 +338,7 @@ func (a *CLIAdapter) submitShareBatch(ctx context.Context, source downloaders.So
 		// Check the destination even if the CLI timed out or its response
 		// could not be decoded. The durable fence prevents duplicate submits.
 		landed, listErr := a.listFiles(ctx, remote)
-		missing, checkErr := missingShareFiles(x.Expected, landed, remote)
+		missing, checkErr := x.missingFiles(landed, remote)
 		if listErr == nil && checkErr == nil && len(missing) == 0 {
 			return nil
 		}
@@ -331,7 +370,7 @@ func (a *CLIAdapter) confirmShareBatch(ctx context.Context, m *cliManifest, remo
 			return nil, nil, err
 		}
 		if err == nil {
-			missing, err := missingShareFiles(x.Expected, landed, remote)
+			missing, err := x.missingFiles(landed, remote)
 			if err != nil {
 				return nil, nil, err
 			}

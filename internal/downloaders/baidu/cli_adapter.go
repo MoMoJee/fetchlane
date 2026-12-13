@@ -316,7 +316,13 @@ func (a *CLIAdapter) downloadShare(ctx context.Context, attempt downloaders.Atte
 	outputs := make([]downloaders.Output, 0, len(m.Files))
 	seen := make(map[string]bool, len(m.Files))
 	for _, f := range m.Files {
-		name, err := localCLIPath(remote, f.Path)
+		var name string
+		var err error
+		if isShare && m.Selection != nil && m.SelfShareRefusal == nil {
+			name, err = m.Selection.localPath(remote, f.Path)
+		} else {
+			name, err = localCLIPath(remote, f.Path)
+		}
 		if err != nil {
 			return err
 		}

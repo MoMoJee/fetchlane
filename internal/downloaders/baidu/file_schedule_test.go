@@ -387,3 +387,120 @@ func TestSmallFilesKeepDownloadingWhenEarlyPublishQueueIsFull(t *testing.T) {
 		}
 	}
 }
+
+func TestLargeBodiesRefillFiveSlotsWhilePersistenceWaits(t *testing.T) {
+	const fileCount = 7
+	const size = 16 << 20
+	const chunk = 3 << 20
+	const attemptID = "1234567890abcdef1234567890abcdef"
+	remote := cliInbox + "/" + attemptID
+	body := make([]byte, size)
+	started := make(chan string, fileCount)
+	firstWave := make(chan struct{})
+	var receivers sync.Map
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var files []map[string]any
+		for _, id := range strings.Split(strings.Trim(r.URL.Query().Get("fsids"), "[]"), ",") {
+			files = append(files, map[string]any{"fs_id": id, "path": remote + "/" + id, "size": size, "isdir": 0, "dlink": "https://d.pcs.baidu.com/file/" + id})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"errno": 0, "list": files})
+	}))
+	defer control.Close()
+	origin := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var low, high int
+		if n, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &low, &high); n != 2 || err != nil || low < 0 || high < low || high >= len(body) {
+			w.WriteHeader(416)
+			return
+		}
+		if _, found := receivers.LoadOrStore(r.URL.Path, true); !found {
+			started <- r.URL.Path
+		}
+		select {
+		case <-firstWave:
+		case <-r.Context().Done():
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", low, high, size))
+		w.Header().Set("Content-Length", strconv.Itoa(high-low+1))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = w.Write(body[low : high+1])
+	}))
+	defer origin.Close()
+	client, err := NewClient("fixture-token", cliInbox, "pan.baidu.com test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	client.base, client.links = control.URL, newLinkPacer(time.Millisecond)
+	a := NewParallelAdapter(client, "fixture", "", t.TempDir(), false, false)
+	a.official.budget = &connectionBudget{limit: 8}
+	a.official.requests = &requestBudget{limit: 8, byTask: make(map[string]int)}
+	a.official.chunkSize = chunk
+	a.official.pool = testPool(t, origin, a.official.budget)
+	folder, err := os.OpenRoot(a.ssd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer folder.Close()
+	files := make([]preparedFile, 0, fileCount)
+	for i := range fileCount {
+		id := strconv.Itoa(i + 1)
+		files = append(files, preparedFile{cliFile: cliFile{StringID: id, Path: remote + "/" + id, Size: size}, local: id})
+	}
+	ctx, cancel := context.WithTimeout(t.Context(), 15*time.Second)
+	defer cancel()
+	final := make(chan string, fileCount)
+	release := make(chan struct{})
+	attempt := downloaders.Attempt{ID: attemptID, Folder: attemptID, OpenRangeBatch: func(context.Context, []downloaders.Output) (func(context.Context, downloaders.RangeStream) error, func() error, error) {
+		return func(ctx context.Context, stream downloaders.RangeStream) error {
+			select {
+			case <-stream.Final:
+				final <- stream.Output.RelativePath
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}, func() error { return nil }, nil
+	}}
+	m := cliManifest{}
+	done := make(chan error, 1)
+	go func() { done <- a.downloadOfficialFiles(ctx, attempt, &cliJob{}, folder, files, &m, true) }()
+	for range 5 {
+		select {
+		case <-started:
+		case <-ctx.Done():
+			cancel()
+			<-done
+			t.Fatal("the first five large files did not start")
+		}
+	}
+	select {
+	case extra := <-started:
+		cancel()
+		<-done
+		t.Fatalf("sixth large body started with five occupied slots: %s", extra)
+	case <-time.After(50 * time.Millisecond):
+	}
+	close(firstWave)
+	seen := make(map[string]bool)
+	for range fileCount {
+		select {
+		case name := <-final:
+			seen[name] = true
+		case err := <-done:
+			t.Fatalf("batch finished before releasing the blocked publisher: %v", err)
+		case <-ctx.Done():
+			cancel()
+			<-done
+			t.Fatalf("only %d/%d files completed their body while publishing was blocked", len(seen), fileCount)
+		}
+	}
+	close(release)
+	if err := <-done; err != nil || len(m.VerifiedFiles) != fileCount || len(seen) != fileCount {
+		t.Fatalf("batch failed after release: %v, verified=%d", err, len(m.VerifiedFiles))
+	}
+}

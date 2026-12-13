@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
+	"golang.org/x/sys/unix"
 )
 
 func TestSequentialStageWritesBeforeFinalAndReclaimsOneFile(t *testing.T) {
@@ -30,9 +31,25 @@ func TestSequentialStageWritesBeforeFinalAndReclaimsOneFile(t *testing.T) {
 	b := sequenceBatch{work: w, queue: &sequenceQueue{verify: make(chan struct{}, 16), writes: make(chan struct{}, 6)}, root: root, directory: dir, ready: make(chan struct{}), allocated: 32 << 20}
 	b.allocate(t.Context())
 	if errors.Is(b.err, placementUnavailable) {
-		t.Skipf("filesystem does not support V31 placement: %v", b.err)
-	}
-	if b.err != nil {
+		// Position availability depends on the host volume. Still exercise
+		// the real direct-write and hole-punch path using a test-owned inode.
+		t.Log("no preferred extent on test volume; using a fixture preallocation")
+		b.file, err = root.OpenFile(filepath.Join(dir, "data"), os.O_CREATE|os.O_RDWR|os.O_EXCL, 0600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer b.file.Close()
+		if err = unix.Fallocate(int(b.file.Fd()), 0, 0, b.allocated); err != nil {
+			t.Skipf("fixture preallocation unavailable: %v", err)
+		}
+		b.direct, b.closeDirect, err = openSequentialDirect(b.file)
+		if errors.Is(err, placementUnavailable) {
+			t.Skipf("fixture direct writes unavailable: %v", err)
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+	} else if b.err != nil {
 		t.Fatal(b.err)
 	}
 	defer b.file.Close()
@@ -108,5 +125,39 @@ func TestSequentialStageWritesBeforeFinalAndReclaimsOneFile(t *testing.T) {
 	}
 	if _, err := root.Stat(filepath.Join(dir, "data")); !os.IsNotExist(err) {
 		t.Fatalf("container was not freed: %v", err)
+	}
+}
+
+func TestFullAllocationRejectsFastProbeWithSlowTail(t *testing.T) {
+	const size, capacity = 3000, 10000
+	first := fiemapExtent{logical: 0, physical: 500, length: 1000}
+	var probe extentPlacement
+	if err := probe.append(first, first.length, capacity); err != nil || !probe.stats.preferred() {
+		t.Fatalf("early probe: %+v %v", probe.stats, err)
+	}
+	var complete extentPlacement
+	if err := complete.append(first, size, capacity); err != nil {
+		t.Fatal(err)
+	}
+	tail := fiemapExtent{logical: 1000, physical: 7500, length: 4096}
+	if err := complete.append(tail, size, capacity); err != nil {
+		t.Fatal(err)
+	}
+	stat := complete.stats
+	if stat.Weighted < 59.99 || stat.Weighted > 60.01 || stat.First != 5 || stat.Last != 95 || stat.Max != 95 || stat.Runs != 2 || stat.Front15 < 33.32 || stat.Front15 > 33.34 || stat.acceptable(size) {
+		t.Fatalf("slow full reservation was mischaracterized: %+v", stat)
+	}
+	var early extentPlacement
+	for _, e := range []fiemapExtent{{logical: 0, physical: 800, length: 200}, {logical: 200, physical: 1000, length: 200}} {
+		if err := early.append(e, 400, capacity); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if !early.stats.preferred() || !early.stats.acceptable(400) || !early.stats.betterThan(stat) || early.stats.Runs != 1 {
+		t.Fatalf("adjacent early extents should win: %+v", early.stats)
+	}
+	var invalid extentPlacement
+	if err := invalid.append(fiemapExtent{logical: 101, physical: 900, length: 200}, 400, capacity); !errors.Is(err, placementUnavailable) {
+		t.Fatal("FIEMAP logical gap accepted", err)
 	}
 }

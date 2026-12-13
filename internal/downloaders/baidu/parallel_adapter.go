@@ -13,9 +13,9 @@ import (
 	"github.com/MoMoJee/fetchlane/internal/httpapi"
 )
 
-func (a *CLIAdapter) fetchOfficial(ctx context.Context, attempt downloaders.Attempt, j *cliJob, folder *os.Root, entry preparedFile, index int, ownShare bool, refusal *httpapi.Problem, schedule *fileSchedule) (transferReport, string, error) {
+func (a *CLIAdapter) fetchOfficial(ctx context.Context, attempt downloaders.Attempt, j *cliJob, folder *os.Root, entry preparedFile, index int, ownShare bool, refusal *httpapi.Problem, schedule *fileSchedule, bodyComplete func()) (transferReport, string, error) {
 	started := time.Now()
-	transfer := &fileTransfer{activity: &j.activity, phase: fileIdle, lanes: func(pending int) int { return schedule.lanes(index, pending) }}
+	transfer := &fileTransfer{activity: &j.activity, phase: fileIdle, bodyComplete: bodyComplete, lanes: func(pending int) int { return schedule.lanes(index, pending) }}
 	if refusal == nil {
 		transfer.stageRanges = j.stageRanges
 		transfer.output = attempt.Folder + "/" + filepath.ToSlash(entry.local)

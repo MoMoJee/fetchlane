@@ -37,12 +37,13 @@ func (a *rangeActivity) phase() string {
 }
 
 type fileTransfer struct {
-	activity    *rangeActivity
-	phase       filePhase
-	lanes       func(int) int
-	sharedPool  *dataPool
-	stageRanges func(context.Context, downloaders.RangeStream) error
-	output      string
+	activity     *rangeActivity
+	phase        filePhase
+	lanes        func(int) int
+	bodyComplete func()
+	sharedPool   *dataPool
+	stageRanges  func(context.Context, downloaders.RangeStream) error
+	output       string
 }
 
 func (f *fileTransfer) setPhase(next filePhase) {

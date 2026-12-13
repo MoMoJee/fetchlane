@@ -3,9 +3,12 @@ package baidu
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -193,5 +196,64 @@ func TestConnectionBudgetYieldsBorrowedSocketsToWaitingTask(t *testing.T) {
 	b.releaseTask("borrower")
 	if n, _ := b.occupancy(); n != 0 {
 		t.Fatalf("socket leak %d", n)
+	}
+}
+
+func TestSingleParentSelectionLandsAtAttemptRootAndRestoresLogicalPaths(t *testing.T) {
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	remote := cliInbox + "/attempt"
+	var mkdirs, lists, submits atomic.Int32
+	a := &CLIAdapter{execute: func(_ context.Context, _ time.Duration, _ []string, args ...string) (json.RawMessage, error) {
+		switch args[0] {
+		case "mkdir":
+			if args[1] != remote || mkdirs.Add(1) != 1 {
+				return nil, fmt.Errorf("unexpected mkdir %v", args)
+			}
+			return json.RawMessage(`{}`), nil
+		case "ls":
+			if args[1] != remote || submits.Load() != 1 || lists.Add(1) != 1 {
+				return nil, fmt.Errorf("unexpected list %v", args)
+			}
+			return json.Marshal([]cliFile{{Path: remote + "/one", Size: 31}, {Path: remote + "/two", Size: 12}})
+		case "transfer":
+			if args[1] == "select" {
+				if args[5] != remote || args[3] != "101,102" || submits.Add(1) != 1 {
+					return nil, fmt.Errorf("unexpected select %v", args)
+				}
+				return json.RawMessage(`{"status":"submitted","task_id":42}`), nil
+			}
+			if len(args) == 7 {
+				return json.RawMessage(`{"count":1,"has_more":false,"items":[{"path":"/album","fs_id":"41","isdir":1}]}`), nil
+			}
+			if strings.Contains(strings.Join(args, " "), "--source-dir=/album") {
+				return json.RawMessage(`{"count":2,"has_more":false,"items":[{"path":"/album/one","fs_id":"101","size":31,"isdir":0},{"path":"/album/two","fs_id":"102","size":12,"isdir":0}]}`), nil
+			}
+		}
+		return nil, fmt.Errorf("unexpected command %v", args)
+	}}
+	attempt := downloaders.Attempt{ID: "attempt", Source: downloaders.Source{Kind: "baidu_share", URL: "https://pan.baidu.com/s/test"}}
+	m := cliManifest{}
+	if err := a.prepareSelectedShare(t.Context(), attempt, &cliJob{}, root, &m, remote); err != nil {
+		t.Fatal(err)
+	}
+	m, err = loadCLIManifest(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !m.TransferDone || m.Selection.LogicalParent != "album" || len(m.Files) != 2 || lists.Load() != 1 || mkdirs.Load() != 1 {
+		t.Fatalf("unexpected manifest: %+v", m)
+	}
+	for i, want := range []string{"album/one", "album/two"} {
+		found, err := m.Selection.localPath(remote, m.Files[i].Path)
+		if err != nil || filepath.ToSlash(found) != want {
+			t.Fatalf("resume mapped %q to %q: %v", m.Files[i].Path, found, err)
+		}
+	}
+	if _, err := m.Selection.localPath(remote, remote+"/wrong/one"); err == nil {
+		t.Fatal("accepted nested landed path in flat mapping")
 	}
 }

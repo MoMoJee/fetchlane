@@ -8,8 +8,8 @@ import (
 	"os"
 )
 
-func placeSequentialOutput(context.Context, *os.Root, string, int64) (*os.File, string, error) {
-	return nil, "", placementUnavailable
+func placeSequentialOutput(context.Context, *os.Root, string, int64) (*os.File, string, placementResult, error) {
+	return nil, "", placementResult{}, placementUnavailable
 }
 
 func openSequentialDirect(*os.File) (io.WriterAt, func(), error) {

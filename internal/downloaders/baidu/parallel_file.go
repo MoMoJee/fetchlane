@@ -532,6 +532,10 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 		}
 	}
 
+	if activity.bodyComplete != nil {
+		activity.bodyComplete()
+	}
+
 	if err := f.flushLocked(); err != nil {
 		return report, err
 	}
