@@ -193,7 +193,7 @@ func (s Service) admitRace(ctx context.Context, id string, now time.Time) (bool,
 		VALUES(?,?,?,'dispatching',?,?,?,?)`, id, w.attempt, next, volume, mapping, lease, now.Unix()); err != nil {
 		return false, err
 	}
-	if _, err := tx.ExecContext(ctx, `INSERT INTO audit_events(action,subject_id,created_at,detail_json) VALUES('task_race_started',?,?,json_object('primary',?,'alternate',?,'volume',?))`, id, now.Unix(), w.backend, next, volume); err != nil {
+	if _, err := tx.ExecContext(ctx, `INSERT INTO audit_events(action,subject_id,created_at,detail_json) VALUES('task_race_started',?,?,json_object('primary',?,'alternate',?,'volume',?,'reserved_bytes',?))`, id, now.Unix(), w.backend, next, volume, lease); err != nil {
 		return false, err
 	}
 	return true, tx.Commit()

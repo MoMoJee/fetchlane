@@ -304,7 +304,7 @@ const activeInputSQL = `EXISTS(SELECT 1 FROM archive_inputs i JOIN archives a ON
 func (s Service) registerFiles(mux *http.ServeMux) {
 	mux.HandleFunc("GET /api/v1/quota", s.authorized(func(w http.ResponseWriter, r *http.Request, p identity.Principal) error {
 		var used, limit, inFlight int64
-		if err := s.DB.QueryRowContext(r.Context(), `SELECT COALESCE((SELECT sum(bytes) FROM files WHERE owner_id=?),0),COALESCE((SELECT quota_bytes FROM user_policies WHERE user_id=?),?),(SELECT COALESCE(sum(reserved_bytes),0) FROM tasks WHERE owner_id=?)+(SELECT COALESCE(sum(reserved_bytes),0) FROM archives WHERE owner_id=?)`, p.ID, p.ID, s.QuotaBytes, p.ID, p.ID).Scan(&used, &limit, &inFlight); err != nil {
+		if err := s.DB.QueryRowContext(r.Context(), `SELECT COALESCE((SELECT sum(bytes) FROM files WHERE owner_id=?),0),COALESCE((SELECT quota_bytes FROM user_policies WHERE user_id=?),?),(SELECT COALESCE(sum(reserved_bytes),0) FROM tasks WHERE owner_id=?)+(SELECT COALESCE(sum(reserved_bytes),0) FROM archives WHERE owner_id=?)+(SELECT COALESCE(sum(r.reserved_bytes),0) FROM task_races r JOIN tasks t ON t.id=r.task_id WHERE t.owner_id=?)`, p.ID, p.ID, s.QuotaBytes, p.ID, p.ID, p.ID).Scan(&used, &limit, &inFlight); err != nil {
 			return err
 		}
 		httpapi.WriteJSON(w, 200, map[string]string{"used_bytes": strconv.FormatInt(used, 10), "quota_bytes": strconv.FormatInt(limit, 10), "reserved_bytes": strconv.FormatInt(inFlight, 10), "remaining_bytes": strconv.FormatInt(max(int64(0), limit-used-inFlight), 10)})

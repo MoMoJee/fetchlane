@@ -1,0 +1,53 @@
+# Surge 联调验收
+
+使用独立候选实例和专用本地管理员。验收驱动会核对目标构建的 commit，并使用该账号查看审计、下载成品及比较预算。样本 URL 和凭据由运行环境提供。驱动不接管进程启停。
+
+## 无 sudo 的回环候选
+
+- 将 FetchLane Linux 候选、`fetchlane-surge-egress-linux-amd64`、`surge_acceptance.py` 和已经核对的 Surge v0.13.1 放在候选工作目录。用与正式实例不同的非特权端口。aria2c 运行独立 RPC 会话，FetchLane 使用新的数据库和空目录。预留少量空间，优先用不超过 16 MiB 的可重放文件。若在同一文件系统上设置两个目录，双卷用例只验证逻辑预算和映射。
+- 为 Surge 创建私有 `XDG_CONFIG_HOME`、`XDG_STATE_HOME` 和 `XDG_RUNTIME_DIR`。在其 `surge/settings.toml` 的 `[network]` 设置 `bind_host = "127.0.0.1"` 和显式 `proxy_url`。Surge 默认可监听所有地址，启动前核对配置路径。只在隔离验收实例使用以下网关。
+- 网关只接收批准的精确测试主机名，将域名解析后固定到公网 IP。HTTP GET／HEAD 与 HTTPS CONNECT 都检查实际目标。HTTP 重定向由下载器再次请求，网关对每次请求重新检查。`--probe` 选同一名单中的稳定 204 或不大于 4 KiB 的 200 端点。验证固定版的测试流量确实经过网关，再使用候选的 `public_egress_enforced` 设置。此结果仅覆盖候选网关和受控出口。生产 ViewTurbo 路径需单独验证。
+- 候选的准备工具生成独立 FetchLane JSON 和 Surge 配置。指定 `--root`、`--app-port`、`--surge-port`、`--aria2-port`、`--gateway-port`、`--replay-host`，需要第二暂存目录时可加 `--raid`。候选凭据按运行环境提供。FetchLane 配置检查前清理从其他实例继承的 `FETCHLANE_LISTEN`、`FETCHLANE_ORIGIN`、`FETCHLANE_DB_PATH`、`FETCHLANE_SSD_PATH`、`FETCHLANE_PERSISTENT_PATH` 及对应的预算覆盖变量。
+
+以下命令分别在候选进程的 shell 执行，路径、端口、来源和凭据由运维填入。`SURGE_TOKEN`、`ARIA2_SECRET` 及验收密码使用各自临时值。
+
+```sh
+./fetchlane-surge-egress-linux-amd64 --listen "127.0.0.1:$GATEWAY_PORT" \
+  --hosts "$FIXTURE_HOSTS" --probe "$PUBLIC_PROBE" --pause-file "$CANDIDATE_DIR/pause"
+
+XDG_CONFIG_HOME="$CANDIDATE_DIR/xdg-config" XDG_STATE_HOME="$CANDIDATE_DIR/xdg-state" \
+  XDG_RUNTIME_DIR="$CANDIDATE_DIR/xdg-runtime" \
+  ./surge server --port "$SURGE_PORT" --output "$CANDIDATE_DIR/ssd/surge"
+
+aria2c --no-conf --enable-rpc=true --rpc-listen-all=false --rpc-listen-port="$ARIA2_PORT" \
+  --rpc-secret="$ARIA2_SECRET" --dir="$CANDIDATE_DIR/ssd/aria2" --max-concurrent-downloads=2
+
+./fetchlane-linux-amd64 config check --config "$CANDIDATE_DIR/fetchlane.json"
+./fetchlane-linux-amd64 migrate apply --config "$CANDIDATE_DIR/fetchlane.json"
+printf '%s\n' "$FETCHLANE_ACCEPT_PASSWORD" | ./fetchlane-linux-amd64 user create \
+  --config "$CANDIDATE_DIR/fetchlane.json" --name "$FETCHLANE_ACCEPT_USER" --role admin
+./fetchlane-linux-amd64 serve --config "$CANDIDATE_DIR/fetchlane.json"
+```
+
+`aria2c --rpc-secret` 会把隔离实例的临时密钥放进进程参数。需要避免这种可见性时，从权限为 `0600` 的独立 aria2 配置文件读取。通过回环检查三个监听器和网关 `/readyz`。如需验证暂停，创建该候选的 `pause` 文件。它暂停新连接和就绪响应，已建立的 CONNECT 可能继续至释放。恢复时移除该文件。勿用正式进程的停止动作模拟故障。
+
+## 用例清单与执行
+
+私有 JSON 清单的键为 `online`、`offline`、`restored`，每个值是用例数组。每个用例有唯一的 `name`。每行报告写任务 ID、阶段判断及成品长度，无需写入样本链接或账号。
+
+| 用例 | 阶段 | 清单字段和通过标准 |
+|---|---|---|
+| 手选普通 HTTP、HTTPS | `online` | 各一项，`engine` 和 `winner` 均为 `surge`，填写 `url`、`bytes`、`sha256`。`native_sha256: true` 同时验证 Surge 固定版原生摘要。|
+| 竞速 Surge 获胜、aria2 获胜 | `online` | 两项均省略 `engine`。为每项设置 `winner`、不同的 `race_loser`、`url`、`bytes`、`sha256`。以受控慢路径给第二路留出启动窗口。可填 `min_reserved_bytes` 检查双路租约实际计入账号预算。审计需有一次竞速、先发布、随后回收落败目录。 |
+| 迅雷对照 | `online` | 有专用迅雷入口及共享暂存权限时，依上行各增加一项，通过 `winner` 和 `race_loser` 声明哪一路赢。仅使用 aria2 与 Surge 的候选把迅雷项记录为未执行。 |
+| 并发预算与回收 | `online` | `kind: "budget"`，`blockers` 为两条缓慢的手选作业，每项含 `engine`、`url`。`blocked` 为第三条手选作业，`queue_reason: "user_concurrency"`。用独立账号的锚定并发上限 2 验证。取消后必须零发布并恢复起始预算。 |
+| 代理不可用仍交付 | `offline` | 关闭候选网关就绪。省略 `engine`，填写 `url`、`bytes`、`sha256` 和合格的直连 `winner`。审计若有竞速，两条路径均不能使用 Surge。 |
+| 手选作业等待恢复 | `offline` | `kind: "wait_for_proxy"`、`engine: "surge"`、`url`。核查保持 `queued`、原因为 `downloader_unavailable` 且不占预算。通过后暂留此任务。 |
+| 恢复同一个任务 | `restored` | `kind: "restore"`，`queued_case` 指向离线阶段等待用例的 `name`。填写 `winner: "surge"`、`bytes`、`sha256`。恢复候选网关，然后传入 `--previous-report`。检查原任务 ID 完成交付。 |
+
+```sh
+python3 surge_acceptance.py --base-url "http://127.0.0.1:$APP_PORT" --commit "$CANDIDATE_COMMIT" \
+  --manifest "$FIXTURE_MANIFEST" --phase "$PHASE" --report "$PHASE.json"
+```
+
+分三次使用 `online`、`offline`、`restored`。恢复阶段追加 `--previous-report offline.json`。使用 `--case` 可分开执行需要变更样本慢速路径的用例。运行完检查候选控制端、产物和服务日志，确认边界拒绝测试没有产生连接。真实环境中的速度结果、出口覆盖和未执行的后端分别记入运维验收。
