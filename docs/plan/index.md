@@ -12,3 +12,4 @@
 | [2026-12-13-03-download-logs](2026-12-13-03-download-logs.md) | 下载日志、批量提交与管理首页 | done | [变更说明](../changelog/2026-12-13-03-download-logs.md) |
 | [2026-12-13-04-baidu-parallel-download](2026-12-13-04-baidu-parallel-download.md) | 百度网盘单文件并行下载 | in-progress | [需求登记](../changelog/2026-12-13-04-baidu-parallel-download.md) |
 | [2026-12-13-05-surge-viewturbo](2026-12-13-05-surge-viewturbo.md) | Surge HTTP/HTTPS 适配、智能选路与代理管理 | ready | [需求登记](../changelog/2026-12-13-05-surge-viewturbo.md) |
+| [2026-12-13-06-surge-routing-policy](2026-12-13-06-surge-routing-policy.md) | 核对 Surge 前置分类和加开时机 | ready | [需求登记](../changelog/2026-12-13-06-surge-routing-policy.md) |
