@@ -59,3 +59,29 @@ python3 surge_acceptance.py --base-url "http://127.0.0.1:$APP_PORT" --commit "$C
 3. 迅雷获胜用例先用强代理规则首派 Surge，在隔离代理链路限速或在受控源对已识别的代理来路限速。Surge 获胜用例使用新候选库和直连线索首派迅雷，在自有源只限制迅雷的实测来路。慢路应保持可用并留下足够窗口，例如首个有效字节延迟约 12–20 秒，或使预计剩余时间明显长于快路；快路应在独立验证中快速交付。若出口不可区分或迅雷命中缓存，重新准备新资源并核对实测，不调整正式迅雷实例的全局速率。
 4. 两个用例用智能选择，分别声明 `winner` 与 `race_loser`。为每个任务核对 `task_race_started`、`task_race_winner` 与 `task_race_reclaimed`。从候选记录关联同一任务的落败 `attempt_id` 和 `job_id`，在原版迅雷面板只看该作业 ID。迅雷落败需确认该作业已停止或已被移除、该尝试子目录已回收、卷预留归还。另核对竞速以外的对照任务仍可用。若停写无法确认，保留目录和预算，记录原生状态、时刻和脱敏作业标识。
 5. 第一轮确认路径和归属，后续才取多组交付时间。两场受控胜负验证的是竞速状态机、后端契约和回收，现场真实吞吐对照使用未人为限速的样本。
+
+### 可运行的迅雷验收配置
+
+`scripts/xunlei_race_acceptance.py` 提供 `prepare`、`relay`、`verify`。两场分别使用独立的候选 FetchLane 配置、空 SQLite 数据库和专用暂存目录。`prepare` 只接受启用 Surge 与迅雷的回环配置，生成一案清单和精确首派域名规则。原生端点、凭据环境变量及共享映射由运维提供。`prepare` 会拒绝已有成品或已有下载器目录内容，成功后仍需先跑 `config check` 和 `migrate apply`，再创建验收管理员并启动候选。清理从其他实例继承的环境覆盖变量。
+
+```sh
+mkdir -m 700 "$RUN_DIR"
+python3 xunlei_race_acceptance.py prepare --config "$ISOLATED_BASE_CONFIG" \
+  --output "$RUN_DIR" --winner "$EXPECTED_WINNER" --url "$COLD_SOURCE_URL" \
+  --bytes "$FIXTURE_BYTES" --sha256 "$FIXTURE_SHA256"
+
+python3 surge_acceptance.py --base-url "$CANDIDATE_ORIGIN" --commit "$CANDIDATE_COMMIT" \
+  --manifest "$RUN_DIR/manifest.json" --phase online --report "$RUN_DIR/report.json" --timeout 180
+python3 xunlei_race_acceptance.py verify --output "$RUN_DIR" --report "$RUN_DIR/report.json" \
+  --commit "$CANDIDATE_COMMIT" --require-cancel-ack --evidence "$RUN_DIR/native-evidence.json"
+```
+
+- **迅雷获胜。** 只给候选 Surge 使用限速中继。把候选 Surge 的 `network.proxy_url` 指向中继；FetchLane `readiness_url` 继续指向原来的候选代理探针。中继字节原样传输，只连接指定的回环公网出口，TLS 与实际公网目标约束仍由原出口处理。先测经限速后的慢路仍能连接，给两个后端分别提供可用槽位。
+
+  ```sh
+  python3 xunlei_race_acceptance.py relay --listen-port "$SLOW_PROXY_PORT" \
+    --upstream-port "$GUARDED_PROXY_PORT" --bytes-per-second 16384
+  ```
+
+- **Surge 获胜。** 候选 Surge 恢复使用未限速的公网出口。当前 FetchLane 迅雷适配器的参数契约没有作业限速项，应在自有公网源按已实测区分的来源地址或出口对迅雷作业延迟首个有效字节。竞速前分别手选用不同的冷路径核对，确认迅雷经慢路径、Surge 经快路径。两条路线若在源站观察为同一来路，改用另一个可区分出口的受控源；只有两路确实跑起来才算竞速。使用新的 URL 路径避免旧资源缓存。
+- **原生作业与停写。** `verify` 只读候选数据库，核对一次加开、一次发布、一次回收，并输出每路原生 `job_id`、应用 `attempt_id`、进程两侧暂存路径、取消回执、剩余预算。`--require-cancel-ack` 用于要求慢路必须在传输中被取消的用例。若慢路在取消前已经完成，重设试件快慢差后复跑该项。运维在原版迅雷面板按 `job_id` 查找。取消使用此作业的 `phase=delete`，如需补看原生状态，确认列表已无该项或精确状态是已删除／已取消。迅雷获胜允许保留已完成的原生记录，获胜成品由 FetchLane 管理。不要按文件名、整个目录或所有完成任务批量删除。`native-evidence.json` 含原生 ID 和路径，保存在私有运维目录。
