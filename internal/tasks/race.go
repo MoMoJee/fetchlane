@@ -488,7 +488,7 @@ func (s Service) checkRaceOutput(ctx context.Context, w work, outputs []download
 	if err != nil || !file.Mode().IsRegular() || ((o.ExactSize || o.Size > 0) && o.Size != file.Size()) || (length > 0 && file.Size() != length) {
 		return downloaders.ErrInvalidOutput
 	}
-	if w.routingMode == routePublic {
+	if w.routingMode == routePublic || w.routingMode == routeUnknown {
 		f, err := root.Open(filepath.Join(w.attempt, name))
 		if err != nil {
 			return err

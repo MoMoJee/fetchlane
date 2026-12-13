@@ -105,7 +105,7 @@ func (s Service) finishSmartPrimary(ctx context.Context, w work, reason string) 
 	return s.requeueSmartPrimary(ctx, tx, w, "failed", reason, time.Now().Unix())
 }
 
-func (s Service) admitSmartRoutes(ctx context.Context, id string, now time.Time) error {
+func (s Service) admitSmartRoutes(ctx context.Context, id string, now time.Time, allowParallel bool) error {
 	if c := s.surgeControl(); c != nil {
 		c.admission.Lock()
 		defer c.admission.Unlock()
@@ -254,6 +254,9 @@ func (s Service) admitSmartRoutes(ctx context.Context, id string, now time.Time)
 			return tx.Commit()
 		}
 	}
+	if !allowParallel {
+		return tx.Commit()
+	}
 	for _, c := range candidates {
 		if w.routingMode == routeSerial {
 			if err := noteRoute(ctx, tx, id, c.engine.ID, "serial_source"); err != nil {
@@ -373,9 +376,9 @@ func (s Service) pollSmartRaces(ctx context.Context, races []raceWork) error {
 // Dispatch and native polling may overlap, but only this task's worker moves
 // the publication lease between attempts. Wait for all native calls before
 // the next tick can adopt an existing attempt.
-func (s Service) smartStep(ctx context.Context, w work) error {
+func (s Service) smartStepWithAdmission(ctx context.Context, w work, allowRace bool) error {
 	if (w.state != "queued" || w.backend != "") && w.state != "cancel_requested" {
-		if err := s.admitSmartRoutes(ctx, w.id, time.Now()); err != nil {
+		if err := s.admitSmartRoutes(ctx, w.id, time.Now(), allowRace); err != nil {
 			return err
 		}
 	}

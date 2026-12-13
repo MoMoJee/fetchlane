@@ -7,6 +7,7 @@ import (
 	"io"
 	"net/http"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -95,7 +96,7 @@ func startSmart(t *testing.T, s Service, owner string) work {
 	smartOK(t, s.recordSourceSize(t.Context(), w))
 	w = releasePending(t, s, task.ID)
 	checkReleaseReservation(t, s, &w, "")
-	smartOK(t, s.smartStep(t.Context(), w))
+	smartOK(t, s.smartStepWithAdmission(t.Context(), w, true))
 	return releasePending(t, s, w.id)
 }
 
@@ -134,7 +135,7 @@ func TestSmartNativeRoutesStopAndDeliverOnce(t *testing.T) {
 			survivorIDs[id] = a.job
 		}
 	}
-	step := func() { smartOK(t, s.smartStep(t.Context(), releasePending(t, s, w.id))) }
+	step := func() { smartOK(t, s.smartStepWithAdmission(t.Context(), releasePending(t, s, w.id), true)) }
 	step()
 	step()
 	step()
@@ -168,7 +169,7 @@ func TestSmartSingleSlotReassignsThenFillsReturnedCapacity(t *testing.T) {
 	w := startSmart(t, s, owner)
 	_, err := s.DB.Exec(`UPDATE tasks SET started_at=?,progress_at=? WHERE id=?`, time.Now().Unix()-61, time.Now().Unix()-61, w.id)
 	smartOK(t, err)
-	step := func() { smartOK(t, s.smartStep(t.Context(), releasePending(t, s, w.id))) }
+	step := func() { smartOK(t, s.smartStepWithAdmission(t.Context(), releasePending(t, s, w.id), true)) }
 	step()
 	step()
 	step()
@@ -180,7 +181,7 @@ func TestSmartSingleSlotReassignsThenFillsReturnedCapacity(t *testing.T) {
 	if replacement.backend == w.backend {
 		t.Fatal("rotation chose stopped route")
 	}
-	smartOK(t, s.smartStep(t.Context(), replacement))
+	smartOK(t, s.smartStepWithAdmission(t.Context(), replacement, true))
 	s.MaxRunning, s.UserMaxRunning = 4, 4
 	step()
 	for id, a := range engines {
@@ -234,7 +235,7 @@ func TestSmartFailedDigestKeepsNativeSurvivor(t *testing.T) {
 	engines[other].digest = strings.Repeat("a", 64)
 	engines[other].complete(t, "wrong")
 	survivor := engines[w.backend].job
-	step := func() { smartOK(t, s.smartStep(t.Context(), releasePending(t, s, w.id))) }
+	step := func() { smartOK(t, s.smartStepWithAdmission(t.Context(), releasePending(t, s, w.id), true)) }
 	step()
 	step()
 	step()
@@ -263,7 +264,7 @@ func TestSmartWholeCancelReconcilesAllRoutesAfterRestart(t *testing.T) {
 		smartOK(t, err)
 		for _, item := range pending {
 			if item.id == w.id {
-				smartOK(t, s.smartStep(t.Context(), item))
+				smartOK(t, s.smartStepWithAdmission(t.Context(), item, true))
 			}
 		}
 	}
@@ -275,6 +276,41 @@ func TestSmartWholeCancelReconcilesAllRoutesAfterRestart(t *testing.T) {
 	for id, engine := range engines {
 		if engine.submits != 1 || engine.cancels != 1 {
 			t.Fatalf("%s submit=%d cancel=%d", id, engine.submits, engine.cancels)
+		}
+	}
+}
+
+func TestSmartRaceYieldsWhileOrdinaryQueueIsResolving(t *testing.T) {
+	s, engines, owner := smartFixture(t, 1)
+	w := startSmart(t, s, owner)
+	s.MaxRunning, s.UserMaxRunning = 2, 2
+	source := createInput{Source: downloaders.Source{Kind: "url", URL: "https://another.example.org/queued.bin"}}
+	source.Selection.Mode = "smart"
+	queued, err := s.create(t.Context(), owner, "ordinary-waiter", source)
+	smartOK(t, err)
+	active := new(sync.Map)
+	var workers []work
+	allow := s.dispatchTick(t.Context(), active, func(item work) { workers = append(workers, item) })
+	if allow || len(workers) != 2 || !workers[1].probe || workers[1].id != queued.ID {
+		t.Fatalf("unexpected first queue pass: allow=%v work=%+v", allow, workers)
+	}
+	smartOK(t, s.smartStepWithAdmission(t.Context(), workers[0], allow))
+	for id, engine := range engines {
+		if id != w.backend && engine.submits != 0 {
+			t.Fatalf("%s raced ahead of ordinary queue", id)
+		}
+	}
+	smartOK(t, s.recordSourceSize(t.Context(), workers[1]))
+	active.Clear()
+	workers = nil
+	allow = s.dispatchTick(t.Context(), active, func(item work) { workers = append(workers, item) })
+	if !allow || len(workers) != 2 || workers[1].id != queued.ID || workers[1].backend == "" {
+		t.Fatalf("ordinary task not reserved first: allow=%v work=%+v", allow, workers)
+	}
+	smartOK(t, s.smartStepWithAdmission(t.Context(), workers[0], allow))
+	for id, engine := range engines {
+		if id != w.backend && engine.submits != 0 {
+			t.Fatalf("%s bypassed the reserved ordinary slot", id)
 		}
 	}
 }

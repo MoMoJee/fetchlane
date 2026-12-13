@@ -56,7 +56,11 @@ func (s Service) Run(ctx context.Context) {
 			}
 		}
 	}()
-	launch := func(w work, queueChecked <-chan struct{}) {
+	type dispatchPass struct {
+		done      chan struct{}
+		allowRace bool
+	}
+	launch := func(w work, pass *dispatchPass) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -69,8 +73,8 @@ func (s Service) Run(ctx context.Context) {
 			}
 			step := s.processWithRace
 			if w.routed() {
-				<-queueChecked
-				step = s.smartStep
+				<-pass.done
+				step = func(ctx context.Context, w work) error { return s.smartStepWithAdmission(ctx, w, pass.allowRace) }
 			}
 			if err := step(ctx, w); err != nil && ctx.Err() == nil {
 				slog.Warn("task processing pending", "task_id", w.id, "state", w.state)
@@ -95,9 +99,9 @@ func (s Service) Run(ctx context.Context) {
 		}()
 	}
 	for {
-		queueChecked := make(chan struct{})
-		s.dispatchTick(ctx, &active, func(w work) { launch(w, queueChecked) })
-		close(queueChecked)
+		pass := &dispatchPass{done: make(chan struct{})}
+		pass.allowRace = s.dispatchTick(ctx, &active, func(w work) { launch(w, pass) })
+		close(pass.done)
 		s.dispatchRaces(ctx, launchRace)
 		select {
 		case <-ctx.Done():
@@ -107,21 +111,21 @@ func (s Service) Run(ctx context.Context) {
 	}
 }
 
-func (s Service) dispatchTick(ctx context.Context, active *sync.Map, launch func(work)) {
+func (s Service) dispatchTick(ctx context.Context, active *sync.Map, launch func(work)) bool {
 	pending, err := s.pending(ctx)
 	if err != nil {
 		if ctx.Err() == nil {
 			slog.Error("load task queue", "error", err)
 		}
-		return
+		return false
 	}
 	for _, w := range pending {
 		if ctx.Err() != nil {
-			return
+			return false
 		}
 		if _, running := active.LoadOrStore(w.id, struct{}{}); running {
 			if w.state == "queued" && w.sourceBytes < 0 {
-				return
+				return false
 			}
 			continue
 		}
@@ -140,20 +144,21 @@ func (s Service) dispatchTick(ctx context.Context, active *sync.Map, launch func
 			ok, err := s.reserve(ctx, &w)
 			if w.probe {
 				launch(w)
-				return
+				return false
 			}
 			if !ok || err != nil {
 				active.Delete(w.id)
 				// A worker may release a slot after this check. Revisit higher-priority
 				// tasks before admitting any lower-priority task from this snapshot.
 				if err == nil && w.reason == "platform_concurrency" {
-					return
+					return false
 				}
 				continue
 			}
 		}
 		launch(w)
 	}
+	return true
 }
 
 func (s Service) pending(ctx context.Context) ([]work, error) {
@@ -602,7 +607,7 @@ func (s Service) process(ctx context.Context, w work) error {
 		if err == nil {
 			var racing bool
 			err = s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_races WHERE task_id=?)`, w.id).Scan(&racing)
-			if err == nil && (racing || w.routingMode == routePublic) {
+			if err == nil && (racing || w.routingMode == routePublic || w.routingMode == routeUnknown) {
 				err = s.checkRaceOutput(ctx, w, outputs, w.sourceBytes, false)
 			}
 			if err == nil {
