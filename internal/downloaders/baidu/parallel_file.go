@@ -222,6 +222,13 @@ func allocateCDNLanes(total int, nodes []cdnNode, history map[string]cdnMeasurem
 	return lanes
 }
 
+func initialCDNLanes(size int64, healthyNodes int) int {
+	if size >= 1<<30 && healthyNodes >= 2 {
+		return 24
+	}
+	return 2
+}
+
 func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name string, meta file, priority int, progress func(int64), activity *fileTransfer) (report transferReport, err error) {
 	f, err := openRangeFile(ctx, folder, meta, p.chunkSize, progress)
 	if err != nil {
@@ -397,6 +404,10 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 				var err error
 				activity.setPhase(fileReceiving)
 				pending := f.count() - len(f.state.Parts)
+				if previousLanes == 0 {
+					// Ranking already checked file-specific reference bytes on each node.
+					waveLanes = initialCDNLanes(meta.Size, len(ranked))
+				}
 				lanes := min(waveLanes, activity.lanes(pending), pending)
 				waveStarted := time.Now()
 				waveBefore := len(f.state.Parts)
