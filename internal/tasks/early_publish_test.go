@@ -62,8 +62,9 @@ func TestBaiduEarlyPublishIsPrivateUntilBatchCommits(t *testing.T) {
 		t.Fatal(err)
 	}
 	b := downloaders.Output{RelativePath: w.attempt + "/b.bin", Size: 6}
-	if err := s.stageVerifiedOutput(ctx, w, b); err != nil {
-		t.Fatal(err)
+	// When the early queue is full, the finalizer must copy an unstaged file.
+	if _, err := os.Stat(filepath.Join(s.Persistent, filepath.FromSlash(b.RelativePath))); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("deferred file was unexpectedly staged", err)
 	}
 	if err := s.observe(ctx, w, downloaders.Observation{JobID: w.attempt, Phase: "complete"}, nil); err != nil {
 		t.Fatal(err)
@@ -73,6 +74,9 @@ func TestBaiduEarlyPublishIsPrivateUntilBatchCommits(t *testing.T) {
 	}
 	if err := s.DB.QueryRow(`SELECT count(*) FROM files WHERE task_id=? AND owner_id=?`, w.id, user.ID).Scan(&count); err != nil || count != 2 {
 		t.Fatalf("want complete batch count=%d err=%v", count, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(s.Persistent, filepath.FromSlash(b.RelativePath))); err != nil || string(got) != "second" {
+		t.Fatalf("finalizer lost the file deferred to final publication: %q %v", got, err)
 	}
 	if _, err := os.Stat(filepath.Join(s.Persistent, preparedReceipt(filepath.FromSlash(a.RelativePath)))); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("published receipt was left behind", err)

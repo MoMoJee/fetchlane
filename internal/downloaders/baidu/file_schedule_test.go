@@ -268,3 +268,122 @@ func TestCDNTimeoutRequeuesTailAfterWriterStops(t *testing.T) {
 		t.Fatal("tail bytes differ", err)
 	}
 }
+
+func TestSmallFilesKeepDownloadingWhenEarlyPublishQueueIsFull(t *testing.T) {
+	const id = "1234567890abcdef1234567890abcdef"
+	const fileCount = 20 // Longer than the initial download slots plus the copy queue.
+	const data = "small payload"
+	remote := cliInbox + "/" + id
+	entries := make([]map[string]any, 0, fileCount)
+	for i := range fileCount {
+		fileID := strconv.Itoa(i + 1)
+		entries = append(entries, map[string]any{"fsid": fileID, "path": remote + "/" + fileID, "size": len(data)})
+	}
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		ids := strings.Split(strings.Trim(r.URL.Query().Get("fsids"), "[]"), ",")
+		files := make([]map[string]any, 0, len(ids))
+		for _, fileID := range ids {
+			files = append(files, map[string]any{"fs_id": fileID, "path": remote + "/" + fileID,
+				"size": len(data), "isdir": 0, "dlink": "https://d.pcs.baidu.com/file/" + fileID})
+		}
+		_ = json.NewEncoder(w).Encode(map[string]any{"errno": 0, "list": files})
+	}))
+	defer control.Close()
+	body := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		end := len(data) - 1
+		if r.Header.Get("Range") != fmt.Sprintf("bytes=0-%d", end) {
+			t.Error("a small file did not use a single Range")
+			w.WriteHeader(http.StatusBadRequest)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes 0-%d/%d", end, len(data)))
+		w.Header().Set("Content-Length", strconv.Itoa(len(data)))
+		w.WriteHeader(http.StatusPartialContent)
+		_, _ = fmt.Fprint(w, data)
+	}))
+	defer body.Close()
+	c, err := NewClient("fixture-token", cliInbox, "pan.baidu.com test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.base, c.links = control.URL, newLinkPacer(time.Millisecond)
+	a := NewParallelAdapter(c, "fixture", "", t.TempDir(), false, false)
+	a.official.budget = &connectionBudget{limit: 4}
+	a.official.pool = testPool(t, body, a.official.budget)
+	a.execute = func(_ context.Context, _ time.Duration, _ []string, args ...string) (json.RawMessage, error) {
+		switch args[0] {
+		case "transfer":
+			return json.RawMessage(`{"status":"completed"}`), nil
+		case "ls":
+			return json.Marshal(entries)
+		default:
+			return nil, fmt.Errorf("unexpected CLI command %s", args[0])
+		}
+	}
+
+	ctx, cancel := context.WithTimeout(t.Context(), 5*time.Second)
+	defer cancel()
+	publishing, release := make(chan struct{}), make(chan struct{})
+	var stageCalls atomic.Int32
+	attempt := downloaders.Attempt{ID: id, Folder: id,
+		Source: downloaders.Source{Kind: "baidu_share", URL: "https://pan.baidu.com/s/fixture"},
+		StageOutput: func(ctx context.Context, _ downloaders.Output) error {
+			if stageCalls.Add(1) == 1 {
+				close(publishing)
+			}
+			select {
+			case <-release:
+				return nil
+			case <-ctx.Done():
+				return ctx.Err()
+			}
+		}}
+	j := &cliJob{}
+	finished := make(chan struct{})
+	var downloadErr error
+	go func() {
+		defer close(finished)
+		downloadErr = a.downloadShare(ctx, attempt, j)
+	}()
+	defer func() { cancel(); <-finished }()
+	select {
+	case <-publishing:
+	case <-ctx.Done():
+		t.Fatal("the early copy did not start")
+	}
+	for j.bytes.Load() != int64(fileCount*len(data)) {
+		select {
+		case <-time.After(5 * time.Millisecond):
+		case <-ctx.Done():
+			t.Fatalf("slow persistent storage stopped downloads at %d verified files", j.bytes.Load()/int64(len(data)))
+		}
+	}
+	if calls := stageCalls.Load(); calls != 1 {
+		t.Fatalf("expected one blocked copy, got %d", calls)
+	}
+	if outputs, err := a.Outputs(ctx, attempt, id); err == nil || len(outputs) != 0 {
+		t.Fatalf("got outputs before publishing was drained: %v %v", outputs, err)
+	}
+	close(release)
+	select {
+	case <-finished:
+		if downloadErr != nil {
+			t.Fatal(downloadErr)
+		}
+	case <-ctx.Done():
+		t.Fatal("the verified batch did not finish")
+	}
+	outputs, err := a.Outputs(ctx, attempt, id)
+	if err != nil || len(outputs) != fileCount {
+		t.Fatalf("deferred outputs lost: %v %v", outputs, err)
+	}
+	if stageCalls.Load() >= fileCount {
+		t.Fatal("the test did not exercise deferral")
+	}
+	for _, out := range outputs {
+		got, err := os.ReadFile(filepath.Join(a.ssd, filepath.FromSlash(out.RelativePath)))
+		if err != nil || string(got) != data {
+			t.Fatalf("verified output %s is unavailable: %v", out.RelativePath, err)
+		}
+	}
+}

@@ -253,7 +253,10 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 			if stageQueue != nil && result.err == nil {
 				select {
 				case stageQueue <- result.index:
-				case <-run.Done():
+				default:
+					// A busy publisher can leave this verified SSD file to finalization.
+					// Never let the bounded copy queue stop refilling download slots.
+					logBaiduStage(attempt, "prepare_output_deferred", map[string]any{"file_index": result.index, "reason": "queue_full"})
 				}
 			}
 		}
