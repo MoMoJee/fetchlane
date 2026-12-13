@@ -243,9 +243,22 @@ func (s Service) routingEvidence(ctx context.Context, tx *sql.Tx, source downloa
 	return data, err
 }
 
+type deliveryEstimate struct{ seconds, earliest, latest float64 }
+
 func (d deliveryEvidence) estimate(backend string, bytes int64, load float64, hint routeHint) float64 {
+	return d.estimateDelivery(backend, bytes, load, hint).seconds
+}
+
+func (d deliveryEvidence) estimateDelivery(backend string, bytes int64, load float64, hint routeHint) deliveryEstimate {
 	rate := d.rate
+	// The oldest evidence here is scoped to a host, a size band, and one engine.
+	// Widen the optimistic bound when we only have a host average or a prior.
+	faster := 1.3
+	if d.resource {
+		faster = 1.15
+	}
 	if rate <= 0 {
+		faster = 1.5
 		rate = 2 << 20
 		switch backend {
 		case "xunlei":
@@ -262,5 +275,8 @@ func (d deliveryEvidence) estimate(backend string, bytes int64, load float64, hi
 	if bytes <= 0 {
 		bytes = 64 << 20
 	}
-	return max(2, d.firstSec) + float64(bytes)/rate*(1+.5*load) + float64(d.failures)*15
+	startup := max(2, d.firstSec)
+	transfer := float64(bytes) / rate * (1 + .5*load)
+	penalty := float64(d.failures) * 15
+	return deliveryEstimate{seconds: startup + transfer + penalty, earliest: max(1, startup-1) + transfer/faster + penalty, latest: startup + 1 + transfer*faster + penalty}
 }

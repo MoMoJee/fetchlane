@@ -417,3 +417,108 @@ func TestSurgeRoutingKeepsConflictingHintEligibleForInitialRace(t *testing.T) {
 		t.Fatal("conflicting signals prevented parallel eligibility")
 	}
 }
+
+func TestSurgeRaceUsesObservedWindowAndCloseDeliveryEstimates(t *testing.T) {
+	now := time.Unix(1000, 0)
+	for _, tc := range []struct {
+		name        string
+		progress    raceProgress
+		alternative deliveryEstimate
+		want        bool
+	}{
+		{"sustained 6 KiB/s even when alternative point estimate is later", raceProgress{started: 900, advanced: 999, received: (6 << 10) * 40, total: 1 << 20, speed: 6 << 10, recentRate: 6 << 10, measured: true}, deliveryEstimate{seconds: 175, earliest: 145, latest: 200}, true},
+		{"positive progress and overlapping delivery estimates", raceProgress{started: 982, advanced: 1000, received: 2 << 20, total: 10 << 20, speed: 512 << 10}, deliveryEstimate{seconds: 18, earliest: 14, latest: 24}, true},
+		{"transient slow poll with distant alternative", raceProgress{started: 900, advanced: 1000, received: 2 << 20, total: 10 << 20, speed: 512 << 10}, deliveryEstimate{seconds: 30, earliest: 25, latest: 35}, false},
+		{"stable fast progress despite overlap", raceProgress{started: 900, advanced: 1000, received: 150 << 20, total: 200 << 20, speed: 4 << 20, recentRate: 4 << 20, measured: true}, deliveryEstimate{seconds: 12, earliest: 9, latest: 17}, false},
+		{"stale first byte assumption does not shorten source-specific wait", raceProgress{started: 988}, deliveryEstimate{seconds: 8, earliest: 6, latest: 10}, false},
+		{"slow positive progress without total length", raceProgress{started: 900, advanced: 1000, received: 8 << 10, speed: 128, recentRate: 128, measured: true}, deliveryEstimate{seconds: 18, earliest: 14, latest: 24}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := tc.progress.warrantsRace(now, deliveryEvidence{firstSec: 10}, tc.alternative); got != tc.want {
+				t.Fatalf("race=%v want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestSurgeRacePrimaryKeepsSinglePublicationAndCancelsAlternate(t *testing.T) {
+	s, direct, proxy, owner := raceService(t)
+	ctx := t.Context()
+	w := startDirect(t, s, owner, "https://example.com/sample.bin")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(s.raceStep(ctx, w.id))
+	direct.complete(t, "right")
+	must(s.processWithRace(ctx, releasePending(t, s, w.id)))
+	must(s.processWithRace(ctx, releasePending(t, s, w.id)))
+	must(s.raceStep(ctx, w.id))
+	must(s.raceStep(ctx, w.id))
+	var winner, attempt string
+	var winnerAudit, reclaimedAudit int64
+	must(s.DB.QueryRow(`SELECT id,json_extract(detail_json,'$.backend'),json_extract(detail_json,'$.attempt_id') FROM audit_events WHERE subject_id=? AND action='task_race_winner'`, w.id).Scan(&winnerAudit, &winner, &attempt))
+	must(s.DB.QueryRow(`SELECT id FROM audit_events WHERE subject_id=? AND action='task_race_reclaimed'`, w.id).Scan(&reclaimedAudit))
+	loser, err := s.loadRace(ctx, w.id)
+	must(err)
+	var files, winnerEvents int
+	must(s.DB.QueryRow(`SELECT (SELECT count(*) FROM files WHERE task_id=?),(SELECT count(*) FROM audit_events WHERE subject_id=? AND action='task_race_winner')`, w.id, w.id).Scan(&files, &winnerEvents))
+	if files != 1 || winnerEvents != 1 {
+		t.Fatalf("expected one file and one winner audit, got %d and %d", files, winnerEvents)
+	}
+	if winner != "aria2" || attempt != w.attempt || winnerAudit >= reclaimedAudit || loser.job != proxy.job || !loser.ack || loser.reserved != 0 {
+		t.Fatalf("primary winner or exact loser cleanup was not recorded: %s %s %+v", winner, attempt, loser)
+	}
+}
+
+func TestSurgeRaceAdmitsSustainedSlowWhenCandidateETAPointIsLater(t *testing.T) {
+	s, _, _, owner := raceService(t)
+	now := time.Now().Truncate(time.Second)
+	ctx := t.Context()
+	w := startDirect(t, s, owner, "https://example.com/sample.bin")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const size, speed, received = 512 << 10, 6 << 10, (6 << 10) * 45
+	_, err := s.DB.Exec(`UPDATE tasks SET source_bytes=?,started_at=?,progress_at=? WHERE id=?`, size, now.Add(-50*time.Second).Unix(), now.Unix(), w.id)
+	must(err)
+	// This candidate's measured total delivery takes 80 seconds, versus less than
+	// 40 seconds by the current native rate. Sustained slow alone enables the race.
+	history := queueReleaseTask(t, s, owner, "slow-proxy-history", "surge")
+	_, err = s.DB.Exec(`UPDATE tasks SET backend='surge',state='ready',result_bytes=?,started_at=?,finished_at=?,updated_at=? WHERE id=?`, size, now.Add(-100*time.Second).Unix(), now.Add(-20*time.Second).Unix(), now.Add(-20*time.Second).Unix(), history.id)
+	must(err)
+	speedValue := int64(speed)
+	must(s.observe(ctx, w, downloaders.Observation{JobID: w.job, Phase: "running", Bytes: received, Total: size, Speed: &speedValue, NativeState: "downloading"}, nil))
+	var sampledAt int64
+	must(s.DB.QueryRow(`SELECT max(observed_at) FROM race_progress_samples WHERE task_id=? AND attempt_id=?`, w.id, w.attempt).Scan(&sampledAt))
+	now = time.Unix(sampledAt, 0)
+	admitted, err := s.admitRace(ctx, w.id, now)
+	must(err)
+	if admitted {
+		t.Fatal("one slow observation forced a race")
+	}
+	tx, err := s.DB.BeginTx(ctx, nil)
+	must(err)
+	defer tx.Rollback()
+	for _, age := range []time.Duration{30 * time.Second, 15 * time.Second} {
+		must(recordRaceProgress(ctx, tx, w, now.Add(-age), received-speed*int64(age/time.Second)))
+	}
+	must(tx.Commit())
+	s.UserMaxRunning = 1
+	admitted, err = s.admitRace(ctx, w.id, now)
+	must(err)
+	if admitted {
+		t.Fatal("slow transfer bypassed user slot limit")
+	}
+	s.UserMaxRunning = 2
+	admitted, err = s.admitRace(ctx, w.id, now)
+	must(err)
+	if !admitted {
+		t.Fatal("sustained slow transfer could not open an eligible second route")
+	}
+}

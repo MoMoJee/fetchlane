@@ -654,6 +654,11 @@ func (s Service) observe(ctx context.Context, w work, o downloaders.Observation,
 		receivedCount = count
 	}
 	if next == "running" && w.requested == "" && canMeasureStall(o.NativeState) {
+		if received != nil && s.samplesRace(w) {
+			if err := recordRaceProgress(ctx, tx, w, now, receivedCount); err != nil {
+				return err
+			}
+		}
 		receiving := o.SpeedSource == "baidu_range_stream" && o.Speed != nil && *o.Speed > 0
 		var last int64
 		if err := tx.QueryRowContext(ctx, `UPDATE tasks SET progress_at=CASE WHEN ? > progress_high OR ?>received_high OR ? THEN ? ELSE COALESCE(progress_at,?) END,progress_high=max(progress_high,?),received_high=max(received_high,?) WHERE id=? AND attempt_id=? RETURNING progress_at`, o.Progress, receivedCount, receiving, now.Unix(), now.Unix(), o.Progress, receivedCount, w.id, w.attempt).Scan(&last); err != nil {

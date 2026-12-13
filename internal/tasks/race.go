@@ -73,16 +73,15 @@ func (s Service) admitRace(ctx context.Context, id string, now time.Time) (bool,
 	defer tx.Rollback()
 	var w work
 	w.id = id
-	var started, received, recentProgress, totalBytes, reserved int64
-	var speed float64
-	var age int64
+	var progress raceProgress
+	var reserved int64
 	var source downloaders.Source
 	var options map[string]json.RawMessage
-	err = tx.QueryRowContext(ctx, `SELECT owner_id,backend,state,staging_volume,source_json,options_json,source_bytes,reserved_bytes,surge_ip_hint,
+	err = tx.QueryRowContext(ctx, `SELECT owner_id,backend,state,staging_volume,source_json,options_json,source_bytes,reserved_bytes,surge_ip_hint,attempt_id,
 		COALESCE(started_at,?),COALESCE(progress_at,started_at,?),COALESCE(received_bytes,0),COALESCE(byte_total,0),COALESCE(speed_bps,0)
 		FROM tasks WHERE id=? AND state IN ('dispatching','running','reconciling') AND requested_backend='' AND backend IN ('surge','aria2','xunlei')
 		AND NOT EXISTS(SELECT 1 FROM task_failovers WHERE task_id=?) AND NOT EXISTS(SELECT 1 FROM task_races WHERE task_id=?)`, now.Unix(), now.Unix(), id, id, id).Scan(
-		&w.owner, &w.backend, &w.state, &w.volume, &w.source, &w.options, &w.sourceBytes, &reserved, &w.ipHint, &started, &recentProgress, &received, &totalBytes, &speed)
+		&w.owner, &w.backend, &w.state, &w.volume, &w.source, &w.options, &w.sourceBytes, &reserved, &w.ipHint, &w.attempt, &progress.started, &progress.advanced, &progress.received, &progress.total, &progress.speed)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -95,8 +94,9 @@ func (s Service) admitRace(ctx context.Context, id string, now time.Time) (bool,
 	if !s.SurgeRouting.replayable(source) {
 		return false, nil
 	}
-	age = max(0, now.Unix()-started)
-	cohort := newSelectionCohort(source, "", max(w.sourceBytes, totalBytes))
+	age := max(0, now.Unix()-progress.started)
+	progress.total = max(w.sourceBytes, progress.total)
+	cohort := newSelectionCohort(source, "", progress.total)
 	hint := s.SurgeRouting.hint(cohort.host, w.ipHint)
 	initial := (hint == hintProxy || hint == hintConflict) && cohort.bytes >= largeTransferBytes
 	if !initial && age < 5 && w.state != "reconciling" {
@@ -132,7 +132,7 @@ func (s Service) admitRace(ctx context.Context, id string, now time.Time) (bool,
 		return false, err
 	}
 	var next string
-	var estimate float64
+	var estimate deliveryEstimate
 	for _, engine := range s.Engines {
 		if engine.ID == w.backend ||
 			(engine.ID != "surge" && engine.ID != "aria2" && engine.ID != "xunlei") ||
@@ -153,25 +153,21 @@ func (s Service) admitRace(ctx context.Context, id string, now time.Time) (bool,
 		if err != nil {
 			return false, err
 		}
-		eta := evidence.estimate(engine.ID, cohort.bytes, float64(count)/float64(limit), hint)
-		if next == "" || eta < estimate || (eta == estimate && engine.ID < next) {
+		eta := evidence.estimateDelivery(engine.ID, cohort.bytes, float64(count)/float64(limit), hint)
+		if next == "" || eta.seconds < estimate.seconds || (eta.seconds == estimate.seconds && engine.ID < next) {
 			next, estimate = engine.ID, eta
 		}
 	}
 	if next == "" {
 		return false, nil
 	}
-	if speed <= 0 && received > 0 {
-		speed = float64(received) / float64(max(1, age))
+	if progress.received > 0 {
+		progress.recentRate, progress.measured, err = measureRaceProgress(ctx, tx, w, now)
+		if err != nil {
+			return false, err
+		}
 	}
-	noFirstByte := received == 0 && float64(age) >= max(5, main.firstSec*1.5, 10)
-	stalled := received > 0 && now.Unix()-recentProgress >= 10
-	low := age >= 30 && speed > 0 && speed < max(float64(1<<20), main.rate/2)
-	alternativeFaster := received > 0 && cohort.bytes > received && speed > 0 && estimate < float64(cohort.bytes-received)/speed
-	if primaryAvailable && w.state != "reconciling" && !(initial && main.rate == 0 && received == 0) && !noFirstByte && !stalled && !low && !alternativeFaster {
-		return false, nil
-	}
-	if speed > 0 && cohort.bytes > received && !stalled && !alternativeFaster {
+	if primaryAvailable && w.state != "reconciling" && !(initial && main.rate == 0 && progress.received == 0) && !progress.warrantsRace(now, main, estimate) {
 		return false, nil
 	}
 	w.attempt = httpapi.RequestID()

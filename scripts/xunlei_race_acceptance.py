@@ -52,6 +52,10 @@ def prepare(args):
             and server["origin"] == f"http://127.0.0.1:{port}", "candidate must use one unprivileged loopback origin")
     backends = settings["downloaders"]
     require(all(backends.get(key, {}).get("enabled") for key in ENGINES), "enable Surge and Xunlei in the candidate config")
+    panel = urlsplit(backends["xunlei"]["panel_base"])
+    require(panel.scheme in ("http", "https") and panel.hostname and panel.username is None
+            and panel.path.strip("/") and not panel.query and not panel.fragment,
+            "Xunlei panel_base must include the deployed CGI base path")
     require(not any(entry.get("enabled") for key, entry in backends.items() if key not in ENGINES),
             "isolate the two competing backends in this config")
     storage = settings["storage"]
@@ -75,20 +79,21 @@ def prepare(args):
     require(first != second and first not in second.parents and second not in first.parents,
             "backend staging directories overlap")
     loser = (ENGINES - {args.winner}).pop()
-    # A fresh DB and these exact host hints give the intended slow engine the first attempt.
+    first = args.first or loser
+    # A fresh DB and this exact host hint give the named engine the first attempt.
     rule = root / "first-route.txt"
     rule.write_text(f"full:{url.hostname}\n", encoding="utf-8", newline="\n")
     surge = backends["surge"]
     surge.update(replay_hosts=[url.hostname], proxy_networks=[], direct_networks=[], gfw_rules_file="",
-                 proxy_rules_file=str(rule) if loser == "surge" else "",
-                 direct_rules_file=str(rule) if loser == "xunlei" else "")
+                 proxy_rules_file=str(rule) if first == "surge" else "",
+                 direct_rules_file=str(rule) if first == "xunlei" else "")
     settings["database"] = {"path": str(root / "candidate.sqlite")}
     settings["scheduler"] = {"max_running_tasks": 2, "default_user_max_running_tasks": 2}
     write_json(root / "fetchlane.json", settings)
     write_json(root / "manifest.json", {"online": [{"name": f"{args.winner}-wins", "url": args.url,
-        "bytes": args.bytes, "sha256": digest, "winner": args.winner, "race_loser": loser,
+        "bytes": args.bytes, "sha256": digest, "winner": args.winner, "first": first, "race_loser": loser,
         "min_reserved_bytes": args.bytes * 2, "volume": "ssd"}]})
-    print(f"Prepared {args.winner}-wins with {loser} dispatched first.")
+    print(f"Prepared {args.winner}-wins with {first} dispatched first.")
 
 
 def verify(args):
@@ -125,7 +130,8 @@ def verify(args):
         require([row["action"] for row in rows] == ["task_race_started", "task_race_winner", "task_race_reclaimed"],
                 "expected one race, one publication, and post-publication reclaim")
         started, published, reclaimed = [json.loads(row["detail_json"]) for row in rows]
-        require(started["primary"] == race["backend"] and started["alternate"] == task["backend"]
+        first = expected.get("first", expected["race_loser"])
+        require(started["primary"] == first and {started["primary"], started["alternate"]} == ENGINES
                 and int(started["reserved_bytes"]) >= expected["bytes"] and published["attempt_id"] == task["attempt_id"]
                 and reclaimed["backend"] == race["backend"], "audit identity or budget differs from candidate rows")
         files = conn.execute("SELECT relative_path,bytes,sha256 FROM files WHERE task_id=?", (task_id,)).fetchall()
@@ -149,7 +155,7 @@ def verify(args):
             receipts[lane["backend"]] = {"attempt_id": attempt, "job_id": lane["job_id"],
                 "backend_attempt": str(PurePosixPath(remote) / attempt), "local_attempt": str(directory),
                 "reserved_bytes": lane["reserved_bytes"]}
-        evidence = {"task_id": task_id, "winner": task["backend"], "loser": race["backend"],
+        evidence = {"task_id": task_id, "first": started["primary"], "winner": task["backend"], "loser": race["backend"],
                     "loser_cancel_ack": bool(race["cancel_ack"]), "loser_received_bytes": race["received_bytes"],
                     "peak_reserved_bytes": outcome["peak_reserved_bytes"], "bytes": files[0]["bytes"], "attempts": receipts}
     write_json(args.evidence, evidence)
@@ -202,6 +208,7 @@ def main():
     prep.add_argument("--config", required=True, type=Path)
     prep.add_argument("--output", required=True, type=Path)
     prep.add_argument("--winner", required=True, choices=sorted(ENGINES))
+    prep.add_argument("--first", choices=sorted(ENGINES), help="expected first dispatch (default: expected loser)")
     prep.add_argument("--url", required=True)
     prep.add_argument("--bytes", required=True, type=int)
     prep.add_argument("--sha256", required=True)
