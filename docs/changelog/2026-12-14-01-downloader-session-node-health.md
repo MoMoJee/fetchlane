@@ -11,3 +11,7 @@
 ## 续作候选
 
 对齐 ViewTurbo 独立写令牌、配置池约束和回退目标约束。新增管理员网页往返切换、SHA-256 与故障原任务恢复的现场验收脚本。实际 FetchLane 进程和浏览器通过受控的写接口试件，ViewTurbo 宣告版本 `0` 时脚本在发起变更之前退出。 [候选部署、回滚与验收命令](../operations/surge-node-acceptance.md)
+
+## 全池告警与续试
+
+全池失败后保留五分钟无自动切换的 Health 观测窗口，再进行受限复探。`node_operation_failed` 可恢复。兼容配套 ViewTurbo 的独立失败证据时效和同轮目录状态，沿用源时间戳。Go 回归覆盖逐分钟告警样本、过期、重启与续试。 [全池契约与联调门槛](../operations/downloader-health.md#全池故障观测窗口与复探)

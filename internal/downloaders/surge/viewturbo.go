@@ -38,17 +38,19 @@ type ViewStatus struct {
 	Link             string     `json:"linkStatus"`
 	Reason           string     `json:"reason"`
 	Pool             string     `json:"poolStatus"`
+	PoolFailureSince *time.Time `json:"poolFailureSince"`
 }
 
 type ViewCapabilities struct {
-	Version    string   `json:"apiVersion"`
-	Features   []string `json:"capabilities"`
-	Operations int      `json:"nodeOperationVersion"`
-	Nodes      bool     `json:"nodes"`
-	Session    bool     `json:"sessionStatus"`
-	Reauth     bool     `json:"reauthenticationDetection"`
-	Switch     bool     `json:"nodeSwitch"`
-	Failover   bool     `json:"nodeFailover"`
+	Version                string   `json:"apiVersion"`
+	Features               []string `json:"capabilities"`
+	Operations             int      `json:"nodeOperationVersion"`
+	Nodes                  bool     `json:"nodes"`
+	Session                bool     `json:"sessionStatus"`
+	Reauth                 bool     `json:"reauthenticationDetection"`
+	Switch                 bool     `json:"nodeSwitch"`
+	Failover               bool     `json:"nodeFailover"`
+	FailureEvidenceSeconds int      `json:"nodeFailureEvidenceMaxAgeSeconds"`
 }
 
 type ViewSnapshot struct {
@@ -89,7 +91,39 @@ func (v *ViewTurbo) Run(ctx context.Context) {
 }
 
 func Fresh(t *time.Time, now time.Time) bool {
-	return t != nil && !t.After(now.Add(5*time.Second)) && now.Sub(*t) <= viewSampleLifetime
+	return freshFor(t, now, viewSampleLifetime)
+}
+
+func freshFor(t *time.Time, now time.Time, age time.Duration) bool {
+	return t != nil && !t.After(now.Add(5*time.Second)) && now.Sub(*t) <= age
+}
+
+// The live status timestamp and healthy probes always use the short lifetime.
+// A newer gateway can separately advertise bounded, same-session failure evidence.
+func (s ViewSnapshot) freshFailure(t *time.Time, now time.Time) bool {
+	seconds := s.Capabilities.FailureEvidenceSeconds
+	if seconds <= 0 || seconds > 600 {
+		return Fresh(t, now)
+	}
+	return freshFor(t, now, time.Duration(seconds)*time.Second)
+}
+
+func (s ViewSnapshot) AllCandidatesFailed(now time.Time) bool {
+	status := s.Status
+	if status.Pool != "all_unhealthy" || !Fresh(status.SampledAt, now) || status.Reason == "sample_stale" || status.Ready == nil || *status.Ready || status.Link != "unhealthy" {
+		return false
+	}
+	count := 0
+	for _, node := range s.Nodes {
+		if !node.Candidate {
+			continue
+		}
+		count++
+		if node.Health != "unhealthy" || node.Evidence != "proxy_https" || !s.freshFailure(node.CheckedAt, now) {
+			return false
+		}
+	}
+	return count > 0
 }
 
 func (v *ViewTurbo) Snapshot() ViewSnapshot {
@@ -110,12 +144,20 @@ func (v *ViewTurbo) Snapshot() ViewSnapshot {
 			snap.Status.Reason = "sample_stale"
 		}
 	}
-	if (snap.Status.Session == "authenticated" || snap.Status.Session == "reauthentication_required") && !Fresh(snap.Status.SessionCheckedAt, now) {
+	sessionFresh := Fresh(snap.Status.SessionCheckedAt, now)
+	if snap.Status.Session == "authenticated" && snap.AllCandidatesFailed(now) {
+		sessionFresh = snap.freshFailure(snap.Status.SessionCheckedAt, now)
+	}
+	if (snap.Status.Session == "authenticated" || snap.Status.Session == "reauthentication_required") && !sessionFresh {
 		snap.Status.Session = "unknown"
 	}
 	for i := range snap.Nodes {
 		node := &snap.Nodes[i]
-		if node.Health != "unknown" && (stale || !Fresh(node.CheckedAt, now)) {
+		fresh := Fresh(node.CheckedAt, now)
+		if node.Health == "unhealthy" {
+			fresh = snap.freshFailure(node.CheckedAt, now)
+		}
+		if node.Health != "unknown" && (stale || !fresh) {
 			node.Health, node.Reason, node.Evidence = "unknown", "sample_stale", ""
 		}
 	}
@@ -140,22 +182,7 @@ func (v *ViewTurbo) refresh(ctx context.Context) {
 	if err := v.get(ctx, "/v1/status", &status); err != nil || status.Version != 1 {
 		return
 	}
-	status.Reason = viewReason(status.Reason)
-	status.CurrentName = viewLabel(status.CurrentName)
-	if !NodeID.MatchString(status.CurrentID) {
-		status.CurrentID = ""
-	}
-	switch {
-	case !snapshot.Capabilities.Session && status.Reason == "waiting_for_login":
-		status.Session = "waiting_for_login"
-	case !snapshot.Capabilities.Session:
-		status.Session = "unknown"
-	case status.Session == "reauthentication_required" && !snapshot.Capabilities.Reauth:
-		status.Session = "unknown"
-	case status.Session != "reauthentication_required" && status.Session != "authenticated" && status.Session != "waiting_for_login":
-		status.Session = "unknown"
-	}
-	snapshot.Status = status
+	snapshot.Status = checkedViewStatus(status, snapshot.Capabilities)
 	if !snapshot.Capabilities.Nodes {
 		return
 	}
@@ -164,10 +191,17 @@ func (v *ViewTurbo) refresh(ctx context.Context) {
 		SampledAt *time.Time   `json:"sampledAt"`
 		CurrentID string       `json:"currentNodeId"`
 		Nodes     []NodeHealth `json:"nodes"`
+		Status    *ViewStatus  `json:"status"`
 	}
 	if err := v.get(ctx, "/v1/nodes", &directory); err != nil || directory.Version != 1 || len(directory.Nodes) > 33 {
 		return
 	}
+	if directory.Status != nil && directory.Status.Version == 1 {
+		// A gateway can include the same-lock status sample in its directory.
+		// This avoids a false gap when an upstream poll lands between the GETs.
+		snapshot.Status = checkedViewStatus(*directory.Status, snapshot.Capabilities)
+	}
+	status = snapshot.Status
 	coherent := directory.SampledAt != nil && status.SampledAt != nil && directory.SampledAt.Equal(*status.SampledAt) && directory.CurrentID == status.CurrentID
 	seen := make(map[string]bool, len(directory.Nodes))
 	for _, node := range directory.Nodes {
@@ -191,6 +225,25 @@ func (v *ViewTurbo) refresh(ctx context.Context) {
 	}
 }
 
+func checkedViewStatus(status ViewStatus, capabilities ViewCapabilities) ViewStatus {
+	status.Reason = viewReason(status.Reason)
+	status.CurrentName = viewLabel(status.CurrentName)
+	if !NodeID.MatchString(status.CurrentID) {
+		status.CurrentID = ""
+	}
+	switch {
+	case !capabilities.Session && status.Reason == "waiting_for_login":
+		status.Session = "waiting_for_login"
+	case !capabilities.Session:
+		status.Session = "unknown"
+	case status.Session == "reauthentication_required" && !capabilities.Reauth:
+		status.Session = "unknown"
+	case status.Session != "reauthentication_required" && status.Session != "authenticated" && status.Session != "waiting_for_login":
+		status.Session = "unknown"
+	}
+	return status
+}
+
 func (v *ViewTurbo) get(ctx context.Context, route string, out any) error {
 	return v.client.do(ctx, http.MethodGet, v.client.endpoint+route, true, nil, out, false)
 }
@@ -205,7 +258,7 @@ func viewLabel(label string) string {
 
 func viewReason(reason string) string {
 	switch reason {
-	case "ready", "starting", "warming", "waiting_for_login", "waiting_for_node", "cli_unavailable", "cli_requires_root", "configuration_unreadable", "configuration_mismatch", "restoring_session", "restore_backoff", "restore_failed", "proxy_probe_failed", "proxy_probe_passed", "sample_stale", "not_verified", "node_changed", "status_unavailable", "switching", "reauthentication_required":
+	case "ready", "starting", "warming", "waiting_for_login", "waiting_for_node", "cli_unavailable", "cli_requires_root", "configuration_unreadable", "configuration_mismatch", "restoring_session", "restore_backoff", "restore_failed", "node_operation_failed", "proxy_probe_failed", "proxy_probe_passed", "sample_stale", "not_verified", "node_changed", "status_unavailable", "switching", "reauthentication_required":
 		return reason
 	default:
 		return "unverified"

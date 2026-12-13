@@ -112,14 +112,13 @@ func (s Service) surgeHealth() surgeHealth {
 	return s.DownloaderHealth.Surge.health()
 }
 
-func summarizeView(view surge.ViewSnapshot, legacyReady, switching bool) surgeSummary {
+func summarizeView(view surge.ViewSnapshot, legacyReady, switching bool, now time.Time) surgeSummary {
 	status := view.Status
 	result := surgeSummary{Pool: "unknown", Session: "unknown", Proxy: "unknown", Reason: status.Reason}
 	if status.SampledAt != nil {
 		sampledAt := status.SampledAt.UTC()
 		result.SampledAt = &sampledAt
 	}
-	now := time.Now()
 	switch status.Session {
 	case "authenticated":
 		result.Session = "valid"
@@ -156,13 +155,13 @@ func summarizeView(view surge.ViewSnapshot, legacyReady, switching bool) surgeSu
 		result.ConfiguredCandidates = &count
 	}
 	switch {
-	case switching:
+	case switching || status.Reason == "switching":
 		result.Pool, result.Proxy, result.Reason = "switching", "unknown", "switch_in_progress"
 	case result.Session == "reauth_required":
 		result.Pool = "reauth_required"
 	case result.Session == "waiting_for_login":
 		result.Pool = "waiting_for_login"
-	case status.Pool == "all_unhealthy" && count > 0 && count == failed && surge.Fresh(status.SampledAt, now):
+	case view.AllCandidatesFailed(now):
 		result.Pool, result.Reason = "all_failed", "all_candidates_failed"
 	case failed > 0 || (result.Proxy == "unavailable" && status.Reason == "proxy_probe_failed"):
 		result.Pool = "degraded"

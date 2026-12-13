@@ -269,3 +269,59 @@ func TestSurgeSwitchDoesNotOfferUnconfiguredExitForRestore(t *testing.T) {
 		t.Fatal(view.requests, "unverified former exit was reopened")
 	}
 }
+
+func TestSurgeAllFailedSuppliesMinuteSamplesBeforeBoundedRetry(t *testing.T) {
+	now := time.Now().UTC().Truncate(time.Second)
+	start := now.Add(-surgePoolObservation)
+	probe := start.Add(-90 * time.Second)
+	view := testViewSnapshot()
+	view.Status.Ready, view.Status.Link, view.Status.Reason, view.Status.Pool = new(false), "unhealthy", "node_operation_failed", "all_unhealthy"
+	view.Status.CurrentID = "" // ViewTurbo stops the CLI and holds admission after failed writes.
+	view.Status.PoolFailureSince = &start
+	view.Capabilities.FailureEvidenceSeconds = 600
+	for i := range view.Nodes {
+		view.Nodes[i].Health = "unhealthy"
+		view.Nodes[i].CheckedAt = &probe
+	}
+	control := &SurgeControl{}
+	prior := &surgeOperation{State: "failed", Finished: new(start.Unix())}
+	for _, m := range []int{1, 2, 3, 4} {
+		at := start.Add(time.Duration(m) * time.Minute)
+		view.Status.SampledAt = &at
+		if summary := summarizeView(view, false, false, at); summary.Pool != "all_failed" || summary.Proxy != "unavailable" || summary.Session != "valid" || !summary.SampledAt.Equal(at) || control.recoveryDue(view, prior, at) {
+			t.Fatalf("observation interrupted at minute %d", m)
+		}
+		if !view.AllCandidatesFailed(at) {
+			t.Fatalf("lost failure evidence at minute %d", m)
+		}
+	}
+	view.Status.SampledAt = &now
+	if summary := summarizeView(view, false, false, now); summary.Pool != "all_failed" || summary.Proxy != "unavailable" || summary.Session != "valid" || !summary.SampledAt.Equal(now) {
+		t.Fatal(summary)
+	}
+	if !control.recoveryDue(view, prior, now) {
+		t.Fatal("fully failed pool never became eligible for a reprobe")
+	}
+	backedOff := *prior
+	backedOff.Finished = new(now.Add(-30 * time.Second).Unix())
+	if control.recoveryDue(view, &backedOff, now) {
+		t.Fatal("manual failure backoff was ignored")
+	}
+	// A restart can use the upstream outage start without waiting another window.
+	restarted := &SurgeControl{}
+	if !restarted.recoveryDue(view, prior, now) {
+		t.Fatal("restart lost the outage start")
+	}
+	if got := summarizeView(view, false, true, now); got.Pool != "switching" {
+		t.Fatal(got)
+	}
+	view.Status.Pool = "pending_verification"
+	view.Nodes[1].Health = "unknown"
+	if !control.recoveryDue(view, prior, now) {
+		t.Fatal("held gateway with an eligible candidate cannot recover")
+	}
+	view.Status.Session = "waiting_for_login"
+	if control.recoveryDue(view, prior, now) {
+		t.Fatal("attempted recovery without initialized login")
+	}
+}

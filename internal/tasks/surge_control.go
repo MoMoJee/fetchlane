@@ -19,6 +19,11 @@ import (
 
 const surgeFaultDrain = 30 * time.Second
 const surgeDrainLimit = 3 * time.Minute
+
+// Allow a minute-aligned collector to first see the outage and then sustain
+// its three-minute alert. Until then leave the pool evidence visible.
+const surgePoolObservation = 5 * time.Minute
+const surgeRecoveryBackoff = time.Minute
 const surgeStopReason = "surge_fault_stopping"
 
 var operationID = regexp.MustCompile(`^[0-9a-f]{32}$`)
@@ -38,6 +43,8 @@ type SurgeControl struct {
 	latest      atomic.Pointer[surgeOperation]
 	lastWrite   atomic.Pointer[surgeOperation]
 	initialized atomic.Bool
+	// Only the controller loop accesses the fallback clock for older gateways.
+	poolFailedSince time.Time
 }
 
 type surgeOperation struct {
@@ -89,7 +96,12 @@ func (c *SurgeControl) health() surgeHealth {
 	if c.view == nil && !c.basicReady() {
 		view.Status.Reason = "readiness_unavailable"
 	}
-	result := surgeHealth{Summary: summarizeView(view, c.basicReady(), op.active()), CurrentID: view.Status.CurrentID,
+	now := time.Now()
+	switching := op.active()
+	if switching && op.Mode == "failover" && op.State == "draining" && view.AllCandidatesFailed(now) {
+		switching = false
+	}
+	result := surgeHealth{Summary: summarizeView(view, c.basicReady(), switching, now), CurrentID: view.Status.CurrentID,
 		CurrentName: view.Status.CurrentName, SessionCheckedAt: view.Status.SessionCheckedAt, Nodes: append([]surge.NodeHealth{}, view.Nodes...), Operation: op}
 	result.DispatchPaused = c.nodeFence(view, op)
 	result.CanSwitch = operationSupport(view, "manual") && !op.active() && surge.Fresh(view.Status.SampledAt, time.Now()) &&
@@ -136,6 +148,44 @@ func observedExit(view surge.ViewSnapshot, node string, since int64) bool {
 func viewFault(view surge.ViewSnapshot) bool {
 	return view.Status.Ready != nil && !*view.Status.Ready && view.Status.Link == "unhealthy" && view.Status.Reason == "proxy_probe_failed" &&
 		view.Status.Session != "reauthentication_required" && view.Status.Session != "waiting_for_login"
+}
+
+func recoveryNeeded(view surge.ViewSnapshot) bool {
+	status := view.Status
+	return viewFault(view) || (status.Ready != nil && !*status.Ready && status.Link == "unhealthy" &&
+		status.Reason == "node_operation_failed" && status.Session != "reauthentication_required" && status.Session != "waiting_for_login")
+}
+
+func (c *SurgeControl) poolReprobeDue(view surge.ViewSnapshot, now time.Time) bool {
+	poolFailed := view.AllCandidatesFailed(now)
+	if !poolFailed {
+		c.poolFailedSince = time.Time{}
+	} else if since := view.Status.PoolFailureSince; since != nil && !since.After(now) && !since.After(*view.Status.SampledAt) {
+		c.poolFailedSince = *since
+	} else if c.poolFailedSince.IsZero() {
+		c.poolFailedSince = now
+	}
+	if !poolFailed {
+		return false
+	}
+	lifetime := view.Capabilities.FailureEvidenceSeconds
+	return lifetime > int(surgePoolObservation.Seconds()) && lifetime <= 600 && now.Sub(c.poolFailedSince) >= surgePoolObservation
+}
+
+func (c *SurgeControl) recoveryDue(view surge.ViewSnapshot, op *surgeOperation, now time.Time) bool {
+	mayReprobe := c.poolReprobeDue(view, now)
+	if !operationSupport(view, "failover") || !surge.Fresh(view.Status.SampledAt, now) || !recoveryNeeded(view) {
+		return false
+	}
+	if op != nil && (op.Finished == nil || now.Sub(time.Unix(*op.Finished, 0)) < surgeRecoveryBackoff) {
+		return false
+	}
+	if view.AllCandidatesFailed(now) {
+		return mayReprobe
+	}
+	return slices.ContainsFunc(view.Nodes, func(n surge.NodeHealth) bool {
+		return n.Candidate && n.ID != view.Status.CurrentID && n.Health != "unhealthy"
+	})
 }
 
 func (c *SurgeControl) run(ctx context.Context) {
@@ -188,8 +238,7 @@ func (c *SurgeControl) tick(ctx context.Context) error {
 	}
 	view, op := c.snapshot(), c.latest.Load()
 	if !op.active() {
-		if operationSupport(view, "failover") && viewFault(view) && slices.ContainsFunc(view.Nodes, func(n surge.NodeHealth) bool { return n.Candidate && n.ID != view.Status.CurrentID }) &&
-			(op == nil || op.Finished != nil && time.Since(time.Unix(*op.Finished, 0)) >= time.Minute) {
+		if c.recoveryDue(view, op, time.Now()) {
 			_, err := c.enqueue(ctx, httpapi.RequestID(), "", "failover", "")
 			return err
 		}
@@ -297,8 +346,15 @@ func (c *SurgeControl) drain(ctx context.Context, op surgeOperation, view surge.
 	if op.Mode == "manual" && view.Status.CurrentID != op.Previous {
 		return c.transition(ctx, op, "failed", "exit_changed", view.Status.CurrentID)
 	}
-	if op.Mode == "failover" && !viewFault(view) {
-		return nil
+	if op.Mode == "failover" {
+		now := time.Now()
+		if view.AllCandidatesFailed(now) && !c.poolReprobeDue(view, now) {
+			// The last missing evidence can arrive while work is draining.
+			return c.transition(ctx, op, "failed", "pool_observation", view.Status.CurrentID)
+		}
+		if !recoveryNeeded(view) {
+			return nil
+		}
 	}
 	if view.Status.Session == "waiting_for_login" || view.Status.Session == "reauthentication_required" {
 		return nil
@@ -403,7 +459,7 @@ func (s Service) stopForSurgeFault() bool {
 	}
 	op := c.latest.Load()
 	return op != nil && op.Mode == "failover" && op.State == "draining" &&
-		time.Since(time.Unix(op.Created, 0)) >= surgeFaultDrain && viewFault(c.snapshot())
+		time.Since(time.Unix(op.Created, 0)) >= surgeFaultDrain && recoveryNeeded(c.snapshot())
 }
 
 func (s Service) surgeNodeID(backend string) string {
