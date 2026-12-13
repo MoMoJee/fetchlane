@@ -19,3 +19,4 @@
 | 2026-12-13 | [管理员切换 ViewTurbo 节点](2026-12-13-10-viewturbo-node-management.md) |
 | 2026-12-14 | [智能 HTTP 多引擎竞速](2026-12-14-02-smart-http-racing.md) |
 | 2026-12-14 | [下载器会话健康与 ViewTurbo 节点管理候选](2026-12-14-01-downloader-session-node-health.md) |
+| 2026-12-14 | [百度分享存储与动态调度实测](2026-12-14-03-baidu-storage-scheduler.md) |

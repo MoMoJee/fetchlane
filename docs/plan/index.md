@@ -19,3 +19,4 @@
 | [2026-12-13-10-viewturbo-node-management](2026-12-13-10-viewturbo-node-management.md) | FetchLane 管理员面板切换 ViewTurbo 节点 | 下一阶段 | [需求登记](../changelog/2026-12-13-10-viewturbo-node-management.md) |
 | [2026-12-14-02-smart-http-racing](2026-12-14-02-smart-http-racing.md) | 智能 HTTP 多引擎竞速与任务展示 | 本地验证，待候选现场验收 | [变更说明](../changelog/2026-12-14-02-smart-http-racing.md) |
 | [2026-12-14-01-downloader-session-node-health](2026-12-14-01-downloader-session-node-health.md) | 下载器登录健康、ViewTurbo 节点管理与故障恢复 | 只读通过，节点操作验收候选待正式能力 | [实施与验证](../changelog/2026-12-14-01-downloader-session-node-health.md) |
+| [2026-12-14-03-baidu-storage-scheduler](2026-12-14-03-baidu-storage-scheduler.md) | 百度分享 V31 顺序存储与 V32 动态调度 | in-progress | [隔离实测](../changelog/2026-12-14-03-baidu-storage-scheduler.md) |
