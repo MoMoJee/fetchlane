@@ -10,5 +10,5 @@
 | [2026-12-13-01-remove-ci](2026-12-13-01-remove-ci.md) | 移除流水线 | done | [变更说明](../changelog/2026-12-13-01-remove-ci.md) |
 | [2026-12-13-02-downloader-card-errors](2026-12-13-02-downloader-card-errors.md) | 移除下载器卡片中的历史任务错误 | done | [变更说明](../changelog/2026-12-13-02-downloader-card-errors.md) |
 | [2026-12-13-03-download-logs](2026-12-13-03-download-logs.md) | 下载日志、批量提交与管理首页 | done | [变更说明](../changelog/2026-12-13-03-download-logs.md) |
-| [2026-12-13-04-baidu-parallel-download](2026-12-13-04-baidu-parallel-download.md) | 百度网盘单文件并行下载 | ready | [需求登记](../changelog/2026-12-13-04-baidu-parallel-download.md) |
+| [2026-12-13-04-baidu-parallel-download](2026-12-13-04-baidu-parallel-download.md) | 百度网盘单文件并行下载 | in-progress | [需求登记](../changelog/2026-12-13-04-baidu-parallel-download.md) |
 | [2026-12-13-05-surge-viewturbo](2026-12-13-05-surge-viewturbo.md) | Surge HTTP/HTTPS 适配、智能选路与代理管理 | ready | [需求登记](../changelog/2026-12-13-05-surge-viewturbo.md) |
