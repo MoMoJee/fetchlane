@@ -10,17 +10,16 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
-	"sort"
+	"time"
 	"unsafe"
 
 	"golang.org/x/sys/unix"
 )
 
 const (
-	topDirectory        = 0x00020000 // FS_TOPDIR_FL
-	ioctlFiemap         = 0xc020660b // FS_IOC_FIEMAP on Linux amd64
-	placementProbeSize  = 16 << 20
-	placementCandidates = 32
+	ioctlFiemap             = 0xc020660b // FS_IOC_FIEMAP on Linux amd64
+	maxPlacementAllocations = 32
+	placementTimeBudget     = 5 * time.Second
 )
 
 type fiemapExtent struct {
@@ -105,170 +104,100 @@ func placeSequentialOutput(ctx context.Context, root *os.Root, scratch string, s
 	if err := root.Mkdir(scratch, 0700); err != nil {
 		return nil, "", report, err
 	}
+	name = filepath.Join(scratch, "data")
+	f, err := root.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+	if err != nil {
+		_ = root.RemoveAll(scratch)
+		return nil, "", report, err
+	}
 	defer func() {
 		if file == nil {
+			f.Close()
 			_ = root.RemoveAll(scratch)
 		}
 	}()
-	dir, err := root.Open(scratch)
-	if err != nil {
-		return nil, "", report, err
-	}
-	defer dir.Close()
 	var fs unix.Statfs_t
-	if err := unix.Fstatfs(int(dir.Fd()), &fs); err != nil {
+	if err := unix.Fstatfs(int(f.Fd()), &fs); err != nil {
 		return nil, "", report, err
 	}
 	if fs.Type != unix.EXT4_SUPER_MAGIC || fs.Bsize <= 0 || fs.Blocks == 0 {
 		return nil, "", report, placementUnavailable
 	}
 	capacity := float64(fs.Blocks) * float64(fs.Bsize)
-	if fs.Bavail < uint64((size+fs.Bsize-1)/fs.Bsize) {
+	needed := uint64((size + fs.Bsize - 1) / fs.Bsize)
+	if fs.Bavail < needed {
 		return nil, "", report, placementUnavailable
 	}
-	flags, err := unix.IoctlGetInt(int(dir.Fd()), unix.FS_IOC_GETFLAGS)
-	if err != nil {
-		return nil, "", report, placementError(err)
-	}
-	if err := unix.IoctlSetPointerInt(int(dir.Fd()), unix.FS_IOC_SETFLAGS, flags|topDirectory); err != nil {
-		return nil, "", report, placementError(err)
-	}
-
-	type probe struct {
-		name  string
-		stats placementStats
-	}
-	var probes []probe
-	sampleSize := min(size, int64(placementProbeSize))
-	probeBlocks := uint64((sampleSize + fs.Bsize - 1) / fs.Bsize)
-	neededBlocks := uint64((size + fs.Bsize - 1) / fs.Bsize)
-	// Hold short probes until the winner is chosen. When the volume is tight,
-	// reserve room for at least one full extension instead of filling it up.
-	count := min(uint64(placementCandidates), 1+(fs.Bavail-neededBlocks)/probeBlocks)
-	front := 0
-	for i := uint64(0); i < count; i++ {
+	deadline := time.Now().Add(placementTimeBudget)
+	var previous placementStats
+	for i := 0; i < maxPlacementAllocations; i++ {
 		if err := ctx.Err(); err != nil {
 			return nil, "", report, err
 		}
-		candidate := filepath.Join(scratch, fmt.Sprintf("zone-%02d", i))
-		if err := root.Mkdir(candidate, 0700); err != nil {
-			return nil, "", report, err
-		}
-		pathname := filepath.Join(candidate, "data")
-		f, err := root.OpenFile(pathname, os.O_RDWR|os.O_CREATE|os.O_EXCL, 0600)
-		if err != nil {
-			return nil, "", report, err
-		}
-		err = unix.Fallocate(int(f.Fd()), 0, 0, sampleSize)
-		if err != nil {
-			f.Close()
-			if len(probes) > 0 && (errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT)) {
-				break
-			}
+		if err := unix.Fallocate(int(f.Fd()), 0, 0, size); err != nil {
 			return nil, "", report, placementError(err)
 		}
-		stats, err := allocationMap(f, sampleSize, capacity)
-		f.Close()
-		if err != nil {
-			return nil, "", report, placementError(err)
-		}
-		probes = append(probes, probe{pathname, stats})
-		if stats.preferred() {
-			front++
-		}
-		if len(probes) >= 8 && front >= 4 {
-			break
-		}
-	}
-	report.probes = len(probes)
-	sort.SliceStable(probes, func(i, j int) bool { return probes[i].stats.betterThan(probes[j].stats) })
-	if len(probes) > 0 {
-		report.bestProbe = probes[0].stats
-	}
-	var best *os.File
-	var bestName string
-	defer func() {
-		if best != nil && file != best {
-			best.Close()
-		}
-	}()
-	checked := 0
-	for _, candidate := range probes {
-		// Extending an inode keeps its allocated prefix. A probe beyond the
-		// physical ceiling cannot be recovered by allocating a longer tail.
-		if candidate.stats.Max > maxPlacementEndPct {
-			continue
-		}
-		if best != nil && checked >= 8 {
-			break
-		}
-		checked++
-		if err := ctx.Err(); err != nil {
-			return nil, "", report, err
-		}
-		if err := unix.Fstatfs(int(dir.Fd()), &fs); err != nil {
-			return nil, "", report, err
-		}
-		if fs.Bavail < neededBlocks-probeBlocks {
-			break
-		}
-		f, err := root.OpenFile(candidate.name, os.O_RDWR, 0600)
+		info, err := f.Stat()
 		if err != nil {
 			return nil, "", report, err
 		}
-		err = unix.Fallocate(int(f.Fd()), 0, 0, size)
-		if err != nil {
-			truncateErr := f.Truncate(sampleSize)
-			f.Close()
-			if truncateErr != nil {
-				return nil, "", report, errors.Join(err, truncateErr)
-			}
-			if errors.Is(err, unix.ENOSPC) || errors.Is(err, unix.EDQUOT) {
-				report.attempts = append(report.attempts, placementAttempt{outcome: "insufficient_space"})
-				continue
-			}
-			return nil, "", report, placementError(err)
+		if info.Size() != size {
+			return nil, "", report, placementUnavailable
 		}
-		stats, err := allocationMap(f, size, capacity)
-		if err != nil && !errors.Is(err, placementUnavailable) {
-			f.Close()
-			return nil, "", report, placementError(err)
+		stats, mapErr := allocationMap(f, size, capacity)
+		if ctx.Err() != nil {
+			return nil, "", report, ctx.Err()
 		}
-		if err == nil && stats.acceptable(size) && (best == nil || stats.betterThan(report.selected)) {
-			report.attempts = append(report.attempts, placementAttempt{stats, "retained"})
-			if best != nil {
-				shrink := best.Truncate(sampleSize)
-				best.Close()
-				if shrink != nil {
-					f.Close()
-					return nil, "", report, shrink
-				}
+		if mapErr != nil {
+			if errors.Is(placementError(mapErr), placementUnavailable) {
+				// Fallocate has reserved the entire file. FIEMAP is used
+				// for choosing physical placement, not for content access.
+				report.attempts = append(report.attempts, placementAttempt{outcome: "unmapped"})
+				report.outcome = "unmapped"
+				return f, name, report, nil
 			}
-			best, bestName, report.selected = f, candidate.name, stats
-			if stats.preferred() {
-				break
-			}
-			continue
+			return nil, "", report, placementError(mapErr)
 		}
-		outcome := "inferior"
-		if err != nil {
-			outcome = "incomplete_map"
-		} else if !stats.acceptable(size) {
-			outcome = "slow_region"
+		if report.best.Extents == 0 || stats.betterThan(report.best) {
+			report.best = stats
+		}
+		outcome := choosePlacementOutcome(stats, previous, size, i+1 == maxPlacementAllocations || !time.Now().Before(deadline))
+		if outcome == "advance_cursor" || outcome == "rotate_inode" {
+			if err := unix.Fstatfs(int(f.Fd()), &fs); err != nil {
+				return nil, "", report, err
+			}
+			// Keep the usable allocation when another writer could consume
+			// the released space. In either case only one full copy exists.
+			if fs.Bavail < needed/16 {
+				outcome = "space_pressure"
+			}
 		}
 		report.attempts = append(report.attempts, placementAttempt{stats, outcome})
-		// Release the rejected extension, but keep its original probe pinned
-		// so later candidates are still in their earlier allocation groups.
-		shrink := f.Truncate(sampleSize)
-		f.Close()
-		if shrink != nil {
-			return nil, "", report, shrink
+		if outcome != "advance_cursor" && outcome != "rotate_inode" {
+			report.selected, report.outcome = stats, outcome
+			return f, name, report, nil
 		}
+		if err := f.Truncate(0); err != nil {
+			return nil, "", report, err
+		}
+		if outcome == "rotate_inode" {
+			// A pinned allocation goal may reuse exactly the same area.
+			// Rotate only the empty inode and keep one full reservation.
+			replacement := filepath.Join(scratch, fmt.Sprintf("data-%02d", i+1))
+			next, err := root.OpenFile(replacement, os.O_CREATE|os.O_EXCL|os.O_RDWR, 0600)
+			if err != nil {
+				return nil, "", report, err
+			}
+			_ = f.Close()
+			if err := root.Remove(name); err != nil {
+				next.Close()
+				return nil, "", report, err
+			}
+			f, name = next, replacement
+		}
+		previous = stats
 	}
-	if best == nil {
-		return nil, "", report, placementUnavailable
-	}
-	return best, bestName, report, nil
+	return nil, "", report, placementUnavailable
 }
 
 type directOutput struct{ io.WriterAt }

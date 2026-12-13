@@ -74,7 +74,7 @@ type Service struct {
 func New(s Service) Service {
 	s.publishMu = new(sync.Mutex)
 	s.earlyPublish = make(chan struct{}, 1)
-	s.sequentialPublish = &sequenceQueue{verify: make(chan struct{}, 16), writes: make(chan struct{}, 6)}
+	s.sequentialPublish = newSequenceQueue()
 	s.fileMu = new(sync.RWMutex)
 	s.watermark = new(atomic.Bool)
 	s.metrics = &metricSampler{}

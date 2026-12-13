@@ -1,5 +1,7 @@
 package tasks
 
+import "math"
+
 // placementStats is relative to the volume's reported capacity. First and
 // last follow logical order. Min and max describe the entire physical span.
 type placementStats struct {
@@ -13,10 +15,9 @@ type placementAttempt struct {
 }
 
 type placementResult struct {
-	selected  placementStats
-	probes    int
-	attempts  []placementAttempt
-	bestProbe placementStats
+	selected, best placementStats
+	outcome        string
+	attempts       []placementAttempt
 }
 
 const (
@@ -44,4 +45,22 @@ func (s placementStats) betterThan(other placementStats) bool {
 		return s.Max < other.Max
 	}
 	return s.Runs < other.Runs
+}
+
+// A good current allocation is worth retaining. Without room for a second
+// full reservation, only a verified complete allocation still held on disk
+// can be selected after the cursor budget expires.
+func choosePlacementOutcome(stats, previous placementStats, size int64, exhausted bool) string {
+	switch {
+	case stats.preferred() && stats.acceptable(size):
+		return "front_15"
+	case stats.acceptable(size):
+		return "early_available"
+	case exhausted:
+		return "budget_exhausted"
+	case previous.Extents > 0 && math.Abs(stats.First-previous.First) < 0.01 && math.Abs(stats.Last-previous.Last) < 0.01 && math.Abs(stats.Weighted-previous.Weighted) < 0.01:
+		return "rotate_inode"
+	default:
+		return "advance_cursor"
+	}
 }

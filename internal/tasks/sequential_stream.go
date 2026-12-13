@@ -12,18 +12,11 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
 )
-
-type sequenceQueue struct {
-	verify   chan struct{}
-	writes   chan struct{}
-	appendMu sync.Mutex
-}
 
 type sequenceBatch struct {
 	work            work
@@ -38,6 +31,7 @@ type sequenceBatch struct {
 	allocated, next int64
 	indexed         atomic.Int64
 	received        atomic.Int64
+	writeTurns      atomic.Int64
 }
 
 func (s Service) openSequentialBatch(ctx context.Context, w work, outputs []downloaders.Output) (func(context.Context, downloaders.RangeStream) error, func() error, error) {
@@ -87,7 +81,7 @@ func (s Service) openSequentialBatch(ctx context.Context, w work, outputs []down
 				started := time.Now()
 				finishErr = errors.Join(b.file.Truncate(b.next), b.file.Sync())
 				if finishErr == nil {
-					slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_batch_synced", "bytes", b.received.Load(), "files", b.indexed.Load(), "sync_ms", time.Since(started).Milliseconds())
+					slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_batch_synced", "bytes", b.received.Load(), "files", b.indexed.Load(), "write_turns", b.writeTurns.Load(), "sync_ms", time.Since(started).Milliseconds())
 				}
 			}
 			finishErr = errors.Join(finishErr, b.file.Close())
@@ -124,7 +118,7 @@ func (b *sequenceBatch) sampleWrites(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_write_progress", "bytes", b.received.Load(), "write_slots", len(b.queue.writes), "verification_slots", len(b.queue.verify))
+			slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_write_progress", "bytes", b.received.Load(), "write_slots", len(b.queue.writes), "verification_slots", len(b.queue.verify), "write_turns", b.writeTurns.Load())
 		}
 	}
 }
@@ -140,7 +134,13 @@ func (b *sequenceBatch) allocate(ctx context.Context) {
 	if err == nil {
 		scratch := filepath.Join(b.directory, "placement")
 		var temp string
-		b.file, temp, placement, err = placeSequentialOutput(ctx, b.root, scratch, b.allocated)
+		select {
+		case b.queue.placement <- struct{}{}:
+			b.file, temp, placement, err = placeSequentialOutput(ctx, b.root, scratch, b.allocated)
+			<-b.queue.placement
+		case <-ctx.Done():
+			err = ctx.Err()
+		}
 		if err == nil {
 			err = b.root.Rename(temp, filepath.Join(b.directory, "data"))
 		}
@@ -165,7 +165,7 @@ func (b *sequenceBatch) allocate(ctx context.Context) {
 	}
 	slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt,
 		"stage", stage, "allocated_bytes", b.allocated, "duration_ms", time.Since(started).Milliseconds(),
-		"probe_count", placement.probes, "best_probe_pct", placement.bestProbe.Weighted, "expanded_count", len(placement.attempts), placementLog(placement.selected))
+		"placement_outcome", placement.outcome, "best_observed_pct", placement.best.Weighted, "expanded_count", len(placement.attempts), placementLog(placement.selected))
 }
 
 func placementLog(s placementStats) slog.Attr {
@@ -302,41 +302,7 @@ func (b *sequenceBatch) appendRange(ctx context.Context, source io.ReaderAt, chu
 	if !strings.EqualFold(chunk.SHA256, hex.EncodeToString(sum[:])) {
 		return sequentialExtent{}, downloaders.ErrInvalidOutput
 	}
-	b.queue.appendMu.Lock()
-	if err := ctx.Err(); err != nil {
-		b.queue.appendMu.Unlock()
-		return sequentialExtent{}, err
-	}
-	offset := b.next
-	if offset > b.allocated-padded {
-		b.queue.appendMu.Unlock()
-		return sequentialExtent{}, downloaders.ErrInvalidOutput
-	}
-	b.next += padded
-	extent := sequentialExtent{chunk.Offset, offset, chunk.Length, chunk.SHA256}
-	// Reserve offsets after verification. Enqueue adjacent writes in the same
-	// order while six worker slots issue I/O independently of checksum work.
-	var wg sync.WaitGroup
-	faults := make([]error, (len(buf)-1)/sequentialBlock+1)
-	for start := 0; start < len(buf); start += sequentialBlock {
-		b.queue.writes <- struct{}{}
-		wg.Go(func() {
-			defer func() { <-b.queue.writes }()
-			data := buf[start:min(len(buf), start+sequentialBlock)]
-			n, err := b.direct.WriteAt(data, offset+int64(start))
-			if err == nil && n != len(data) {
-				err = io.ErrShortWrite
-			}
-			faults[start/sequentialBlock] = err
-		})
-	}
-	b.queue.appendMu.Unlock()
-	wg.Wait()
-	err = errors.Join(faults...)
-	if err == nil {
-		b.received.Add(chunk.Length)
-	}
-	return extent, err
+	return b.queue.write(ctx, b, buf, chunk)
 }
 
 func savePreparedOutput(root *os.Root, rel string, receipt preparedOutput) error {

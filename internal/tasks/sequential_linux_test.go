@@ -28,7 +28,7 @@ func TestSequentialStageWritesBeforeFinalAndReclaimsOneFile(t *testing.T) {
 	attempt := strings.Repeat("a", 32)
 	w := work{id: "job", attempt: attempt, owner: "owner"}
 	dir := filepath.Join(attempt, ".fetchlane-v31")
-	b := sequenceBatch{work: w, queue: &sequenceQueue{verify: make(chan struct{}, 16), writes: make(chan struct{}, 6)}, root: root, directory: dir, ready: make(chan struct{}), allocated: 32 << 20}
+	b := sequenceBatch{work: w, queue: newSequenceQueue(), root: root, directory: dir, ready: make(chan struct{}), allocated: 32 << 20}
 	b.allocate(t.Context())
 	if errors.Is(b.err, placementUnavailable) {
 		// Position availability depends on the host volume. Still exercise
