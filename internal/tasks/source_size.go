@@ -9,11 +9,17 @@ import (
 	"time"
 
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
+	"github.com/MoMoJee/fetchlane/internal/downloaders/surge"
 )
 
 // HTTPSourceSize obtains an optional allocation hint without app credentials.
 func HTTPSourceSize() func(context.Context, downloaders.Source) int64 {
-	transport := &http.Transport{DisableCompression: true, DisableKeepAlives: true, MaxResponseHeaderBytes: 32 << 10}
+	return httpSourceSize(&http.Transport{DisableCompression: true, DisableKeepAlives: true, MaxResponseHeaderBytes: 32 << 10})
+}
+
+var publicHTTPSourceSize = httpSourceSize(&http.Transport{DialContext: surge.DialPublic, DisableCompression: true, DisableKeepAlives: true, MaxResponseHeaderBytes: 32 << 10})
+
+func httpSourceSize(transport *http.Transport) func(context.Context, downloaders.Source) int64 {
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
 	return func(ctx context.Context, source downloaders.Source) int64 {
 		parsed, err := url.Parse(source.URL)
@@ -66,6 +72,10 @@ func (s Service) recordSourceSize(ctx context.Context, w work) error {
 			}
 		}
 		source.Torrent = encoded
+	} else if w.requested == "surge" || (w.requested == "" && s.SurgeRouting != nil) {
+		if s.SurgeRouting.replayable(source) {
+			size = publicHTTPSourceSize(ctx, source)
+		}
 	} else if s.SourceSize != nil {
 		size = max(int64(0), s.SourceSize(ctx, source))
 	}

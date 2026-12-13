@@ -108,8 +108,8 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 	var total int64
 	seen := map[string]bool{}
 	type readyFile struct {
-		name, rel, digest string
-		size              int64
+		name, rel, digest, expectedDigest string
+		size                              int64
 	}
 	ready := make([]readyFile, 0, len(outputs))
 	for _, out := range outputs {
@@ -126,11 +126,11 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 		if err != nil {
 			return err
 		}
-		if !info.Mode().IsRegular() || (out.Size > 0 && info.Size() != out.Size) {
+		if !info.Mode().IsRegular() || ((out.ExactSize || out.Size > 0) && info.Size() != out.Size) {
 			return errors.New("output is incomplete or unsupported")
 		}
 		total += info.Size()
-		ready = append(ready, readyFile{name: name, rel: filepath.Join(w.attempt, localName), size: info.Size()})
+		ready = append(ready, readyFile{name: name, rel: filepath.Join(w.attempt, localName), size: info.Size(), expectedDigest: out.SHA256})
 	}
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -162,10 +162,16 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 			digest, err = usePreparedOutput(target, f.rel, f.size, attemptRoot, localName)
 		}
 		if err == nil && digest == "" {
-			digest, err = copyPublishedFileContext(copyCtx, attemptRoot, target, localName, f.rel, f.size)
+			digest, err = copyVerifiedFileContext(copyCtx, attemptRoot, target, localName, f.rel, f.size, f.expectedDigest)
+		}
+		if errors.Is(err, downloaders.ErrInvalidOutput) {
+			return err
 		}
 		if err != nil {
 			return s.recordDiagnostic(ctx, w, err)
+		}
+		if f.expectedDigest != "" && digest != f.expectedDigest {
+			return downloaders.ErrInvalidOutput
 		}
 		f.digest = digest
 	}
@@ -175,7 +181,7 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 		return err
 	}
 	defer tx.Rollback()
-	result, err := tx.ExecContext(ctx, `UPDATE tasks SET state='ready',progress=100,result_bytes=?,reserved_bytes=0,reason='',finished_at=COALESCE(finished_at,?),error_json=NULL,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND state='finalizing'`, total, time.Now().Unix(), time.Now().Unix(), w.id, w.attempt)
+	result, err := tx.ExecContext(ctx, `UPDATE tasks SET state='ready',progress=100,result_bytes=?,selection_reason=CASE WHEN selection_reason NOT IN ('race_winner','race_winner_rejected') AND EXISTS(SELECT 1 FROM task_races r WHERE r.task_id=tasks.id) THEN 'race_primary_winner' ELSE selection_reason END,reserved_bytes=0,reason='',finished_at=COALESCE(finished_at,?),error_json=NULL,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND state='finalizing'`, total, time.Now().Unix(), time.Now().Unix(), w.id, w.attempt)
 	if err != nil {
 		return err
 	}
@@ -193,6 +199,11 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 		}
 	}
 	if _, err := tx.ExecContext(ctx, `INSERT INTO staging_cleanup(backend,attempt_id,cleanup_after,staging_volume,staging_map) VALUES(?,?,?,?,?) ON CONFLICT(attempt_id) DO NOTHING`, w.backend, w.attempt, time.Now().Unix(), stagingVolume(w.volume), w.mapping); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, `INSERT INTO audit_events(action,subject_id,created_at,detail_json)
+		SELECT 'task_race_winner',id,?,json_object('backend',backend,'attempt_id',attempt_id,'bytes',result_bytes) FROM tasks
+		WHERE id=? AND EXISTS(SELECT 1 FROM task_races WHERE task_id=?)`, time.Now().Unix(), w.id, w.id); err != nil {
 		return err
 	}
 	if w.backend == "baidu" {
@@ -225,6 +236,10 @@ func copyPublishedFile(source, target *os.Root, sourcePath, rel string, expected
 }
 
 func copyPublishedFileContext(ctx context.Context, source, target *os.Root, sourcePath, rel string, expected int64) (string, error) {
+	return copyVerifiedFileContext(ctx, source, target, sourcePath, rel, expected, "")
+}
+
+func copyVerifiedFileContext(ctx context.Context, source, target *os.Root, sourcePath, rel string, expected int64, expectedDigest string) (string, error) {
 	in, err := source.Open(sourcePath)
 	if err != nil {
 		return "", err
@@ -246,6 +261,9 @@ func copyPublishedFileContext(ctx context.Context, source, target *os.Root, sour
 	}
 	if n != expected {
 		return "", io.ErrUnexpectedEOF
+	}
+	if expectedDigest != "" && hex.EncodeToString(hash.Sum(nil)) != expectedDigest {
+		return "", downloaders.ErrInvalidOutput
 	}
 	if err := out.Sync(); err != nil {
 		return "", err

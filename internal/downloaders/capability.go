@@ -1,6 +1,7 @@
 package downloaders
 
 import (
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"slices"
@@ -58,6 +59,16 @@ func (c Capability) RPCOptions(options map[string]json.RawMessage) (map[string]s
 				return nil, fmt.Errorf("parameter %q must be an integer within the advertised range", key)
 			}
 			raw = strconv.FormatInt(n, 10)
+		case "sha256":
+			var digest string
+			if err := json.Unmarshal(options[key], &digest); err != nil {
+				return nil, fmt.Errorf("parameter %q must be a SHA-256 hex string", key)
+			}
+			decoded, err := hex.DecodeString(digest)
+			if err != nil || len(decoded) != 32 {
+				return nil, fmt.Errorf("parameter %q must be a SHA-256 hex string", key)
+			}
+			raw = strings.ToLower(digest)
 		case "boolean":
 			if raw != "true" && raw != "false" {
 				return nil, fmt.Errorf("parameter %q must be a boolean", key)

@@ -732,7 +732,7 @@ export interface components {
             };
             /** @description Explicit settings from the selected or eligible downloader's current parameters. Omitted values use backend defaults. */
             options?: {
-                [key: string]: number | boolean;
+                [key: string]: number | boolean | string;
             };
         };
         /** @enum {string} */
@@ -761,7 +761,7 @@ export interface components {
         DownloaderParameter: {
             name: string;
             /** @enum {string} */
-            type: "integer" | "boolean";
+            type: "integer" | "boolean" | "sha256";
             label: string;
             unit?: string;
             minimum?: number;

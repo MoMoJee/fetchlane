@@ -1293,6 +1293,8 @@ components:
             oneOf:
             - type: integer
             - type: boolean
+            - type: string
+              pattern: '^[0-9a-fA-F]{64}$'
       required:
       - source
       - selection
@@ -1332,7 +1334,7 @@ components:
       required: [name, type, label]
       properties:
         name: {type: string}
-        type: {type: string, enum: [integer, boolean]}
+        type: {type: string, enum: [integer, boolean, sha256]}
         label: {type: string}
         unit: {type: string}
         minimum: {type: integer}

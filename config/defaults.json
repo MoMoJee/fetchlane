@@ -8,6 +8,13 @@
     "file_retention_seconds": 604800,
     "zip_retention_seconds": 86400
   },
+  "downloaders": {
+    "surge": {
+      "enabled": false,
+      "slots": 2,
+      "workers": 4
+    }
+  },
   "recovery": {
     "max_checkpoint_interval_seconds": 300
   }

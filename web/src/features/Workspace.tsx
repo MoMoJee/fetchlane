@@ -57,6 +57,8 @@ const waitingNames: Record<string, string> = {
   downloader_capacity: '正在等待下载器空闲',
   no_eligible_downloader: '暂无可用下载器',
   user_disabled: '账号已停用',
+  downloader_unavailable: '下载器未就绪',
+  race_primary_failed: '等待另一条下载路径',
   failover_stopping: '正在切换下载器',
   failover_no_eligible_downloader: '没有其他可用下载器',
 };
@@ -166,6 +168,7 @@ function NewTask({ session, onCreated }: { session: Session; onCreated?: () => v
   const explicit = Object.entries(settings).filter(([, value]) => value !== '');
   function fits(parameter: Parameter, value: string) {
     if (parameter.type === 'boolean') return value === 'true' || value === 'false';
+    if (parameter.type === 'sha256') return /^[\da-f]{64}$/i.test(value);
     const number = Number(value);
     return (
       /^-?\d+$/.test(value) &&
@@ -191,10 +194,12 @@ function NewTask({ session, onCreated }: { session: Session; onCreated?: () => v
     }
     const field = link.kind === 'baidu_path' ? 'path' : link.kind === 'baidu_file_id' ? 'file_id' : 'url';
     const options = Object.fromEntries(
-      explicit.map(([name, text]) => [
-        name,
-        parameters.find((p) => p.name === name)?.type === 'boolean' ? text === 'true' : Number(text),
-      ]),
+      explicit.map(([name, text]) => {
+        const type = parameters.find((p) => p.name === name)?.type;
+        if (type === 'boolean') return [name, text === 'true'];
+        if (type === 'sha256') return [name, text];
+        return [name, Number(text)];
+      }),
     );
     busy.current = true;
     setPending(true);
@@ -556,8 +561,9 @@ function NewTask({ session, onCreated }: { session: Session; onCreated?: () => v
                   </select>
                 ) : (
                   <input
-                    type="number"
-                    step="1"
+                    type={p.type === 'sha256' ? 'text' : 'number'}
+                    maxLength={p.type === 'sha256' ? 64 : undefined}
+                    step={p.type === 'sha256' ? undefined : '1'}
                     min={p.minimum}
                     max={p.maximum}
                     value={settings[p.name] ?? ''}

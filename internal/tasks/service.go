@@ -35,11 +35,14 @@ type Engine struct {
 	Slots                         int
 	Adapter                       downloaders.Adapter
 	Account                       downloaders.AccountProvider
+	Ready                         func() bool
+	AcceptSource                  func(downloaders.Source) bool
 }
 type Service struct {
 	DB                                               *sql.DB
 	Identity                                         identity.Service
 	Engines                                          []Engine
+	SurgeRouting                                     *SurgeRouting
 	MaxRunning, UserMaxRunning                       int
 	SSD, RAID, Persistent                            string
 	QuotaBytes, SSDBytes, RAIDBytes, PersistentBytes int64
@@ -137,8 +140,10 @@ func validateSource(s downloaders.Source) bool {
 }
 
 func (e Engine) supports(source downloaders.Source, selected string) bool {
-	return e.Adapter != nil && (selected == "" || selected == e.ID) && slices.Contains(e.Kinds, source.Kind) && e.Capability.Accepts(source)
+	return e.Adapter != nil && (selected == "" || selected == e.ID) && slices.Contains(e.Kinds, source.Kind) && e.Capability.Accepts(source) && (e.AcceptSource == nil || e.AcceptSource(source))
 }
+
+func (e Engine) ready() bool { return e.Ready == nil || e.Ready() }
 
 type policyReader interface {
 	QueryRowContext(context.Context, string, ...any) *sql.Row
@@ -376,7 +381,7 @@ func (s Service) cancel(ctx context.Context, owner, id string) (Task, error) {
 	if _, err := tx.ExecContext(ctx, `UPDATE task_failovers SET state='aborted' WHERE task_id=? AND state='stopping' AND EXISTS(SELECT 1 FROM tasks WHERE id=? AND owner_id=? AND reason='failover_stopping')`, id, id, owner); err != nil {
 		return Task{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'cancel_requested' END,reason=CASE reason WHEN 'failover_stopping' THEN '' ELSE reason END,revision=revision+1,updated_at=? WHERE id=? AND owner_id=? AND (state IN ('queued','dispatching','running','reconciling','finalizing') OR (state='cancel_requested' AND reason='failover_stopping'))`, time.Now().Unix(), id, owner); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'cancel_requested' END,reason=CASE WHEN reason IN ('failover_stopping','race_primary_failed','race_resume_dispatch') THEN '' ELSE reason END,revision=revision+1,updated_at=? WHERE id=? AND owner_id=? AND (state IN ('queued','dispatching','running','reconciling','finalizing') OR (state='cancel_requested' AND reason='failover_stopping'))`, time.Now().Unix(), id, owner); err != nil {
 		return Task{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -411,7 +416,10 @@ func (s Service) retry(ctx context.Context, owner, id, key string) (Task, error)
 		if state != "failed" && state != "cancelled" {
 			return Task{}, httpapi.NewProblem(409, "retry_state", "Only stopped tasks can be retried")
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,retries=retries+1,selection_reason='',progress_at=NULL,progress_high=0,received_high=0,received_bytes=NULL,byte_total=NULL,speed_bps=NULL,speed_source='',sample_at=NULL,native_state='',source_bytes=-1,torrent_magnet='',staging_volume='ssd',staging_map='',state='queued',backend='',job_id='',progress=0,error_json=NULL,cancel_ack=0,submit_started=0,reserved_bytes=0,reason='',started_at=NULL,finished_at=NULL,result_bytes=0,revision=revision+1,updated_at=? WHERE id=? AND owner_id=?`, httpapi.RequestID(), time.Now().Unix(), id, owner); err != nil {
+		if _, err = tx.ExecContext(ctx, `DELETE FROM task_races WHERE task_id=? AND reserved_bytes=0`, id); err != nil {
+			return Task{}, err
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,retries=retries+1,selection_reason='',progress_at=NULL,first_byte_at=NULL,progress_high=0,received_high=0,received_bytes=NULL,byte_total=NULL,speed_bps=NULL,speed_source='',sample_at=NULL,native_state='',source_bytes=-1,torrent_magnet='',staging_volume='ssd',staging_map='',state='queued',backend='',job_id='',progress=0,error_json=NULL,cancel_ack=0,submit_started=0,reserved_bytes=0,reason='',started_at=NULL,finished_at=NULL,result_bytes=0,revision=revision+1,updated_at=? WHERE id=? AND owner_id=?`, httpapi.RequestID(), time.Now().Unix(), id, owner); err != nil {
 			return Task{}, err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO task_idempotency VALUES(?,'retry',?,?,?)`, owner, key, id, id); err != nil {
@@ -440,7 +448,7 @@ func (s Service) Register(mux *http.ServeMux) {
 			if !allowedEngine(allowed, engine.ID) {
 				continue
 			}
-			result = append(result, map[string]any{"id": engine.ID, "source_kinds": engine.Kinds, "parameters": engine.Capability.Parameters, "protocols": engine.Capability.Protocols, "parameter_mode": engine.Capability.ParameterMode, "available": engine.Adapter != nil})
+			result = append(result, map[string]any{"id": engine.ID, "source_kinds": engine.Kinds, "parameters": engine.Capability.Parameters, "protocols": engine.Capability.Protocols, "parameter_mode": engine.Capability.ParameterMode, "available": engine.Adapter != nil && engine.ready()})
 		}
 		httpapi.WriteJSON(w, 200, map[string]any{"items": result})
 		return nil

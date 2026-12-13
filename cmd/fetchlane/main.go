@@ -21,6 +21,7 @@ import (
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
 	"github.com/MoMoJee/fetchlane/internal/downloaders/aria2"
 	"github.com/MoMoJee/fetchlane/internal/downloaders/baidu"
+	"github.com/MoMoJee/fetchlane/internal/downloaders/surge"
 	"github.com/MoMoJee/fetchlane/internal/downloaders/xunlei"
 	"github.com/MoMoJee/fetchlane/internal/httpapi"
 	"github.com/MoMoJee/fetchlane/internal/identity"
@@ -82,6 +83,7 @@ func serve(settings config.Settings) error {
 	var register func(*http.ServeMux)
 	var ready func() error
 	var taskService *tasks.Service
+	var surgeClient *surge.Client
 	if settings.Database.Path != "" {
 		lock, err := store.LockDatabase(settings.Database.Path)
 		if err != nil {
@@ -189,13 +191,32 @@ func serve(settings config.Settings) error {
 			}
 			engines = append(engines, engine)
 		}
+		var routing *tasks.SurgeRouting
+		if sg := settings.Downloaders.Surge; sg.Enabled {
+			surgeClient, err = surge.NewClient(sg.Endpoint, os.Getenv(sg.TokenEnv), sg.ReadinessURL)
+			if err != nil {
+				return err
+			}
+			routing, err = tasks.LoadSurgeRouting(sg.ReplayHosts, sg.ProxyRules, sg.DirectRules)
+			if err != nil {
+				return err
+			}
+			engine := tasks.Engine{ID: "surge", Capability: surge.Capability(), LocalRoot: sg.LocalRoot, RemoteRoot: sg.RemoteRoot,
+				Kinds: []string{"url"}, Slots: sg.Slots, Adapter: surge.Adapter{Client: surgeClient, LocalRoot: sg.LocalRoot, RemoteRoot: sg.RemoteRoot, Workers: sg.Workers},
+				Ready: surgeClient.Ready, AcceptSource: surge.AcceptsSource}
+			if sg.RAID.LocalRoot != "" {
+				engine.RAIDLocalRoot, engine.RAIDRemoteRoot = sg.RAID.LocalRoot, sg.RAID.RemoteRoot
+				engine.RAIDAdapter = surge.Adapter{Client: surgeClient, LocalRoot: sg.RAID.LocalRoot, RemoteRoot: sg.RAID.RemoteRoot, Workers: sg.Workers}
+			}
+			engines = append(engines, engine)
+		}
 		var sourceSize func(context.Context, downloaders.Source) int64
 		var storageMountCheck func(bool) error
 		if settings.Storage.RAID.Path != "" {
 			sourceSize = tasks.HTTPSourceSize()
 			storageMountCheck = settings.CheckStorageMounts
 		}
-		worker := tasks.New(tasks.Service{DB: db, Identity: service, Engines: engines, MaxRunning: settings.Scheduler.MaxRunning, UserMaxRunning: settings.Scheduler.UserMaxRunning, SSD: settings.Storage.SSD.Path, RAID: settings.Storage.RAID.Path, RAIDBytes: settings.Storage.RAID.Budget, SourceSize: sourceSize, StorageMountCheck: storageMountCheck, Persistent: settings.Storage.Persistent.Path, SSDBytes: settings.Storage.SSD.Budget, PersistentBytes: settings.Storage.Persistent.Budget, QuotaBytes: settings.Storage.QuotaBytes, FileTTL: settings.Storage.FileTTL, ZIPTTL: settings.Storage.ZIPTTL, MetricInterface: settings.Metrics.Interface, MetricDisks: settings.Metrics.Disks, MetricRAIDLowBytes: settings.Metrics.RAIDLowBytes, MetricInterval: time.Duration(settings.Metrics.IntervalSeconds) * time.Second, MetricCgroups: settings.Metrics.Cgroups, StorageCheck: settings.CheckStorage, StopAt: settings.Storage.SSD.StopAt, ResumeAt: settings.Storage.SSD.ResumeAt})
+		worker := tasks.New(tasks.Service{DB: db, Identity: service, Engines: engines, SurgeRouting: routing, MaxRunning: settings.Scheduler.MaxRunning, UserMaxRunning: settings.Scheduler.UserMaxRunning, SSD: settings.Storage.SSD.Path, RAID: settings.Storage.RAID.Path, RAIDBytes: settings.Storage.RAID.Budget, SourceSize: sourceSize, StorageMountCheck: storageMountCheck, Persistent: settings.Storage.Persistent.Path, SSDBytes: settings.Storage.SSD.Budget, PersistentBytes: settings.Storage.Persistent.Budget, QuotaBytes: settings.Storage.QuotaBytes, FileTTL: settings.Storage.FileTTL, ZIPTTL: settings.Storage.ZIPTTL, MetricInterface: settings.Metrics.Interface, MetricDisks: settings.Metrics.Disks, MetricRAIDLowBytes: settings.Metrics.RAIDLowBytes, MetricInterval: time.Duration(settings.Metrics.IntervalSeconds) * time.Second, MetricCgroups: settings.Metrics.Cgroups, StorageCheck: settings.CheckStorage, StopAt: settings.Storage.SSD.StopAt, ResumeAt: settings.Storage.SSD.ResumeAt})
 		if err := enableTestFixture(settings, &worker); err != nil {
 			return err
 		}
@@ -214,6 +235,9 @@ func serve(settings config.Settings) error {
 	server := &http.Server{Addr: settings.Server.Listen, Handler: api.Handler(), ReadHeaderTimeout: 5 * time.Second, IdleTimeout: 60 * time.Second}
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	if surgeClient != nil {
+		go surgeClient.RunHealth(ctx)
+	}
 	if taskService != nil {
 		stopped := make(chan struct{})
 		go func() { defer close(stopped); taskService.Run(ctx) }()

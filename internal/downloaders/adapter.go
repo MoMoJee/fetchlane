@@ -10,6 +10,8 @@ const MaxTorrentBytes = 2 << 20
 
 var ErrJobMissing = errors.New("backend job missing")
 
+var ErrInvalidOutput = errors.New("backend artifact failed verification")
+
 type Source struct {
 	Kind           string `json:"kind"`
 	URL            string `json:"url,omitempty"`
@@ -51,6 +53,8 @@ type Observation struct {
 type Output struct {
 	RelativePath string
 	Size         int64
+	ExactSize    bool
+	SHA256       string
 }
 
 type Adapter interface {
@@ -69,6 +73,11 @@ type Unsubmitted struct {
 
 func (e *Unsubmitted) Error() string { return e.Err.Error() }
 func (e *Unsubmitted) Unwrap() error { return e.Err }
+
+// AttemptResumer restarts a recorded paused job with its existing attempt lease.
+type AttemptResumer interface {
+	Resume(context.Context, string) error
+}
 
 // AttemptCleaner removes provider-side staging after the attempt has stopped.
 type AttemptCleaner interface {

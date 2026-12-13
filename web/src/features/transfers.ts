@@ -45,12 +45,19 @@ export const stateNames: Record<string, string> = {
   cancelled: '已取消',
 };
 export const engineNames: Record<string, string> = {
+  surge: 'Surge',
   xunlei: '迅雷',
   baidu: '百度网盘',
   aria2: 'aria2',
   fixture: '测试下载器',
 };
 export const selectionReasons: Record<string, string> = {
+  estimated_delivery_time: '按近期交付时间选择',
+  resource_delivery_history: '按同一文件的交付记录选择',
+  proxy_domain_hint: '域名规则提示优先尝试代理',
+  race_winner: '竞速中先通过成品校验',
+  race_primary_winner: '首选路径先通过成品校验',
+  race_winner_rejected: '竞速成品复核失败后改用另一条路径',
   only_eligible: '仅此下载器符合条件',
   manual: '用户指定',
   automatic_failover: '自动切换下载器',

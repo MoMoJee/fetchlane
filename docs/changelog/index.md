@@ -11,8 +11,8 @@
 | 2026-12-13 | [移除下载器卡片中的历史任务错误](2026-12-13-02-downloader-card-errors.md) |
 | 2026-12-13 | [下载日志、批量提交与管理首页](2026-12-13-03-download-logs.md) |
 | 2026-12-13 | [登记百度网盘单文件并行下载需求](2026-12-13-04-baidu-parallel-download.md) |
-| 2026-12-13 | [登记 Surge 接入与智能下载提速需求](2026-12-13-05-surge-viewturbo.md) |
-| 2026-12-13 | [核对 Surge 前置分类和加开时机](2026-12-13-06-surge-routing-policy.md) |
+| 2026-12-13 | [实现 Surge 下载适配和智能竞速候选](2026-12-13-05-surge-viewturbo.md) |
+| 2026-12-13 | [接入 Surge 前置分类和加开策略](2026-12-13-06-surge-routing-policy.md) |
 | 2026-12-13 | [登记百度公用账号自分享下载](2026-12-13-07-baidu-self-share.md) |
 | 2026-12-13 | [登记百度根目录预检有限退避](2026-12-13-08-baidu-root-preflight-retry.md) |
 | 2026-12-13 | [登记百度速率、进度与多文件调度](2026-12-13-09-baidu-progress-multi-file.md) |

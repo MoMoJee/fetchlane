@@ -12,7 +12,7 @@
 | [百度并行下载](plan/2026-12-13-04-baidu-parallel-download.md) | 分享转存、官方 API、分片选路和现场验收 | 本地候选 |
 | [百度公用账号自分享](plan/2026-12-13-07-baidu-self-share.md) | 自分享原件核验、目录限制及官方分片 | 下一阶段 |
 | [下载器后台账号](downloader-accounts.md) | 管理员页面、管理 API 和适配器接入 | 已完成本地验证 |
-| [Surge 接入与智能下载提速](plan/2026-12-13-05-surge-viewturbo.md) | HTTP/HTTPS 适配、代理测速、并行竞速与后台管理 | 需求与验收计划 |
+| [Surge 接入与智能下载提速](plan/2026-12-13-05-surge-viewturbo.md) | HTTP/HTTPS 适配、代理就绪、并行竞速与成品交付 | 本地候选，待联合验收 |
 | [迅雷适配器最小契约](xunlei-adapter-contract.md) | 平台接口、降级条件与现场验证 | 原版协议与现场结果已登记 |
 | [Web 面板](plan/first-release/web.md) | 下载日志、批量提交、文件和管理总览 | [RC16 已上线](changelog/2026-12-13-03-download-logs.md#正式发布) |
 | [开发](development.md) | 研发、验证和 Git 流程 | 实施中 |

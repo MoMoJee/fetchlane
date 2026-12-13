@@ -13,6 +13,7 @@ import (
 	"strings"
 
 	defaults "github.com/MoMoJee/fetchlane/config"
+	"github.com/MoMoJee/fetchlane/internal/downloaders/surge"
 )
 
 type Settings struct {
@@ -43,6 +44,7 @@ type Settings struct {
 		Xunlei Xunlei `json:"xunlei"`
 		Baidu  Baidu  `json:"baidu"`
 		Aria2  Aria2  `json:"aria2"`
+		Surge  Surge  `json:"surge"`
 	} `json:"downloaders"`
 	Sources struct {
 		AllowedHosts []string `json:"allowed_hosts"`
@@ -67,6 +69,22 @@ type MetricDisk struct {
 type StagingMapping struct {
 	LocalRoot  string `json:"local_root"`
 	RemoteRoot string `json:"remote_root"`
+}
+
+type Surge struct {
+	Enabled              bool           `json:"enabled"`
+	Endpoint             string         `json:"endpoint"`
+	TokenEnv             string         `json:"token_env"`
+	ReadinessURL         string         `json:"readiness_url"`
+	PublicEgressEnforced bool           `json:"public_egress_enforced"`
+	LocalRoot            string         `json:"local_root"`
+	RemoteRoot           string         `json:"remote_root"`
+	RAID                 StagingMapping `json:"raid_staging"`
+	Slots                int            `json:"slots"`
+	Workers              int            `json:"workers"`
+	ReplayHosts          []string       `json:"replay_hosts"`
+	ProxyRules           string         `json:"proxy_rules_file"`
+	DirectRules          string         `json:"direct_rules_file"`
 }
 
 type Xunlei struct {
@@ -242,6 +260,12 @@ func (s Settings) validate() error {
 	if a.Enabled && (a.Endpoint == "" || a.RemoteRoot == "" || a.Slots < 1 || os.Getenv(a.SecretEnv) == "") {
 		return fmt.Errorf("enabled aria2 requires RPC endpoint, remote root, slots and credential reference")
 	}
+	sg := s.Downloaders.Surge
+	if sg.Enabled && (!sg.PublicEgressEnforced || !surge.ManagementURL(sg.Endpoint) || !surge.ManagementURL(sg.ReadinessURL) ||
+		os.Getenv(sg.TokenEnv) == "" || !filepath.IsAbs(sg.LocalRoot) || !path.IsAbs(sg.RemoteRoot) ||
+		path.Clean(sg.RemoteRoot) == "/" || sg.Slots < 1 || sg.Workers < 1 || sg.Workers > 64) {
+		return fmt.Errorf("enabled Surge requires enforced public egress, control and readiness endpoints, a token reference, staging roots, slots and 1–64 workers")
+	}
 	raid := s.Storage.RAID
 	if raid != (Volume{}) && (raid.Path == "" || raid.Budget <= 0 || raid.StopAt != 0 || raid.ResumeAt != 0) {
 		return fmt.Errorf("storage.raid_staging requires a path and positive budget")
@@ -250,7 +274,7 @@ func (s Settings) validate() error {
 		name      string
 		raid      StagingMapping
 		ssdRemote string
-	}{{"xunlei", x.RAID, x.RemoteRoot}, {"aria2", a.RAID, a.RemoteRoot}} {
+	}{{"xunlei", x.RAID, x.RemoteRoot}, {"aria2", a.RAID, a.RemoteRoot}, {"surge", sg.RAID, sg.RemoteRoot}} {
 		if m.raid == (StagingMapping{}) {
 			continue
 		}
@@ -293,6 +317,32 @@ func (s Settings) CheckStorage() error {
 			return fmt.Errorf("storage.%s: %w", name, err)
 		}
 	}
+	if s.Downloaders.Surge.Enabled {
+		ssd, err := canonicalFolder(s.Storage.SSD.Path)
+		if err != nil {
+			return err
+		}
+		root, err := canonicalFolder(s.Downloaders.Surge.LocalRoot)
+		if err != nil {
+			return err
+		}
+		if rel, within := localRel(ssd, root); !within || rel == "." {
+			return fmt.Errorf("Surge SSD mapping must be a dedicated child of storage.ssd")
+		}
+		for _, other := range []string{s.Downloaders.Aria2.LocalRoot, s.Downloaders.Xunlei.LocalRoot} {
+			if other == "" {
+				continue
+			}
+			resolved, err := canonicalFolder(other)
+			if err == nil && resolved != ssd {
+				_, within := localRel(resolved, root)
+				_, contains := localRel(root, resolved)
+				if within || contains {
+					return fmt.Errorf("Surge requires a separate SSD staging directory")
+				}
+			}
+		}
+	}
 	if s.Storage.RAID.Path != "" {
 		if err := s.checkRAIDMappings(); err != nil {
 			return err
@@ -301,7 +351,7 @@ func (s Settings) CheckStorage() error {
 	for name, item := range map[string]struct {
 		enabled bool
 		root    string
-	}{"xunlei": {s.Downloaders.Xunlei.Enabled, s.Downloaders.Xunlei.LocalRoot}, "aria2": {s.Downloaders.Aria2.Enabled, s.Downloaders.Aria2.LocalRoot}} {
+	}{"xunlei": {s.Downloaders.Xunlei.Enabled, s.Downloaders.Xunlei.LocalRoot}, "aria2": {s.Downloaders.Aria2.Enabled, s.Downloaders.Aria2.LocalRoot}, "surge": {s.Downloaders.Surge.Enabled, s.Downloaders.Surge.LocalRoot}} {
 		if item.enabled && item.root != "" {
 			if _, err := canonicalFolder(item.root); err != nil {
 				return fmt.Errorf("%s local root: %w", name, err)
@@ -408,7 +458,7 @@ func (s Settings) checkRAIDMappings() error {
 		name, ssd string
 		enabled   bool
 		raid      StagingMapping
-	}{{"xunlei", s.Downloaders.Xunlei.LocalRoot, s.Downloaders.Xunlei.Enabled, s.Downloaders.Xunlei.RAID}, {"aria2", s.Downloaders.Aria2.LocalRoot, s.Downloaders.Aria2.Enabled, s.Downloaders.Aria2.RAID}} {
+	}{{"xunlei", s.Downloaders.Xunlei.LocalRoot, s.Downloaders.Xunlei.Enabled, s.Downloaders.Xunlei.RAID}, {"aria2", s.Downloaders.Aria2.LocalRoot, s.Downloaders.Aria2.Enabled, s.Downloaders.Aria2.RAID}, {"surge", s.Downloaders.Surge.LocalRoot, s.Downloaders.Surge.Enabled, s.Downloaders.Surge.RAID}} {
 		if !m.enabled {
 			continue
 		}

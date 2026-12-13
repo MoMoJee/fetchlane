@@ -58,7 +58,7 @@ func (s Service) storageHeadroom(ctx context.Context, tx *sql.Tx, owner, folder,
 	}
 	limits.persistent -= persistentUsed
 	limits.user -= userUsed
-	rows, err := tx.QueryContext(ctx, `SELECT attempt_id,owner_id,reserved_bytes,staging_volume FROM tasks WHERE reserved_bytes>0 UNION ALL SELECT 'zip-'||id,owner_id,reserved_bytes,'ssd' FROM archives WHERE reserved_bytes>0`)
+	rows, err := tx.QueryContext(ctx, `SELECT attempt_id,owner_id,reserved_bytes,staging_volume FROM tasks WHERE reserved_bytes>0 UNION ALL SELECT r.attempt_id,t.owner_id,r.reserved_bytes,r.staging_volume FROM task_races r JOIN tasks t ON t.id=r.task_id WHERE r.reserved_bytes>0 UNION ALL SELECT 'zip-'||id,owner_id,reserved_bytes,'ssd' FROM archives WHERE reserved_bytes>0`)
 	if err != nil {
 		return limits, err
 	}

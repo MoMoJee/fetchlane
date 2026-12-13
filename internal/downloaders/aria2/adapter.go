@@ -250,11 +250,11 @@ func (a Adapter) Outputs(ctx context.Context, attempt downloaders.Attempt, id st
 		}
 		name, ok := strings.CutPrefix(path.Clean(f.Path), prefix)
 		if !ok || name == "" || strings.Contains(name, "\\") {
-			return nil, fmt.Errorf("aria2 output outside attempt directory")
+			return nil, fmt.Errorf("%w: aria2 output outside attempt directory", downloaders.ErrInvalidOutput)
 		}
 		size, err := strconv.ParseInt(f.Length, 10, 64)
 		if err != nil || size < 0 {
-			return nil, errors.New("invalid aria2 output length")
+			return nil, fmt.Errorf("%w: invalid aria2 output length", downloaders.ErrInvalidOutput)
 		}
 		out = append(out, downloaders.Output{RelativePath: attempt.Folder + "/" + name, Size: size})
 	}

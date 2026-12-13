@@ -1,0 +1,333 @@
+package tasks
+
+import (
+	"context"
+	"crypto/sha256"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/MoMoJee/fetchlane/internal/downloaders"
+)
+
+type raceFixture struct {
+	root, job, phase, digest string
+	submits, cancels         int
+	holdCancel               bool
+}
+
+func (f *raceFixture) Submit(ctx context.Context, a downloaders.Attempt) (downloaders.Observation, error) {
+	if err := a.BeforeSubmit(ctx); err != nil {
+		return downloaders.Observation{}, &downloaders.Unsubmitted{Err: err}
+	}
+	f.submits++
+	f.job = a.ID
+	f.phase = "running"
+	if err := os.MkdirAll(filepath.Join(f.root, a.Folder), 0700); err != nil {
+		return downloaders.Observation{}, err
+	}
+	return f.Query(ctx, f.job)
+}
+func (f *raceFixture) Query(_ context.Context, id string) (downloaders.Observation, error) {
+	if id != f.job || id == "" {
+		return downloaders.Observation{}, downloaders.ErrJobMissing
+	}
+	o := downloaders.Observation{JobID: id, Phase: f.phase, Total: 5, NativeState: "downloading"}
+	if f.phase == "complete" {
+		o.Bytes, o.Progress = 5, 100
+	}
+	return o, nil
+}
+func (f *raceFixture) Reconcile(ctx context.Context, a downloaders.Attempt) (downloaders.Observation, error) {
+	return f.Query(ctx, a.ID)
+}
+func (f *raceFixture) Cancel(_ context.Context, id string) error {
+	if f.job != id {
+		return downloaders.ErrJobMissing
+	}
+	f.cancels++
+	if !f.holdCancel {
+		f.phase = "cancelled"
+	}
+	return nil
+}
+func (f *raceFixture) Outputs(_ context.Context, a downloaders.Attempt, id string) ([]downloaders.Output, error) {
+	if f.phase != "complete" || id != f.job {
+		return nil, fmt.Errorf("no fixture artifact")
+	}
+	return []downloaders.Output{{RelativePath: a.Folder + "/sample.bin", Size: 5, ExactSize: true, SHA256: f.digest}}, nil
+}
+func (f *raceFixture) complete(t *testing.T, text string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(f.root, f.job, "sample.bin"), []byte(text), 0600); err != nil {
+		t.Fatal(err)
+	}
+	f.phase = "complete"
+}
+
+func raceService(t *testing.T) (Service, *raceFixture, *raceFixture, string) {
+	t.Helper()
+	s, _, _ := setup(t)
+	direct := &raceFixture{root: s.SSD}
+	proxy := &raceFixture{root: s.SSD}
+	s.Engines = []Engine{{ID: "aria2", Kinds: []string{"url"}, Slots: 3, Adapter: direct, Capability: downloaders.URLCapability()},
+		{ID: "surge", Kinds: []string{"url"}, Slots: 3, Adapter: proxy, Capability: downloaders.URLCapability()}}
+	var err error
+	s.SurgeRouting, err = LoadSurgeRouting([]string{"example.com"}, "", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	user, err := s.Identity.CreateLocal(t.Context(), "race-user", "fixture-password", "user")
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s, direct, proxy, user.ID
+}
+
+func startDirect(t *testing.T, s Service, owner, url string) work {
+	t.Helper()
+	input := createInput{Source: downloaders.Source{Kind: "url", URL: url}}
+	input.Selection.Mode = "smart"
+	task, err := s.create(t.Context(), owner, "race-case", input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := releasePending(t, s, task.ID)
+	w.sourceBytes = 5
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkReleaseReservation(t, s, &w, "")
+	if w.backend != "aria2" {
+		t.Fatalf("unexpected first route %s", w.backend)
+	}
+	must(s.processWithRace(t.Context(), w))
+	_, err = s.DB.Exec(`UPDATE tasks SET started_at=?,source_bytes=5 WHERE id=?`, time.Now().Add(-20*time.Second).Unix(), w.id)
+	must(err)
+	return releasePending(t, s, w.id)
+}
+
+func TestSurgeRaceWinnerSurvivesPromotionAndReclaimsLoser(t *testing.T) {
+	s, direct, proxy, owner := raceService(t)
+	ctx := t.Context()
+	w := startDirect(t, s, owner, "https://example.com/sample.bin")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(s.raceStep(ctx, w.id))
+	if direct.submits != 1 || proxy.submits != 1 || proxy.job == direct.job {
+		t.Fatal("race did not submit one distinct job per engine")
+	}
+	proxy.complete(t, "right")
+	must(s.raceStep(ctx, w.id))
+	must(s.processWithRace(ctx, releasePending(t, s, w.id)))
+	w = releasePending(t, s, w.id)
+	if w.backend != "surge" || w.state != "finalizing" {
+		t.Fatalf("winner was not durably promoted: %+v", w)
+	}
+	s = New(s)
+	must(s.raceStep(ctx, w.id))
+	if direct.cancels != 0 {
+		t.Fatal("loser cancelled before successful publish")
+	}
+	must(s.processWithRace(ctx, w))
+	direct.holdCancel = true
+	must(s.raceStep(ctx, w.id))
+	if direct.cancels != 1 {
+		t.Fatal("losing writer is still active")
+	}
+	if _, err := os.Stat(filepath.Join(s.SSD, direct.job)); err != nil {
+		t.Fatal("losing staging was reclaimed before native stop")
+	}
+	direct.phase = "cancelled"
+	must(s.raceStep(ctx, w.id))
+	r, err := s.loadRace(ctx, w.id)
+	must(err)
+	if r.reserved != 0 || r.state != "stopped" {
+		t.Fatalf("loser retained its lease %+v", r)
+	}
+	var count int
+	var relative string
+	must(s.DB.QueryRow(`SELECT count(*),min(relative_path) FROM files WHERE task_id=?`, w.id).Scan(&count, &relative))
+	data, err := os.ReadFile(filepath.Join(s.Persistent, relative))
+	must(err)
+	if count != 1 || string(data) != "right" || proxy.submits != 1 || direct.submits != 1 {
+		t.Fatalf("wrong delivery count=%d bytes=%q", count, data)
+	}
+}
+
+func TestSurgeRaceKeepsOtherAttemptWhenArtifactIsWrong(t *testing.T) {
+	s, direct, proxy, owner := raceService(t)
+	ctx := t.Context()
+	w := startDirect(t, s, owner, "https://example.com/sample.bin")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(s.raceStep(ctx, w.id))
+	proxy.digest = "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+	proxy.complete(t, "wrong")
+	must(s.raceStep(ctx, w.id))
+	r, err := s.loadRace(ctx, w.id)
+	must(err)
+	if r.state != "failed" || r.reserved != 0 {
+		t.Fatalf("invalid artifact still participates: %+v", r)
+	}
+	direct.complete(t, "right")
+	must(s.processWithRace(ctx, releasePending(t, s, w.id)))
+	must(s.processWithRace(ctx, releasePending(t, s, w.id)))
+	item, err := s.get(ctx, owner, w.id)
+	must(err)
+	if item.State != "ready" || item.Backend != "aria2" {
+		t.Fatalf("valid alternative did not deliver: %+v", item)
+	}
+}
+
+func TestSurgeRaceRespectsReplayAndConcurrency(t *testing.T) {
+	for _, test := range []struct {
+		name, url string
+		slot      int
+	}{
+		{"signed", "https://example.com/sample.bin?signature=test", 2},
+		{"unlisted", "https://other.example/sample.bin", 2},
+		{"limited", "https://example.com/sample.bin", 1},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s, _, proxy, owner := raceService(t)
+			s.MaxRunning = test.slot
+			w := startDirect(t, s, owner, test.url)
+			if err := s.raceStep(t.Context(), w.id); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := s.loadRace(t.Context(), w.id); err != sql.ErrNoRows || proxy.submits != 0 {
+				t.Fatalf("unapproved second attempt: %v", err)
+			}
+		})
+	}
+}
+
+func TestSurgeRaceCancellationWaitsForBothAttempts(t *testing.T) {
+	s, direct, proxy, owner := raceService(t)
+	ctx := t.Context()
+	w := startDirect(t, s, owner, "https://example.com/sample.bin")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(s.raceStep(ctx, w.id))
+	_, err := s.cancel(ctx, owner, w.id)
+	must(err)
+	must(s.processWithRace(ctx, releasePending(t, s, w.id)))
+	proxy.holdCancel = true
+	must(s.raceStep(ctx, w.id))
+	must(s.processWithRace(ctx, releasePending(t, s, w.id)))
+	if direct.cancels != 1 || proxy.cancels != 1 || releasePending(t, s, w.id).state != "cancel_requested" {
+		t.Fatal("cancellation finished before both writers stopped")
+	}
+	proxy.phase = "cancelled"
+	must(s.raceStep(ctx, w.id))
+	must(s.processWithRace(ctx, releasePending(t, s, w.id)))
+	item, err := s.get(ctx, owner, w.id)
+	must(err)
+	if item.State != "cancelled" {
+		t.Fatalf("cancellation did not finish: %+v", item)
+	}
+}
+
+func TestSurgeRaceFallsBackIfPromotedArtifactChangesBeforePublish(t *testing.T) {
+	s, direct, proxy, owner := raceService(t)
+	ctx := t.Context()
+	w := startDirect(t, s, owner, "https://example.com/sample.bin")
+	must := func(err error) {
+		t.Helper()
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	must(s.raceStep(ctx, w.id))
+	proxy.complete(t, "right")
+	proxy.digest = fmt.Sprintf("%x", sha256.Sum256([]byte("right")))
+	must(s.raceStep(ctx, w.id))
+	must(s.processWithRace(ctx, releasePending(t, s, w.id)))
+	proxy.complete(t, "wrong")
+	must(s.processWithRace(ctx, releasePending(t, s, w.id)))
+	if releasePending(t, s, w.id).reason != "race_primary_failed" {
+		t.Fatal("digest mismatch was not retained")
+	}
+	must(s.processWithRace(ctx, releasePending(t, s, w.id)))
+	if releasePending(t, s, w.id).backend != "aria2" {
+		t.Fatal("previous attempt was not restored")
+	}
+	direct.complete(t, "right")
+	must(s.processWithRace(ctx, releasePending(t, s, w.id)))
+	must(s.processWithRace(ctx, releasePending(t, s, w.id)))
+	item, err := s.get(ctx, owner, w.id)
+	must(err)
+	if item.State != "ready" || item.Backend != "aria2" || direct.submits != 1 {
+		t.Fatalf("fallback lost or resubmitted original: %+v", item)
+	}
+}
+
+func TestSurgeRoutingUsesRulesThenHealthAndResourceHistory(t *testing.T) {
+	for _, test := range []struct {
+		name, want     string
+		ready, history bool
+	}{
+		{"proxy hint", "surge", true, false},
+		{"proxy unavailable", "aria2", false, false},
+		{"cached resource", "aria2", true, true},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			s, _, _, owner := raceService(t)
+			proxyRules := filepath.Join(t.TempDir(), "proxy-list.txt")
+			if err := os.WriteFile(proxyRules, []byte("domain:example.com\nfull:elsewhere.example\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			var err error
+			s.SurgeRouting, err = LoadSurgeRouting([]string{"example.com"}, proxyRules, "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			s.Engines[1].Ready = func() bool { return test.ready }
+			const resource = "https://example.com/cache.bin"
+			input := createInput{Source: downloaders.Source{Kind: "url", URL: resource}}
+			ctx := t.Context()
+			if test.history {
+				input.Selection.Mode, input.Selection.Backend = "manual", "aria2"
+				item, err := s.create(ctx, owner, "race-history", input)
+				if err != nil {
+					t.Fatal(err)
+				}
+				now := time.Now().Unix()
+				if _, err := s.DB.Exec(`UPDATE tasks SET backend='aria2',state='ready',result_bytes=?,started_at=?,finished_at=?,updated_at=? WHERE id=?`, 128<<20, now-2, now-1, now-1, item.ID); err != nil {
+					t.Fatal(err)
+				}
+			}
+			input.Selection.Mode, input.Selection.Backend = "smart", ""
+			item, err := s.create(ctx, owner, "race-evidence", input)
+			if err != nil {
+				t.Fatal(err)
+			}
+			w := releasePending(t, s, item.ID)
+			w.sourceBytes = 128 << 20
+			s.QuotaBytes, s.SSDBytes, s.PersistentBytes = 1<<30, 1<<30, 1<<30
+			checkReleaseReservation(t, s, &w, "")
+			if w.backend != test.want {
+				t.Fatalf("selected %s, want %s", w.backend, test.want)
+			}
+		})
+	}
+}

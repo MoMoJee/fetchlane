@@ -20,7 +20,7 @@ func (s Service) startFailover(ctx context.Context, tx *sql.Tx, w work, job, cau
 		return false, nil
 	}
 	var used bool
-	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_failovers WHERE task_id=?)`, w.id).Scan(&used); err != nil || used {
+	if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_failovers WHERE task_id=? UNION ALL SELECT 1 FROM task_races WHERE task_id=?)`, w.id, w.id).Scan(&used); err != nil || used {
 		return false, err
 	}
 	var source downloaders.Source
@@ -36,7 +36,7 @@ func (s Service) startFailover(ctx context.Context, tx *sql.Tx, w work, job, cau
 		return false, err
 	}
 	for _, engine := range s.Engines {
-		if engine.ID == w.backend || !allowedEngine(allowed, engine.ID) || !engine.supports(source, "") {
+		if engine.ID == w.backend || !engine.ready() || !allowedEngine(allowed, engine.ID) || !engine.supports(source, "") {
 			continue
 		}
 		if (isTorrent(source) && engine.ID == "xunlei" && w.torrentMagnet == "") || (w.volume == raidVolume && engine.RAIDAdapter == nil) {
@@ -64,6 +64,10 @@ func (s Service) startFailover(ctx context.Context, tx *sql.Tx, w work, job, cau
 // finishStoppedAttempt runs only after a native terminal response, an acknowledged
 // missing job, or a submission proven not to have reached the backend.
 func (s Service) finishStoppedAttempt(ctx context.Context, w work, nativeDiagnostic []byte) error {
+	var racing bool
+	if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_races WHERE task_id=? AND reserved_bytes>0)`, w.id).Scan(&racing); err != nil || racing {
+		return err
+	}
 	if err := s.checkAttemptStorage(w.volume); err != nil {
 		return s.recordDiagnostic(ctx, w, err)
 	}
@@ -104,7 +108,7 @@ func (s Service) finishStoppedAttempt(ctx context.Context, w work, nativeDiagnos
 			return errors.New("stopped attempt has no matching failover record")
 		}
 
-		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,state='queued',backend='',job_id='',reserved_bytes=0,cancel_ack=0,submit_started=0,progress=0,progress_at=NULL,progress_high=0,received_high=0,received_bytes=NULL,byte_total=NULL,speed_bps=NULL,speed_source='',sample_at=NULL,native_state='',started_at=NULL,finished_at=NULL,staging_volume='ssd',staging_map='',reason='',selection_reason='automatic_failover',error_json=NULL,revision=revision+1,updated_at=? WHERE id=?`, next, now, w.id); err != nil {
+		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,state='queued',backend='',job_id='',reserved_bytes=0,cancel_ack=0,submit_started=0,progress=0,progress_at=NULL,first_byte_at=NULL,progress_high=0,received_high=0,received_bytes=NULL,byte_total=NULL,speed_bps=NULL,speed_source='',sample_at=NULL,native_state='',started_at=NULL,finished_at=NULL,staging_volume='ssd',staging_map='',reason='',selection_reason='automatic_failover',error_json=NULL,revision=revision+1,updated_at=? WHERE id=?`, next, now, w.id); err != nil {
 			return err
 		}
 		if _, err := tx.ExecContext(ctx, `INSERT INTO audit_events(action,subject_id,created_at,detail_json) SELECT 'task_failover',task_id,?,json_object('previous_backend',previous_backend,'cause',cause,'previous_selection_reason',previous_selection_reason) FROM task_failovers WHERE task_id=?`, now, w.id); err != nil {
@@ -113,7 +117,7 @@ func (s Service) finishStoppedAttempt(ctx context.Context, w work, nativeDiagnos
 		return tx.Commit()
 	}
 	state := "cancelled"
-	if budgetStop(reason) {
+	if budgetStop(reason) || reason == "invalid_output" {
 		state = "failed"
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET state=?,reserved_bytes=0,error_json=COALESCE(?,error_json),updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=?`, state, nativeDiagnostic, now, w.id, w.attempt); err != nil {
