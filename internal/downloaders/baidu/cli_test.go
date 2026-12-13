@@ -111,3 +111,30 @@ func TestCLIIntegrityWithProviderIdentifier(t *testing.T) {
 		}
 	}
 }
+func TestParallelShareRejects13045WithoutOpeningOwnerFile(t *testing.T) {
+	const id = "0123456789abcdef0123456789abcdef"
+	client, err := NewClient("fixture-token", cliInbox, "pan.baidu.com test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	a := NewParallelAdapter(client, "fixture", "", t.TempDir(), true, true)
+	calls := 0
+	a.execute = func(_ context.Context, _ time.Duration, _ []string, args ...string) (json.RawMessage, error) {
+		calls++
+		if calls != 1 || args[0] != "transfer" || args[1] != "--dir" {
+			t.Fatalf("unexpected owner or body operation %q", args)
+		}
+		return parseCLI([]byte(`{"code":1,"errno":13045,"error":"prohibit transfer self share link"}`), "", nil, nil)
+	}
+	for _, code := range []string{"zzz0", "", "right"} {
+		attempt := downloaders.Attempt{ID: id, Folder: id, Source: downloaders.Source{Kind: "baidu_share", URL: "https://pan.baidu.com/s/fixture", ExtractionCode: code}}
+		err := a.downloadShare(context.Background(), attempt, &cliJob{})
+		var problem *httpapi.Problem
+		if !errors.As(err, &problem) || nativeNumber(problem.Code) != "13045" || problem.RawMessage != "prohibit transfer self share link" {
+			t.Fatalf("original refusal lost: %v", err)
+		}
+		if outputs, err := a.Outputs(context.Background(), attempt, id); err == nil || len(outputs) != 0 {
+			t.Fatalf("unexpected published output %v: %v", outputs, err)
+		}
+	}
+}

@@ -28,12 +28,13 @@ type parallelEngine struct {
 	api       *Client
 	budget    *connectionBudget
 	chunkSize int64
+	rangeIdle time.Duration
 	resolve   func(context.Context, string) (dnsAnswer, error)
 	pool      func(priority, lanes int, host string, ip netip.Addr) *dataPool
 }
 
 func newParallelEngine(c *Client, b *connectionBudget) *parallelEngine {
-	return &parallelEngine{api: c, budget: b, chunkSize: rangeBytes, resolve: resolveCDN, pool: func(priority, lanes int, host string, ip netip.Addr) *dataPool {
+	return &parallelEngine{api: c, budget: b, chunkSize: rangeBytes, rangeIdle: 12 * time.Second, resolve: resolveCDN, pool: func(priority, lanes int, host string, ip netip.Addr) *dataPool {
 		return newDataPool(b, priority, lanes, host, ip)
 	}}
 }
@@ -112,7 +113,7 @@ func (p *parallelEngine) officialLink(ctx context.Context, f file) (*url.URL, er
 	return link, nil
 }
 
-func (p *parallelEngine) normal(ctx context.Context, pool *dataPool, entry *url.URL, f file, r byteRange, dst io.Writer, initial func()) (digest string, signed *url.URL, err error) {
+func (p *parallelEngine) normal(ctx context.Context, pool *dataPool, entry *url.URL, f file, r byteRange, dst io.Writer) (digest string, signed *url.URL, err error) {
 	copy := *entry
 	link := &copy
 	if !officialDownloadHost(link.Hostname()) {
@@ -132,7 +133,6 @@ func (p *parallelEngine) normal(ctx context.Context, pool *dataPool, entry *url.
 	if err := p.api.links.wait(ctx); err != nil {
 		return "", nil, err
 	}
-	initial()
 	for i := 0; i < 5; i++ {
 		digest, next, err := p.readRange(ctx, pool, link, r, f.Size, dst)
 		if err != nil {
@@ -161,7 +161,7 @@ type rangeReference struct {
 	hash string
 }
 
-func (p *parallelEngine) rank(ctx context.Context, targets []*url.URL, f file, references []rangeReference, priority int) []cdnNode {
+func (p *parallelEngine) rank(ctx context.Context, targets []*url.URL, f file, references []rangeReference, priority int, activity *rangeActivity) []cdnNode {
 	lookup, cancel := context.WithTimeout(ctx, 5*time.Second)
 	defer cancel()
 	answers := make([]dnsAnswer, len(targets))
@@ -198,7 +198,7 @@ func (p *parallelEngine) rank(ctx context.Context, targets []*url.URL, f file, r
 				start := time.Now()
 				var bytes int64
 				for _, ref := range references {
-					digest, redirect, err := p.readRange(probe, pool, target, ref.r, f.Size, io.Discard)
+					digest, redirect, err := p.readRange(probe, pool, target, ref.r, f.Size, observedWriter{Writer: io.Discard, onWrite: func(n int) { activity.probe.Add(int64(n)) }})
 					if err != nil || redirect != nil || digest != ref.hash {
 						return
 					}

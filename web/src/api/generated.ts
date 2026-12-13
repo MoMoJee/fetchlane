@@ -690,7 +690,9 @@ export interface components {
             received_bytes?: string;
             total_bytes?: string;
             speed_bps?: number;
+            /** @description baidu_range_stream measures streaming Range body bytes, including any retries, separately from verified received_bytes. Probe bytes are excluded. */
             speed_source?: string;
+            /** @description Downloader or adapter phase. The Baidu adapter can report fetching_link, probing, downloading, verifying, or cli_downloading. */
             native_state?: string;
             average_bps?: number;
             /** Format: date-time */

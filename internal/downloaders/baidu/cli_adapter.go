@@ -26,8 +26,7 @@ import (
 const cliReceipt = ".fetchlane-baidu.json"
 const cliPart = ".fetchlane-baidu.partial"
 
-// CLIAdapter accepts share links only. The administrator's existing cloud files
-// are not exposed by path or ID with this backend.
+// CLIAdapter transfers shares and can use the official API for scoped downloads.
 type CLIAdapter struct {
 	execute  func(context.Context, time.Duration, []string, ...string) (json.RawMessage, error)
 	ssd      string
@@ -39,15 +38,18 @@ type CLIAdapter struct {
 }
 
 type cliJob struct {
-	done        chan struct{}
-	cancel      context.CancelFunc
-	state       atomic.Pointer[string]
-	bytes       atomic.Int64
-	total       atomic.Int64
-	sampleMu    sync.Mutex
-	sampleBytes int64
-	sampleTime  time.Time
-	err         error
+	done         chan struct{}
+	cancel       context.CancelFunc
+	state        atomic.Pointer[string]
+	bytes        atomic.Int64
+	total        atomic.Int64
+	sampleMu     sync.Mutex
+	activity     rangeActivity
+	sampleBytes  int64
+	sampleSpeed  *int64
+	sampleSource string
+	sampleTime   time.Time
+	err          error
 }
 
 type cliFile struct {
@@ -66,6 +68,7 @@ type cliManifest struct {
 	TransferDone    bool                 `json:"transfer_done"`
 	Files           []cliFile            `json:"files,omitempty"`
 	Outputs         []downloaders.Output `json:"outputs,omitempty"`
+	VerifiedFiles   map[string]bool      `json:"verified_files,omitempty"`
 	Failure         *httpapi.Problem     `json:"failure,omitempty"`
 }
 
@@ -132,17 +135,27 @@ func (a *CLIAdapter) Query(_ context.Context, id string) (downloaders.Observatio
 			}
 		}
 	}
+	if phase := j.activity.phase(); phase != "" {
+		o.NativeState = phase
+	}
 	if o.Total > 0 {
 		o.Progress = 100 * float64(o.Bytes) / float64(o.Total)
 	}
 	j.sampleMu.Lock()
-	if now := time.Now(); j.sampleTime.IsZero() || now.Sub(j.sampleTime) >= 500*time.Millisecond {
-		if !j.sampleTime.IsZero() && o.Bytes >= j.sampleBytes && (o.NativeState == "downloading" || o.NativeState == "cli_downloading") {
-			speed := int64(float64(o.Bytes-j.sampleBytes) / now.Sub(j.sampleTime).Seconds())
-			o.Speed, o.SpeedSource = &speed, "staging_delta"
-		}
-		j.sampleBytes, j.sampleTime = o.Bytes, now
+	now := time.Now()
+	bytes, source := o.Bytes, ""
+	if a.official != nil && o.NativeState == "downloading" && j.activity.phase() == "downloading" {
+		bytes, source = j.activity.body.Load(), "baidu_range_stream"
+	} else if (a.official == nil && o.NativeState == "downloading") || o.NativeState == "cli_downloading" {
+		bytes, source = o.Bytes, "staging_delta"
 	}
+	if source != j.sampleSource {
+		j.sampleTime, j.sampleBytes, j.sampleSpeed, j.sampleSource = now, bytes, nil, source
+	} else if source != "" && now.Sub(j.sampleTime) >= 500*time.Millisecond {
+		speed := int64(float64(max(0, bytes-j.sampleBytes)) / now.Sub(j.sampleTime).Seconds())
+		j.sampleTime, j.sampleBytes, j.sampleSpeed = now, bytes, &speed
+	}
+	o.Speed, o.SpeedSource = j.sampleSpeed, j.sampleSource
 	j.sampleMu.Unlock()
 	select {
 	case <-j.done:
@@ -151,6 +164,7 @@ func (a *CLIAdapter) Query(_ context.Context, id string) (downloaders.Observatio
 			delete(a.jobs, id)
 		}
 		a.mu.Unlock()
+		o.Speed, o.SpeedSource = nil, ""
 		if errors.Is(j.err, context.Canceled) {
 			o.Phase = "cancelled"
 			return o, nil
@@ -269,56 +283,53 @@ func (a *CLIAdapter) downloadShare(ctx context.Context, attempt downloaders.Atte
 			return err
 		}
 	}
-	j.state.Store(new("downloading"))
-	var outputs []downloaders.Output
+	files := make([]preparedFile, 0, len(m.Files))
+	outputs := make([]downloaders.Output, 0, len(m.Files))
+	seen := make(map[string]bool, len(m.Files))
 	for _, f := range m.Files {
 		name, err := localCLIPath(remote, f.Path)
 		if err != nil {
 			return err
 		}
-		slashName := filepath.ToSlash(name)
-		if matchesCLIFile(ctx, folder, name, f) {
-			j.bytes.Add(f.Size)
-		} else if a.official != nil {
-			err := a.fetchOfficial(ctx, attempt, j, folder, name, f, isShare, &m)
-			if err != nil {
-				if !isShare || !a.fallback || !mayCLIFallback(err) || ctx.Err() != nil {
+		if seen[name] {
+			return rangeProblem("baidu_file_path", "Baidu returned duplicate local output paths")
+		}
+		seen[name] = true
+		files = append(files, preparedFile{cliFile: f, local: name})
+		outputs = append(outputs, downloaders.Output{RelativePath: attempt.Folder + "/" + filepath.ToSlash(name), Size: f.Size})
+	}
+	if a.official != nil {
+		if err := a.downloadOfficialFiles(ctx, attempt, j, folder, files, &m, isShare); err != nil {
+			return err
+		}
+	} else {
+		j.state.Store(new("downloading"))
+		for _, f := range files {
+			if !matchesCLIFile(ctx, folder, f.local, f.cliFile) {
+				if err := a.fetchFile(ctx, folder, filepath.Join(a.ssd, attempt.Folder, cliPart), f.local, f.cliFile); err != nil {
 					return err
 				}
-				m.UsedCLI = true
-				j.state.Store(new("cli_downloading"))
-				logBaiduStage(attempt, "cli_fallback", map[string]any{"error": diagnosticForLog(err)})
-				if cleanupErr := dropRangePartial(folder); cleanupErr != nil {
-					return errors.Join(err, cleanupErr)
-				}
-				if cliErr := a.fetchFile(ctx, folder, filepath.Join(a.ssd, attempt.Folder, cliPart), name, f); cliErr != nil {
-					return errors.Join(cliErr, err)
-				}
-				j.bytes.Add(f.Size)
-			}
-		} else {
-			if err := a.fetchFile(ctx, folder, filepath.Join(a.ssd, attempt.Folder, cliPart), name, f); err != nil {
-				return err
 			}
 			j.bytes.Add(f.Size)
 		}
-		outputs = append(outputs, downloaders.Output{RelativePath: attempt.Folder + "/" + slashName, Size: f.Size})
 	}
 	m.Outputs = outputs
 	if err := saveCLIManifest(folder, m); err != nil {
 		return err
 	}
-	if a.cleanup && isShare && a.official == nil {
+	if a.cleanup && m.TransferDone && isShare && a.official == nil {
 		// The CLI receives only a generated attempt directory under the service's inbox.
 		// Delivery is already recoverable from the local receipt if remote cleanup fails.
 		_, _ = a.execute(ctx, 45*time.Second, nil, "rm", "--force", remote)
 	}
 	if a.official != nil {
-		metrics := map[string]any{"report": m.Report, "used_cli": m.UsedCLI}
+		metrics := map[string]any{"report": m.Report, "used_cli": m.UsedCLI, "range_received_bytes": j.activity.body.Load(),
+			"retry_received_bytes": j.activity.retry.Load(), "probe_received_bytes": j.activity.probe.Load()}
 		if !m.Report.First.IsZero() && m.Report.Last.After(m.Report.First) {
 			duration := m.Report.Last.Sub(m.Report.First)
 			metrics["body_ms"] = duration.Milliseconds()
 			metrics["body_bytes_per_second"] = float64(m.Report.Bytes) / duration.Seconds()
+			metrics["post_body_verify_ms"] = max(0, m.Report.Verified.Sub(m.Report.Last).Milliseconds())
 		}
 		logBaiduStage(attempt, "verified", metrics)
 	}

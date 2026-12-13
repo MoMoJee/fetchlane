@@ -1,0 +1,246 @@
+package baidu
+
+import (
+	"bytes"
+	"context"
+	"crypto/md5"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
+	"net/netip"
+	"net/url"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/MoMoJee/fetchlane/internal/downloaders"
+)
+
+func TestFileLanesFollowSizeAndReturnToRemainingFile(t *testing.T) {
+	s := fileSchedule{limit: 192, remaining: map[int]int{1: 1, 2: 15, 3: 1000}}
+	plan := distributeFileLanes(s.limit, s.remaining)
+	if plan[1] != 1 || plan[2] != 15 || plan[3] != 176 {
+		t.Fatalf("unexpected initial allocation %v", plan)
+	}
+	s.finish(1)
+	s.finish(2)
+	if lanes := s.lanes(3, 800); lanes != 192 {
+		t.Fatalf("remaining file cannot recover capacity: %d", lanes)
+	}
+	if lanes := s.lanes(3, 10); lanes != 10 {
+		t.Fatalf("tail is over-allocated: %d", lanes)
+	}
+	nodes := []cdnNode{{url: &url.URL{Host: "fast"}, speed: 1000}, {url: &url.URL{Host: "slow"}, speed: 25}}
+	if lanes := allocateCDNLanes(64, nodes, nil); lanes[0] <= 60 {
+		t.Fatalf("slow CDN holds too many ranges: %v", lanes)
+	}
+}
+
+func TestMultiFileOfficialFlowReportsBodyBeforeRangeCommit(t *testing.T) {
+	const attemptID = "1234567890abcdef1234567890abcdef"
+	base := cliInbox + "/" + attemptID
+	bodies := map[string][]byte{"100": bytes.Repeat([]byte("a"), 8192), "200": bytes.Repeat([]byte("b"), 512)}
+	started, release := make(chan struct{}), make(chan struct{})
+	var once sync.Once
+	var resume sync.Once
+	finishLarge := func() { resume.Do(func() { close(release) }) }
+	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := strings.Trim(r.URL.Query().Get("fsids"), "[]")
+		data := bodies[id]
+		if data == nil {
+			t.Error("unknown OAuth file ID")
+			w.WriteHeader(400)
+			return
+		}
+		fmt.Fprintf(w, `{"errno":0,"list":[{"fs_id":%s,"path":%q,"size":%d,"isdir":0,"md5":"%x","dlink":"https://d.pcs.baidu.com/file/%s"}]}`, id, base+"/"+id, len(data), md5.Sum(data), id)
+	}))
+	defer control.Close()
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		id := strings.TrimPrefix(r.URL.Path, "/file/")
+		data := bodies[id]
+		var from, to int
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &from, &to); err != nil || to >= len(data) || from > to || from < 0 {
+			t.Error("invalid byte range or download for wrong file")
+			w.WriteHeader(400)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", from, to, len(data)))
+		w.Header().Set("Content-Length", strconv.Itoa(to-from+1))
+		w.WriteHeader(http.StatusPartialContent)
+		if id == "100" && from == 0 {
+			_, _ = w.Write(data[:32])
+			w.(http.Flusher).Flush()
+			once.Do(func() { close(started) })
+			select {
+			case <-r.Context().Done():
+				return
+			case <-release:
+			}
+			from = 32
+		}
+		_, _ = w.Write(data[from : to+1])
+	}))
+	defer srv.Close()
+	defer finishLarge()
+	c, err := NewClient("token", cliInbox, "pan.baidu.com test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.base, c.links = control.URL, newLinkPacer(time.Millisecond)
+	a := NewParallelAdapter(c, "fixture", "", t.TempDir(), false, false)
+	a.official.budget = &connectionBudget{limit: 2}
+	a.official.pool = testPool(t, srv, a.official.budget)
+	a.official.chunkSize = 1024
+	a.execute = func(_ context.Context, _ time.Duration, _ []string, args ...string) (json.RawMessage, error) {
+		switch args[0] {
+		case "transfer":
+			return json.RawMessage(`{"status":"completed"}`), nil
+		case "ls":
+			return json.RawMessage(fmt.Sprintf(`[{"fsid":"100","path":%q,"size":8192},{"fsid":"200","path":%q,"size":512}]`, base+"/100", base+"/200")), nil
+		default:
+			return nil, fmt.Errorf("unexpected CLI command %s", args[0])
+		}
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	attempt := downloaders.Attempt{ID: attemptID, Folder: attemptID, Source: downloaders.Source{Kind: "baidu_share", URL: "https://pan.baidu.com/s/test"}}
+	if _, err := a.Submit(ctx, attempt); err != nil {
+		t.Fatal(err)
+	}
+	a.mu.Lock()
+	j := a.jobs[attemptID]
+	a.mu.Unlock()
+	// Establish a receiver sample before the body read while the slow file is held.
+	select {
+	case <-started:
+	case <-ctx.Done():
+		t.Fatal("large file never started")
+	}
+	for j.activity.body.Load() < 544 || j.bytes.Load() < 512 {
+		if ctx.Err() != nil {
+			t.Fatal("small file was stuck behind the large file or bytes were not counted")
+		}
+		time.Sleep(5 * time.Millisecond)
+	}
+	if got := j.bytes.Load(); got != 512 {
+		t.Fatalf("partial Range counted as verified: %d", got)
+	}
+	j.sampleMu.Lock()
+	j.sampleSource, j.sampleBytes, j.sampleTime = "baidu_range_stream", 512, time.Now().Add(-time.Second)
+	j.sampleMu.Unlock()
+	o, err := a.Query(ctx, attemptID)
+	if err != nil || o.SpeedSource != "baidu_range_stream" || o.Speed == nil || *o.Speed <= 0 || o.Bytes != 512 {
+		t.Fatalf("expected actual wire speed with unchanged verified progress: %+v %v", o, err)
+	}
+	if err := a.Cancel(ctx, attemptID); err != nil {
+		t.Fatal(err)
+	}
+	if status, err := a.Query(ctx, attemptID); err != nil || status.Phase != "cancelled" {
+		t.Fatalf("did not drain stopped Range writers: %+v %v", status, err)
+	}
+	if _, err := a.Outputs(ctx, attempt, attemptID); err == nil {
+		t.Fatal("published a partial multifile attempt")
+	}
+	finishLarge()
+	if _, err := a.Reconcile(ctx, attempt); err != nil {
+		t.Fatal(err)
+	}
+	a.mu.Lock()
+	j = a.jobs[attemptID]
+	a.mu.Unlock()
+	select {
+	case <-j.done:
+	case <-ctx.Done():
+		t.Fatal(ctx.Err())
+	}
+	if j.err != nil || j.activity.body.Load() != int64(len(bodies["100"])) {
+		t.Fatalf("resume should reuse the delivered small file: %d bytes %v", j.activity.body.Load(), j.err)
+	}
+	for id, data := range bodies {
+		got, err := os.ReadFile(filepath.Join(a.ssd, attemptID, id))
+		if err != nil || !bytes.Equal(got, data) {
+			t.Fatalf("bad published file %s: %v", id, err)
+		}
+	}
+	if outputs, err := a.Outputs(ctx, attempt, attemptID); err != nil || len(outputs) != 2 {
+		t.Fatalf("bad outputs: %v %v", outputs, err)
+	}
+	a.official.budget.mu.Lock()
+	defer a.official.budget.mu.Unlock()
+	if a.official.budget.peak != 2 {
+		t.Fatalf("expected both files within shared budget, peak=%d", a.official.budget.peak)
+	}
+}
+
+func TestCDNTimeoutRequeuesTailAfterWriterStops(t *testing.T) {
+	data := bytes.Repeat([]byte("content"), 512)
+	const chunk = 1024
+	c, err := NewClient("token", cliInbox, "pan.baidu.com test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	budget := &connectionBudget{limit: 2}
+	p := newParallelEngine(c, budget)
+	p.chunkSize, p.rangeIdle = chunk, 150*time.Millisecond
+	var stalled atomic.Bool
+	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var from, to int
+		if _, err := fmt.Sscanf(r.Header.Get("Range"), "bytes=%d-%d", &from, &to); err != nil {
+			t.Error(err)
+			return
+		}
+		w.Header().Set("Content-Range", fmt.Sprintf("bytes %d-%d/%d", from, to, len(data)))
+		w.Header().Set("Content-Length", strconv.Itoa(to-from+1))
+		w.WriteHeader(http.StatusPartialContent)
+		if r.Host == "slow.baidupcs.com" {
+			stalled.Store(true)
+			_, _ = w.Write(data[from : from+12])
+			w.(http.Flusher).Flush()
+			<-r.Context().Done()
+			return
+		}
+		_, _ = w.Write(data[from : to+1])
+	}))
+	defer srv.Close()
+	p.pool = testPool(t, srv, budget)
+	folder, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer folder.Close()
+	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+	defer cancel()
+	meta := file{ID: json.RawMessage(`42`), Path: "/test", Size: int64(len(data))}
+	var received int64
+	f, err := openRangeFile(ctx, folder, meta, chunk, func(n int64) { received += n })
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.data.Close()
+	ip := netip.MustParseAddr("192.0.2.1")
+	nodes := []cdnNode{
+		{url: &url.URL{Scheme: "https", Host: "fast.baidupcs.com"}, ip: ip, speed: 1000, expires: time.Now().Add(time.Minute)},
+		{url: &url.URL{Scheme: "https", Host: "slow.baidupcs.com"}, ip: ip, speed: 1000, expires: time.Now().Add(time.Minute)},
+	}
+	meter := &rangeActivity{}
+	activity := &fileTransfer{phase: fileIdle, activity: meter, lanes: func(_ int) int { return 2 }}
+	history, tried := make(map[string]cdnMeasurement), make(map[int]bool)
+	failed, err := p.runCDN(ctx, f, meta, nodes, 0, history, tried, activity)
+	if err != nil || !stalled.Load() || failed == 0 || received == int64(len(data)) {
+		t.Fatalf("first wave failed=%d received=%d err=%v", failed, received, err)
+	}
+	failed, err = p.runCDN(ctx, f, meta, nodes, 0, history, tried, activity)
+	if err != nil || failed != 0 || received != int64(len(data)) || len(f.state.Parts) != f.count() || meter.retry.Load() == 0 {
+		t.Fatalf("tail not recovered: failed=%d received=%d retried=%d err=%v", failed, received, meter.retry.Load(), err)
+	}
+	actual := make([]byte, len(data))
+	if _, err := f.data.ReadAt(actual, 0); err != nil || !bytes.Equal(actual, data) {
+		t.Fatal("tail bytes differ", err)
+	}
+}

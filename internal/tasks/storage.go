@@ -160,6 +160,7 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 		}
 		f.digest = digest
 	}
+	copyFinished := time.Now()
 	tx, err = s.DB.BeginTx(ctx, nil)
 	if err != nil {
 		return err
@@ -187,7 +188,7 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 	}
 	if w.backend == "baidu" {
 		published := time.Now()
-		if _, err := tx.ExecContext(ctx, `INSERT INTO audit_events(action,subject_id,created_at,detail_json) VALUES('baidu_published',?,?,json_object('at_ms',?,'bytes',?,'publish_ms',?))`, w.id, published.Unix(), published.UnixMilli(), total, published.Sub(publishStarted).Milliseconds()); err != nil {
+		if _, err := tx.ExecContext(ctx, `INSERT INTO audit_events(action,subject_id,created_at,detail_json) VALUES('baidu_published',?,?,json_object('at_ms',?,'bytes',?,'publish_started_at_ms',?,'publish_copy_ms',?,'publish_ms',?))`, w.id, published.Unix(), published.UnixMilli(), total, publishStarted.UnixMilli(), copyFinished.Sub(publishStarted).Milliseconds(), published.Sub(publishStarted).Milliseconds()); err != nil {
 			return err
 		}
 	}
@@ -195,7 +196,10 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 		return err
 	}
 	if w.backend == "baidu" {
-		slog.Info("Baidu transfer stage", "task_id", w.id, "attempt_id", w.attempt, "stage", "published", "publish_ms", time.Since(publishStarted).Milliseconds(), "bytes", total)
+		published := time.Now()
+		slog.Info("Baidu transfer stage", "task_id", w.id, "attempt_id", w.attempt, "stage", "published",
+			"published_at_ms", published.UnixMilli(), "publish_started_at_ms", publishStarted.UnixMilli(),
+			"publish_copy_ms", copyFinished.Sub(publishStarted).Milliseconds(), "publish_ms", published.Sub(publishStarted).Milliseconds(), "bytes", total)
 	}
 	return nil
 }
