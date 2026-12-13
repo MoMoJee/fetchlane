@@ -1,0 +1,1 @@
+ALTER TABLE tasks ADD COLUMN surge_ip_hint INTEGER NOT NULL DEFAULT 0 CHECK(surge_ip_hint BETWEEN 0 AND 3);

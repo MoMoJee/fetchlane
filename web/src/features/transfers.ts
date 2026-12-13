@@ -55,6 +55,7 @@ export const selectionReasons: Record<string, string> = {
   estimated_delivery_time: '按近期交付时间选择',
   resource_delivery_history: '按同一文件的交付记录选择',
   proxy_domain_hint: '域名规则提示优先尝试代理',
+  proxy_network_hint: '源站 IP 网段提示优先尝试代理',
   race_winner: '竞速中先通过成品校验',
   race_primary_winner: '首选路径先通过成品校验',
   race_winner_rejected: '竞速成品复核失败后改用另一条路径',

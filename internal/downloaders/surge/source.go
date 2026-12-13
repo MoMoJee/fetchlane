@@ -29,7 +29,7 @@ func AcceptsSource(source downloaders.Source) bool {
 	}
 	host := strings.ToLower(strings.TrimSuffix(u.Hostname(), "."))
 	if addr, err := netip.ParseAddr(host); err == nil {
-		return publicAddress(addr)
+		return PublicAddress(addr)
 	}
 	if !strings.Contains(host, ".") || strings.HasSuffix(host, ".local") || strings.HasSuffix(host, ".localhost") || strings.HasSuffix(host, ".internal") || strings.HasSuffix(host, ".onion") {
 		return false
@@ -54,7 +54,8 @@ var nonPublic = []netip.Prefix{
 
 var globalIPv6 = netip.MustParsePrefix("2000::/3")
 
-func publicAddress(addr netip.Addr) bool {
+// PublicAddress classifies an IP without making a DNS or network request.
+func PublicAddress(addr netip.Addr) bool {
 	if addr.Zone() != "" {
 		return false
 	}
@@ -92,7 +93,7 @@ func checkSource(ctx context.Context, source downloaders.Source, lookup lookupIP
 		return invalid
 	}
 	for _, addr := range addresses {
-		if !publicAddress(addr) {
+		if !PublicAddress(addr) {
 			return invalid
 		}
 	}
@@ -111,7 +112,7 @@ func DialPublic(ctx context.Context, network, address string) (net.Conn, error) 
 		return nil, errors.New("public source did not resolve")
 	}
 	for _, addr := range addresses {
-		if !publicAddress(addr) {
+		if !PublicAddress(addr) {
 			return nil, errors.New("source resolved outside the public network")
 		}
 	}

@@ -58,6 +58,7 @@ func (s Service) recordSourceSize(ctx context.Context, w work) error {
 	}
 	var size int64
 	var magnet string
+	var ipHint routeHint
 	if isTorrent(source) {
 		encoded, err := downloaders.LoadTorrent(ctx, source)
 		if err != nil {
@@ -72,19 +73,35 @@ func (s Service) recordSourceSize(ctx context.Context, w work) error {
 			}
 		}
 		source.Torrent = encoded
-	} else if w.requested == "surge" || (w.requested == "" && s.SurgeRouting != nil) {
-		if s.SurgeRouting.replayable(source) {
-			size = publicHTTPSourceSize(ctx, source)
+	} else {
+		if w.requested == "" {
+			ipHint = s.SurgeRouting.addressHint(ctx, source)
 		}
-	} else if s.SourceSize != nil {
-		size = max(int64(0), s.SourceSize(ctx, source))
+		if probe := s.sourceSizeProbe(w.requested, source); probe != nil {
+			size = max(int64(0), probe(ctx, source))
+		}
 	}
 	ready, err := json.Marshal(source)
 	if err != nil {
 		return err
 	}
-	_, err = s.DB.ExecContext(ctx, `UPDATE tasks SET source_bytes=?,torrent_magnet=?,source_json=? WHERE id=? AND attempt_id=? AND state='queued' AND source_bytes=-1`, size, magnet, ready, w.id, w.attempt)
+	_, err = s.DB.ExecContext(ctx, `UPDATE tasks SET source_bytes=?,torrent_magnet=?,source_json=?,surge_ip_hint=? WHERE id=? AND attempt_id=? AND state='queued' AND source_bytes=-1`, size, magnet, ready, ipHint, w.id, w.attempt)
 	return err
+}
+
+// An explicit Surge choice sends source traffic through the selected backend.
+// Without a guarded proxy probe, admit the task with an unknown length.
+func (s Service) sourceSizeProbe(backend string, source downloaders.Source) func(context.Context, downloaders.Source) int64 {
+	if backend == "surge" || s.SourceSize == nil {
+		return nil
+	}
+	if backend == "" && s.SurgeRouting != nil {
+		if s.SurgeRouting.replayable(source) {
+			return publicHTTPSourceSize
+		}
+		return nil
+	}
+	return s.SourceSize
 }
 
 func isTorrent(source downloaders.Source) bool {

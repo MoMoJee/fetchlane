@@ -260,3 +260,32 @@ func TestE10SourceSizeRequiresDirectIdentityHEAD(t *testing.T) {
 		t.Fatal("size probe rejected the source", got)
 	}
 }
+
+func TestSurgeManualSizeAdmissionDoesNotProbeSource(t *testing.T) {
+	s, _, _, owner := raceService(t)
+	ctx := t.Context()
+	s.RAID, s.RAIDBytes = t.TempDir(), 1<<20
+	s.SourceSize = func(context.Context, downloaders.Source) int64 {
+		t.Fatal("manual Surge reached the direct size probe")
+		return 0
+	}
+	source := downloaders.Source{Kind: "url", URL: "https://example.com/sample.bin"}
+	if s.sourceSizeProbe("surge", source) != nil || s.sourceSizeProbe("", source) == nil {
+		t.Fatal("manual Surge and smart public probing must have separate policies")
+	}
+	if s.sourceSizeProbe("", downloaders.Source{Kind: "url", URL: source.URL + "?one-time=value"}) != nil {
+		t.Fatal("smart mode probed a non-replayable URL")
+	}
+	w := queueReleaseTask(t, s, owner, "surge-no-direct-head", "surge")
+	if err := s.recordSourceSize(ctx, w); err != nil {
+		t.Fatal(err)
+	}
+	w = releasePending(t, s, w.id)
+	if w.sourceBytes != 0 {
+		t.Fatalf("manual Surge length must remain unknown, got %d", w.sourceBytes)
+	}
+	checkReleaseReservation(t, s, &w, "")
+	if w.backend != "surge" || w.volume != ssdVolume {
+		t.Fatalf("manual Surge did not use normal SSD admission: %+v", w)
+	}
+}

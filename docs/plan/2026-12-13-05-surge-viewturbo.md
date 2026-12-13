@@ -103,3 +103,5 @@ ViewTurbo 容器项目拥有内部管理接口契约及 CLI 适配。FetchLane �
 执行入口见 [Surge 联调验收](surge-integration-acceptance.md)。
 
 本地 Linux 候选用隔离数据库、临时卷和受控下载器控制端点完成 9 项 API 验收，包括两路分别获胜、单份成品、并发预算、离线回退以及代理恢复后沿用同一任务 ID。固定版真实引擎、ViewTurbo 和迅雷仍需根据现场环境分别取证。
+
+现场补齐手选 Surge 不发直连长度探测的边界。规则覆盖追踪新增运维 IP/CIDR 线索和 Loyalsoldier GFW 文本名单，并验证规则冲突保持可选。

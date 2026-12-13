@@ -85,6 +85,9 @@ type Surge struct {
 	ReplayHosts          []string       `json:"replay_hosts"`
 	ProxyRules           string         `json:"proxy_rules_file"`
 	DirectRules          string         `json:"direct_rules_file"`
+	GFWRules             string         `json:"gfw_rules_file"`
+	ProxyNetworks        []string       `json:"proxy_networks"`
+	DirectNetworks       []string       `json:"direct_networks"`
 }
 
 type Xunlei struct {

@@ -197,7 +197,7 @@ func serve(settings config.Settings) error {
 			if err != nil {
 				return err
 			}
-			routing, err = tasks.LoadSurgeRouting(sg.ReplayHosts, sg.ProxyRules, sg.DirectRules)
+			routing, err = tasks.LoadSurgeRouting(sg)
 			if err != nil {
 				return err
 			}

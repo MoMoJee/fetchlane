@@ -5,11 +5,14 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
+	"net"
+	"net/netip"
 	"net/url"
 	"os"
 	"strings"
 	"time"
 
+	"github.com/MoMoJee/fetchlane/internal/config"
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
 	"github.com/MoMoJee/fetchlane/internal/downloaders/surge"
 )
@@ -17,14 +20,16 @@ import (
 // SurgeRouting holds operator-declared replay hosts and optional Loyalsoldier
 // release text lists. List matches only affect cold-start estimates.
 type SurgeRouting struct {
-	replay, proxy, direct domainRules
+	replay, proxy, direct, gfw    domainRules
+	proxyNetworks, directNetworks []netip.Prefix
+	lookup                        func(context.Context, string, string) ([]netip.Addr, error)
 }
 
 type domainRules struct{ full, suffix map[string]bool }
 
-func LoadSurgeRouting(replay []string, proxyFile, directFile string) (*SurgeRouting, error) {
+func LoadSurgeRouting(settings config.Surge) (*SurgeRouting, error) {
 	r := &SurgeRouting{replay: domainRules{map[string]bool{}, map[string]bool{}}}
-	for _, item := range replay {
+	for _, item := range settings.ReplayHosts {
 		host, subdomains := strings.CutPrefix(strings.ToLower(item), ".")
 		if !surge.AcceptsSource(downloaders.Source{Kind: "url", URL: "https://" + host + "/"}) || strings.ContainsAny(host, "/:#?@") {
 			return nil, fmt.Errorf("invalid Surge replay host")
@@ -36,13 +41,41 @@ func LoadSurgeRouting(replay []string, proxyFile, directFile string) (*SurgeRout
 		}
 	}
 	var err error
-	if r.proxy, err = loadDomainRules(proxyFile); err != nil {
+	if r.proxy, err = loadDomainRules(settings.ProxyRules); err != nil {
 		return nil, fmt.Errorf("load Surge proxy domain rules: %w", err)
 	}
-	if r.direct, err = loadDomainRules(directFile); err != nil {
+	if r.direct, err = loadDomainRules(settings.DirectRules); err != nil {
 		return nil, fmt.Errorf("load Surge direct domain rules: %w", err)
 	}
+	if r.gfw, err = loadDomainRules(settings.GFWRules); err != nil {
+		return nil, fmt.Errorf("load Surge GFW domain rules: %w", err)
+	}
+	if r.proxyNetworks, err = parseNetworks(settings.ProxyNetworks); err != nil {
+		return nil, fmt.Errorf("Surge proxy networks: %w", err)
+	}
+	if r.directNetworks, err = parseNetworks(settings.DirectNetworks); err != nil {
+		return nil, fmt.Errorf("Surge direct networks: %w", err)
+	}
+	r.lookup = net.DefaultResolver.LookupNetIP
 	return r, nil
+}
+
+func parseNetworks(values []string) ([]netip.Prefix, error) {
+	var networks []netip.Prefix
+	for _, value := range values {
+		value = strings.TrimSpace(value)
+		if addr, err := netip.ParseAddr(value); err == nil && addr.Zone() == "" {
+			addr = addr.Unmap()
+			networks = append(networks, netip.PrefixFrom(addr, addr.BitLen()))
+			continue
+		}
+		prefix, err := netip.ParsePrefix(value)
+		if err != nil || prefix.Addr().Is4In6() {
+			return nil, fmt.Errorf("invalid IP or CIDR %q", value)
+		}
+		networks = append(networks, prefix.Masked())
+	}
+	return networks, nil
 }
 
 func loadDomainRules(file string) (domainRules, error) {
@@ -97,15 +130,69 @@ func (r *SurgeRouting) replayable(source downloaders.Source) bool {
 	return u.RawQuery == "" && !u.ForceQuery && r.replay.matches(host)
 }
 
-func (r *SurgeRouting) hint(host string) int {
+type routeHint uint8
+
+const (
+	hintProxy routeHint = 1 << iota
+	hintDirect
+	hintConflict = hintProxy | hintDirect
+)
+
+func (r *SurgeRouting) hint(host string, addressHint routeHint) routeHint {
 	host = strings.ToLower(strings.TrimSuffix(host, "."))
-	if r.proxy.matches(host) == r.direct.matches(host) {
+	if r.proxy.matches(host) || r.gfw.matches(host) {
+		addressHint |= hintProxy
+	}
+	if r.direct.matches(host) {
+		addressHint |= hintDirect
+	}
+	return addressHint
+}
+
+func (r *SurgeRouting) usesNetworks() bool {
+	return r != nil && (len(r.proxyNetworks) > 0 || len(r.directNetworks) > 0)
+}
+
+func (r *SurgeRouting) addressHint(ctx context.Context, source downloaders.Source) routeHint {
+	if !r.usesNetworks() || !surge.AcceptsSource(source) {
 		return 0
 	}
-	if r.proxy.matches(host) {
-		return 1
+	u, _ := url.Parse(source.URL)
+	host := u.Hostname()
+	addresses, err := []netip.Addr(nil), error(nil)
+	if addr, parseErr := netip.ParseAddr(host); parseErr == nil {
+		addresses = []netip.Addr{addr}
+	} else {
+		ctx, cancel := context.WithTimeout(ctx, 2*time.Second)
+		defer cancel()
+		addresses, err = r.lookup(ctx, "ip", strings.TrimSuffix(host, ".")+".")
 	}
-	return -1
+	if err != nil {
+		return 0
+	}
+	var hint routeHint
+	for _, addr := range addresses {
+		if !surge.PublicAddress(addr) {
+			return 0
+		}
+		addr = addr.Unmap()
+		if matchesNetwork(r.proxyNetworks, addr) {
+			hint |= hintProxy
+		}
+		if matchesNetwork(r.directNetworks, addr) {
+			hint |= hintDirect
+		}
+	}
+	return hint
+}
+
+func matchesNetwork(networks []netip.Prefix, addr netip.Addr) bool {
+	for _, network := range networks {
+		if network.Contains(addr) {
+			return true
+		}
+	}
+	return false
 }
 
 type deliveryEvidence struct {
@@ -156,7 +243,7 @@ func (s Service) routingEvidence(ctx context.Context, tx *sql.Tx, source downloa
 	return data, err
 }
 
-func (d deliveryEvidence) estimate(backend string, bytes int64, load float64, hint int) float64 {
+func (d deliveryEvidence) estimate(backend string, bytes int64, load float64, hint routeHint) float64 {
 	rate := d.rate
 	if rate <= 0 {
 		rate = 2 << 20
@@ -165,9 +252,9 @@ func (d deliveryEvidence) estimate(backend string, bytes int64, load float64, hi
 			rate = 3 << 20
 		case "surge":
 			switch hint {
-			case 1:
+			case hintProxy:
 				rate = 5 << 20
-			case -1:
+			case hintDirect:
 				rate = 1 << 20
 			}
 		}

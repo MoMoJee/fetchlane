@@ -20,6 +20,7 @@ type work struct {
 	reason, volume, mapping, torrentMagnet             string
 	excludedBackend                                    string
 	sourceBytes                                        int64
+	ipHint                                             routeHint
 	probe                                              bool
 	ack, submitStarted                                 bool
 }
@@ -129,7 +130,7 @@ func (s Service) dispatchTick(ctx context.Context, active *sync.Map, launch func
 }
 
 func (s Service) pending(ctx context.Context) ([]work, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT id,owner_id,attempt_id,requested_backend,backend,job_id,state,source_json,options_json,cancel_ack,submit_started,reason,source_bytes,staging_volume,staging_map,torrent_magnet,COALESCE((SELECT previous_backend FROM task_failovers WHERE task_id=tasks.id AND replacement_attempt_id=tasks.attempt_id),'') FROM tasks WHERE state IN ('queued','dispatching','running','reconciling','finalizing','cancel_requested') ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END,MIN(100,COALESCE((SELECT priority FROM user_policies WHERE user_id=tasks.owner_id),0)+MAX(0,(?-updated_at)/600)*10) DESC,created_at,id LIMIT 1024`, time.Now().Unix())
+	rows, err := s.DB.QueryContext(ctx, `SELECT id,owner_id,attempt_id,requested_backend,backend,job_id,state,source_json,options_json,cancel_ack,submit_started,reason,source_bytes,staging_volume,staging_map,torrent_magnet,surge_ip_hint,COALESCE((SELECT previous_backend FROM task_failovers WHERE task_id=tasks.id AND replacement_attempt_id=tasks.attempt_id),'') FROM tasks WHERE state IN ('queued','dispatching','running','reconciling','finalizing','cancel_requested') ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END,MIN(100,COALESCE((SELECT priority FROM user_policies WHERE user_id=tasks.owner_id),0)+MAX(0,(?-updated_at)/600)*10) DESC,created_at,id LIMIT 1024`, time.Now().Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -137,7 +138,7 @@ func (s Service) pending(ctx context.Context) ([]work, error) {
 	var result []work
 	for rows.Next() {
 		var w work
-		if err := rows.Scan(&w.id, &w.owner, &w.attempt, &w.requested, &w.backend, &w.job, &w.state, &w.source, &w.options, &w.ack, &w.submitStarted, &w.reason, &w.sourceBytes, &w.volume, &w.mapping, &w.torrentMagnet, &w.excludedBackend); err != nil {
+		if err := rows.Scan(&w.id, &w.owner, &w.attempt, &w.requested, &w.backend, &w.job, &w.state, &w.source, &w.options, &w.ack, &w.submitStarted, &w.reason, &w.sourceBytes, &w.volume, &w.mapping, &w.torrentMagnet, &w.ipHint, &w.excludedBackend); err != nil {
 			return nil, err
 		}
 		result = append(result, w)
@@ -191,7 +192,7 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	if user >= maxUser {
 		return waiting("user_concurrency")
 	}
-	if w.sourceBytes < 0 && (isTorrent(source) || (s.SourceSize != nil && s.RAIDBytes > 0 && source.Kind == "url")) {
+	if w.sourceBytes < 0 && (isTorrent(source) || (s.SourceSize != nil && s.RAIDBytes > 0 && source.Kind == "url") || (w.requested == "" && source.Kind == "url" && s.SurgeRouting.usesNetworks())) {
 		w.probe = true
 		return false, nil
 	}
@@ -224,6 +225,10 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	var choices []candidate
 	cohort := newSelectionCohort(source, w.torrentMagnet, w.sourceBytes)
 	routed := s.SurgeRouting != nil && w.requested == "" && (cohort.protocol == "http" || cohort.protocol == "https")
+	var hint routeHint
+	if routed {
+		hint = s.SurgeRouting.hint(cohort.host, w.ipHint)
+	}
 	eligible, mapped, available := 0, 0, 0
 	privateTorrentCandidate := false
 	for _, engine := range s.Engines {
@@ -259,7 +264,7 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 			if err != nil {
 				return false, err
 			}
-			choice.estimate = choice.evidence.estimate(engine.ID, cohort.bytes, choice.load, s.SurgeRouting.hint(cohort.host))
+			choice.estimate = choice.evidence.estimate(engine.ID, cohort.bytes, choice.load, hint)
 		} else if w.requested == "" {
 			stats, err := cohort.stats(ctx, tx, engine.ID, time.Now())
 			if err != nil {
@@ -347,8 +352,11 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 		selection = "resource_delivery_history"
 	case routed && choices[0].evidence.rate > 0:
 		selection = "estimated_delivery_time"
-	case routed && choices[0].id == "surge" && s.SurgeRouting.hint(cohort.host) > 0:
+	case routed && choices[0].id == "surge" && hint == hintProxy:
 		selection = "proxy_domain_hint"
+		if s.SurgeRouting.hint(cohort.host, 0) != hintProxy {
+			selection = "proxy_network_hint"
+		}
 	case cohort.protocol == publicBT && choices[0].id == "xunlei" && !choices[0].degraded:
 		selection = "bt_xunlei_preferred"
 	case choices[0].explore:

@@ -78,11 +78,11 @@ func (s Service) admitRace(ctx context.Context, id string, now time.Time) (bool,
 	var age int64
 	var source downloaders.Source
 	var options map[string]json.RawMessage
-	err = tx.QueryRowContext(ctx, `SELECT owner_id,backend,state,staging_volume,source_json,options_json,source_bytes,reserved_bytes,
+	err = tx.QueryRowContext(ctx, `SELECT owner_id,backend,state,staging_volume,source_json,options_json,source_bytes,reserved_bytes,surge_ip_hint,
 		COALESCE(started_at,?),COALESCE(progress_at,started_at,?),COALESCE(received_bytes,0),COALESCE(byte_total,0),COALESCE(speed_bps,0)
 		FROM tasks WHERE id=? AND state IN ('dispatching','running','reconciling') AND requested_backend='' AND backend IN ('surge','aria2','xunlei')
 		AND NOT EXISTS(SELECT 1 FROM task_failovers WHERE task_id=?) AND NOT EXISTS(SELECT 1 FROM task_races WHERE task_id=?)`, now.Unix(), now.Unix(), id, id, id).Scan(
-		&w.owner, &w.backend, &w.state, &w.volume, &w.source, &w.options, &w.sourceBytes, &reserved, &started, &recentProgress, &received, &totalBytes, &speed)
+		&w.owner, &w.backend, &w.state, &w.volume, &w.source, &w.options, &w.sourceBytes, &reserved, &w.ipHint, &started, &recentProgress, &received, &totalBytes, &speed)
 	if err == sql.ErrNoRows {
 		return false, nil
 	}
@@ -97,8 +97,8 @@ func (s Service) admitRace(ctx context.Context, id string, now time.Time) (bool,
 	}
 	age = max(0, now.Unix()-started)
 	cohort := newSelectionCohort(source, "", max(w.sourceBytes, totalBytes))
-	hint := s.SurgeRouting.hint(cohort.host)
-	initial := hint > 0 && cohort.bytes >= largeTransferBytes
+	hint := s.SurgeRouting.hint(cohort.host, w.ipHint)
+	initial := (hint == hintProxy || hint == hintConflict) && cohort.bytes >= largeTransferBytes
 	if !initial && age < 5 && w.state != "reconciling" {
 		return false, nil
 	}

@@ -5,11 +5,13 @@ import (
 	"crypto/sha256"
 	"database/sql"
 	"fmt"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/MoMoJee/fetchlane/internal/config"
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
 )
 
@@ -76,7 +78,7 @@ func raceService(t *testing.T) (Service, *raceFixture, *raceFixture, string) {
 	s.Engines = []Engine{{ID: "aria2", Kinds: []string{"url"}, Slots: 3, Adapter: direct, Capability: downloaders.URLCapability()},
 		{ID: "surge", Kinds: []string{"url"}, Slots: 3, Adapter: proxy, Capability: downloaders.URLCapability()}}
 	var err error
-	s.SurgeRouting, err = LoadSurgeRouting([]string{"example.com"}, "", "")
+	s.SurgeRouting, err = LoadSurgeRouting(config.Surge{ReplayHosts: []string{"example.com"}})
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -297,7 +299,7 @@ func TestSurgeRoutingUsesRulesThenHealthAndResourceHistory(t *testing.T) {
 				t.Fatal(err)
 			}
 			var err error
-			s.SurgeRouting, err = LoadSurgeRouting([]string{"example.com"}, proxyRules, "")
+			s.SurgeRouting, err = LoadSurgeRouting(config.Surge{ReplayHosts: []string{"example.com"}, ProxyRules: proxyRules})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -329,5 +331,89 @@ func TestSurgeRoutingUsesRulesThenHealthAndResourceHistory(t *testing.T) {
 				t.Fatalf("selected %s, want %s", w.backend, test.want)
 			}
 		})
+	}
+}
+
+func TestSurgeRoutingCombinesGFWAndNetworkHints(t *testing.T) {
+	ctx := t.Context()
+	gfw := filepath.Join(t.TempDir(), "gfw.txt")
+	if err := os.WriteFile(gfw, []byte("# release list\nexample.com\nfull:one.test\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	settings := config.Surge{GFWRules: gfw, ProxyNetworks: []string{"9.9.9.9"}, DirectNetworks: []string{"8.8.8.0/24"}}
+	routing, err := LoadSurgeRouting(settings)
+	if err != nil {
+		t.Fatal(err)
+	}
+	routing.lookup = func(_ context.Context, _, host string) ([]netip.Addr, error) {
+		if host != "example.com." {
+			t.Fatalf("unexpected DNS lookup %s", host)
+		}
+		return []netip.Addr{netip.MustParseAddr("8.8.8.8")}, nil
+	}
+	source := downloaders.Source{Kind: "url", URL: "https://example.com/sample.bin"}
+	address := routing.addressHint(ctx, source)
+	if address != hintDirect || routing.hint("example.com", address) != hintConflict || routing.hint("sub.example.com", 0) != hintProxy {
+		t.Fatal("GFW suffix and direct network were not combined as conflicting evidence")
+	}
+	if routing.hint("one.test", 0) != hintProxy || routing.hint("sub.one.test", 0) != 0 {
+		t.Fatal("exact text rule was treated like a suffix")
+	}
+	source.URL = "https://9.9.9.9/sample.bin"
+	if hint := routing.addressHint(ctx, source); hint != hintProxy {
+		t.Fatalf("literal proxy address hint=%d", hint)
+	}
+	settings.DirectNetworks = []string{"bad-prefix"}
+	if _, err := LoadSurgeRouting(settings); err == nil {
+		t.Fatal("invalid operator network was accepted")
+	}
+}
+
+func TestSurgeRoutingKeepsConflictingHintEligibleForInitialRace(t *testing.T) {
+	s, direct, proxy, owner := raceService(t)
+	ctx := t.Context()
+	const size = largeTransferBytes
+	s.SSDBytes, s.PersistentBytes, s.QuotaBytes = 4*size, 4*size, 4*size
+	gfw := filepath.Join(t.TempDir(), "gfw.txt")
+	if err := os.WriteFile(gfw, []byte("example.com\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	s.SurgeRouting, err = LoadSurgeRouting(config.Surge{ReplayHosts: []string{"example.com"}, GFWRules: gfw, DirectNetworks: []string{"8.8.8.8"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.SurgeRouting.lookup = func(context.Context, string, string) ([]netip.Addr, error) {
+		return []netip.Addr{netip.MustParseAddr("8.8.8.8")}, nil
+	}
+	input := createInput{Source: downloaders.Source{Kind: "url", URL: "https://example.com/sample.bin"}}
+	input.Selection.Mode = "smart"
+	item, err := s.create(ctx, owner, "conflicting-route", input)
+	if err != nil {
+		t.Fatal(err)
+	}
+	w := releasePending(t, s, item.ID)
+	if ok, err := s.reserve(ctx, &w); err != nil || ok || !w.probe {
+		t.Fatalf("network hint was not prepared: %v %v", ok, err)
+	}
+	if err := s.recordSourceSize(ctx, w); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.Exec(`UPDATE tasks SET source_bytes=? WHERE id=?`, size, w.id); err != nil {
+		t.Fatal(err)
+	}
+	w = releasePending(t, s, w.id)
+	if w.ipHint != hintDirect {
+		t.Fatal("lost prepared DNS hint")
+	}
+	checkReleaseReservation(t, s, &w, "")
+	if err := s.processWithRace(ctx, w); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.raceStep(ctx, w.id); err != nil {
+		t.Fatal(err)
+	}
+	if direct.submits != 1 || proxy.submits != 1 {
+		t.Fatal("conflicting signals prevented parallel eligibility")
 	}
 }
