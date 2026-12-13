@@ -15,4 +15,4 @@
 | [2026-12-13-06-surge-routing-policy](2026-12-13-06-surge-routing-policy.md) | 核对 Surge 前置分类和加开时机 | ready | [需求登记](../changelog/2026-12-13-06-surge-routing-policy.md) |
 | [2026-12-13-07-baidu-self-share](2026-12-13-07-baidu-self-share.md) | 核验百度公用账号自分享原件并使用官方分片 | 待独立验证分享权限 | [需求登记](../changelog/2026-12-13-07-baidu-self-share.md) |
 | [2026-12-13-08-baidu-root-preflight-retry](2026-12-13-08-baidu-root-preflight-retry.md) | 百度根目录预检错误的有限退避 | ready | [需求登记](../changelog/2026-12-13-08-baidu-root-preflight-retry.md) |
-| [2026-12-13-09-baidu-progress-multi-file](2026-12-13-09-baidu-progress-multi-file.md) | 分开统计流式速率与验证进度，优化百度多文件调度 | 独立候选，待现场 | [需求登记](../changelog/2026-12-13-09-baidu-progress-multi-file.md) |
+| [2026-12-13-09-baidu-progress-multi-file](2026-12-13-09-baidu-progress-multi-file.md) | 分开统计流式速率与验证进度，优化百度多文件调度。RC18 已上线，速率稳定性优化待实施 | ready | [需求登记](../changelog/2026-12-13-09-baidu-progress-multi-file.md) |
