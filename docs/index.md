@@ -10,7 +10,8 @@
 | [架构](architecture.md) | 数据流、适配器和调度设计 | 规划 |
 | [下载器能力表](downloader-capabilities.md) | 首版后端、声明能力与实测证据 | 已登记 RC12 单文件多路实测 |
 | [百度并行下载](plan/2026-12-13-04-baidu-parallel-download.md) | 分享转存、官方 API、分片选路和现场验收 | 本地候选 |
-| [V31 索引成品备份](plan/2026-12-14-04-v31-backup.md) | 离线备份、校验和隔离恢复 | 本地验证完成 |
+| [百度顺序存储与动态调度](plan/2026-12-14-03-baidu-storage-scheduler.md) | 真实分享下载、连接分配和持久化 | 已发布 `27ebf34` |
+| [V31 索引成品备份](plan/2026-12-14-04-v31-backup.md) | 离线备份、校验和隔离恢复 | 现场单件恢复通过 |
 | [百度公用账号自分享](plan/2026-12-13-07-baidu-self-share.md) | 自分享原件核验、目录限制及官方分片 | 下一阶段 |
 | [下载器后台账号](downloader-accounts.md) | 管理员页面、管理 API 和适配器接入 | 已完成本地验证 |
 | [Surge 接入与智能下载提速](plan/2026-12-13-05-surge-viewturbo.md) | HTTP/HTTPS 适配、代理就绪、并行竞速与成品交付 | [已正式发布](plan/2026-12-13-05-surge-viewturbo.md#正式发布) |
