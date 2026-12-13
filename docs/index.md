@@ -10,6 +10,7 @@
 | [架构](architecture.md) | 数据流、适配器和调度设计 | 规划 |
 | [下载器能力表](downloader-capabilities.md) | 首版后端、声明能力与实测证据 | 已登记 RC12 单文件多路实测 |
 | [下载器后台账号](downloader-accounts.md) | 管理员页面、管理 API 和适配器接入 | 已完成本地验证 |
+| [Surge 接入与智能下载提速](plan/2026-12-13-05-surge-viewturbo.md) | HTTP/HTTPS 适配、代理测速、自动改派与后台管理 | 需求与验收计划 |
 | [迅雷适配器最小契约](xunlei-adapter-contract.md) | 平台接口、降级条件与现场验证 | 原版协议与现场结果已登记 |
 | [Web 面板](plan/first-release/web.md) | 下载日志、批量提交、文件和管理总览 | [RC16 已上线](changelog/2026-12-13-03-download-logs.md#正式发布) |
 | [开发](development.md) | 研发、验证和 Git 流程 | 实施中 |
