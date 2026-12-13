@@ -58,11 +58,13 @@ type Service struct {
 	MetricCgroups                                    map[string]string
 	metrics                                          *metricSampler
 	publishMu                                        *sync.Mutex
+	earlyPublish                                     chan struct{}
 	fileMu                                           *sync.RWMutex
 }
 
 func New(s Service) Service {
 	s.publishMu = new(sync.Mutex)
+	s.earlyPublish = make(chan struct{}, 1)
 	s.fileMu = new(sync.RWMutex)
 	s.watermark = new(atomic.Bool)
 	s.metrics = &metricSampler{}

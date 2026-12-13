@@ -34,9 +34,10 @@ func (a *rangeActivity) phase() string {
 }
 
 type fileTransfer struct {
-	activity *rangeActivity
-	phase    filePhase
-	lanes    func(int) int
+	activity   *rangeActivity
+	phase      filePhase
+	lanes      func(int) int
+	sharedPool *dataPool
 }
 
 func (f *fileTransfer) setPhase(next filePhase) {

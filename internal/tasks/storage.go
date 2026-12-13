@@ -144,9 +144,11 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 	if err := tx.Commit(); err != nil || !accepted {
 		return err
 	}
+	copyCtx, stopCopy := s.monitorPublish(ctx, w)
+	defer stopCopy()
 	publishStarted := time.Now()
 	for i := range ready {
-		if err := ctx.Err(); err != nil {
+		if err := copyCtx.Err(); err != nil {
 			return err
 		}
 		f := &ready[i]
@@ -154,7 +156,14 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 			return s.recordDiagnostic(ctx, w, err)
 		}
 		localName, _ := filepath.Localize(f.name)
-		digest, err := copyPublishedFile(attemptRoot, target, localName, f.rel, f.size)
+		var digest string
+		var err error
+		if w.backend == "baidu" {
+			digest, err = usePreparedOutput(target, f.rel, f.size, attemptRoot, localName)
+		}
+		if err == nil && digest == "" {
+			digest, err = copyPublishedFileContext(copyCtx, attemptRoot, target, localName, f.rel, f.size)
+		}
 		if err != nil {
 			return s.recordDiagnostic(ctx, w, err)
 		}
@@ -196,6 +205,9 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 		return err
 	}
 	if w.backend == "baidu" {
+		for _, output := range ready {
+			_ = target.Remove(preparedReceipt(output.rel))
+		}
 		published := time.Now()
 		slog.Info("Baidu transfer stage", "task_id", w.id, "attempt_id", w.attempt, "stage", "published",
 			"published_at_ms", published.UnixMilli(), "publish_started_at_ms", publishStarted.UnixMilli(),
@@ -209,6 +221,10 @@ func publishFile(source, target *os.Root, rel string, expected int64) (string, e
 }
 
 func copyPublishedFile(source, target *os.Root, sourcePath, rel string, expected int64) (string, error) {
+	return copyPublishedFileContext(context.Background(), source, target, sourcePath, rel, expected)
+}
+
+func copyPublishedFileContext(ctx context.Context, source, target *os.Root, sourcePath, rel string, expected int64) (string, error) {
 	in, err := source.Open(sourcePath)
 	if err != nil {
 		return "", err
@@ -219,9 +235,12 @@ func copyPublishedFile(source, target *os.Root, sourcePath, rel string, expected
 	if err != nil {
 		return "", err
 	}
-	defer out.Close()
+	defer func() {
+		_ = out.Close()
+		_ = target.Remove(tmp)
+	}()
 	hash := sha256.New()
-	n, err := io.Copy(io.MultiWriter(out, hash), io.LimitReader(in, expected+1))
+	n, err := io.Copy(io.MultiWriter(out, hash), io.LimitReader(cancelledReader{ctx: ctx, Reader: in}, expected+1))
 	if err != nil {
 		return "", err
 	}
@@ -232,6 +251,9 @@ func copyPublishedFile(source, target *os.Root, sourcePath, rel string, expected
 		return "", err
 	}
 	if err := out.Close(); err != nil {
+		return "", err
+	}
+	if err := ctx.Err(); err != nil {
 		return "", err
 	}
 	if err := target.Rename(tmp, rel); err != nil {
@@ -487,6 +509,18 @@ func (s Service) cleanupStaleAttempts(ctx context.Context) error {
 	}
 	if err := s.checkAttemptStorage(volume); err != nil {
 		return err
+	}
+	if backend == "baidu" {
+		var attached bool
+		if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM files WHERE substr(relative_path,1,32)=?)`, attempt).Scan(&attached); err != nil {
+			return err
+		}
+		if !attached {
+			if err := s.cleanUnpublishedAttempt(attempt); err != nil {
+				_, _ = s.DB.ExecContext(ctx, `UPDATE staging_cleanup SET cleanup_after=? WHERE attempt_id=?`, time.Now().Add(time.Minute).Unix(), attempt)
+				return err
+			}
+		}
 	}
 	if err := s.cleanupProviderAttempt(ctx, backend, attempt, volume); err != nil {
 		_, _ = s.DB.ExecContext(ctx, `UPDATE staging_cleanup SET cleanup_after=? WHERE attempt_id=?`, time.Now().Add(time.Minute).Unix(), attempt)

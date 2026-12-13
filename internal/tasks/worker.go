@@ -424,6 +424,12 @@ func (s Service) process(ctx context.Context, w work) error {
 		}
 	}
 
+	if w.backend == "baidu" {
+		attempt.StageOutput = func(ctx context.Context, out downloaders.Output) error {
+			return s.stageVerifiedOutput(ctx, w, out)
+		}
+	}
+
 	attempt.ReserveBytes = func(ctx context.Context, size int64) error {
 		tx, err := s.DB.BeginTx(ctx, nil)
 		if err != nil {

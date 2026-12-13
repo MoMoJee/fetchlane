@@ -30,6 +30,9 @@ type Attempt struct {
 	BeforeSubmit func(context.Context) error
 	// ReserveBytes admits a known total before an adapter starts writing payload data.
 	ReserveBytes func(context.Context, int64) error
+	// StageOutput may make a durable, unpublished copy of a verified output.
+	// The adapter must finish this call before releasing the attempt to cleanup.
+	StageOutput func(context.Context, Output) error
 	// Folder is the attempt-owned relative folder under the adapter's storage root.
 	Folder string
 }

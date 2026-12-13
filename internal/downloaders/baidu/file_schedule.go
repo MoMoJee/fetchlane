@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"math"
+	"net/netip"
 	"os"
 	"path/filepath"
 	"slices"
@@ -14,7 +15,8 @@ import (
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
 )
 
-const maxParallelFiles = 3
+const maxParallelFiles = 8
+const maxLargeFiles = 3
 
 type preparedFile struct {
 	cliFile
@@ -33,6 +35,9 @@ type fileSchedule struct {
 	limit     int
 	remaining map[int]int
 	claimed   map[string]bool
+	smallPool *dataPool
+	linksMu   sync.Mutex
+	links     map[string]queuedLink
 }
 
 func (s *fileSchedule) lanes(index, pending int) int {
@@ -115,13 +120,49 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 	defer cancel()
 	order := fileStartOrder(files)
 	readyAt := time.Now()
-	schedule := &fileSchedule{limit: a.official.budget.limit, remaining: make(map[int]int), claimed: make(map[string]bool)}
+	schedule := &fileSchedule{limit: a.official.budget.limit, remaining: make(map[int]int), claimed: make(map[string]bool), links: make(map[string]queuedLink)}
+	schedule.smallPool = a.official.pool(attempt.Priority, min(maxParallelFiles, a.official.budget.limit), "", netip.Addr{})
+	defer schedule.smallPool.close()
 	results := make(chan fileResult, maxParallelFiles)
-	active := 0
+	active, large := 0, 0
 	refusal := m.SelfShareRefusal
-	startNext := func() {
-		index := order[0]
-		order = order[1:]
+	isLarge := func(index int) bool { return files[index].Size > 4*a.official.chunkSize }
+	watermark := 0
+	var prefetch <-chan struct{}
+	topUp := func() {
+		if refusal != nil || watermark >= len(order) || run.Err() != nil {
+			return
+		}
+		end := min(len(order), watermark+prefetchBatch)
+		prefetch = a.official.prefetchLinks(run, files, slices.Clone(order[watermark:end]), share, schedule)
+		watermark = end
+	}
+	// The first batch is prepared at one API admission. Refill below the
+	// watermark while the current group is receiving data.
+	topUp()
+	if prefetch != nil {
+		<-prefetch
+	}
+	startNext := func() bool {
+		position := slices.IndexFunc(order, func(i int) bool { return large < maxLargeFiles || !isLarge(i) })
+		if position < 0 {
+			return false
+		}
+		index := order[position]
+		order = slices.Delete(order, position, position+1)
+		if position < watermark {
+			watermark--
+		}
+		if isLarge(index) {
+			large++
+		}
+		if watermark <= maxLargeFiles {
+			select {
+			case <-prefetch:
+				topUp()
+			default:
+			}
+		}
 		entry := files[index]
 		verified := m.VerifiedFiles[entry.local]
 		ranges := int((max(entry.Size, 1)-1)/a.official.chunkSize + 1)
@@ -131,6 +172,7 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 		go func() {
 			result := fileResult{index: index}
 			if matchesCLIFile(run, folder, entry.local, entry.cliFile) && (refusal == nil || verified || isMD5(entry.MD5)) {
+				schedule.prefetched(entry, entryID(entry))
 				j.bytes.Add(entry.Size)
 			} else {
 				result.report, result.id, result.err = a.fetchOfficial(run, attempt, j, folder, entry, index, share, refusal, schedule)
@@ -149,15 +191,42 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 			schedule.finish(index)
 			results <- result
 		}()
+		return true
 	}
-	for len(order) > 0 && active < maxParallelFiles {
-		startNext()
+	fill := func() {
+		for run.Err() == nil && active < maxParallelFiles && startNext() {
+		}
+	}
+	fill()
+	var staged chan struct{}
+	var stageQueue chan int
+	if attempt.StageOutput != nil && refusal == nil {
+		stageQueue = make(chan int, 2)
+		staged = make(chan struct{})
+		go func() {
+			defer close(staged)
+			for index := range stageQueue {
+				entry := files[index]
+				output := downloaders.Output{RelativePath: attempt.Folder + "/" + filepath.ToSlash(entry.local), Size: entry.Size}
+				if err := attempt.StageOutput(run, output); err != nil {
+					// A slow or unavailable persistent volume can be retried by the
+					// finalizer. Verified SSD outputs remain the source of truth.
+					if run.Err() != nil {
+						break
+					}
+					logBaiduStage(attempt, "prepare_output_deferred", map[string]any{"file_index": index, "error": diagnosticForLog(err)})
+				}
+			}
+		}()
 	}
 	var firstErr error
 	var fallbacks []fileResult
 	for active > 0 {
 		result := <-results
 		active--
+		if isLarge(result.index) {
+			large--
+		}
 		if result.err == nil {
 			if !result.report.Verified.IsZero() {
 				key := files[result.index].local
@@ -179,9 +248,23 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 			firstErr = result.err
 			cancel()
 		}
-		if firstErr == nil && run.Err() == nil && len(order) > 0 {
-			startNext()
+		if firstErr == nil {
+			fill()
+			if stageQueue != nil && result.err == nil {
+				select {
+				case stageQueue <- result.index:
+				case <-run.Done():
+				}
+			}
 		}
+	}
+	if stageQueue != nil {
+		close(stageQueue)
+		<-staged
+	}
+	cancel()
+	if prefetch != nil {
+		<-prefetch
 	}
 	if firstErr != nil {
 		return firstErr

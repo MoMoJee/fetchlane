@@ -168,11 +168,32 @@ func (c *Client) fileMetadata(ctx context.Context, id, expectedPath string, ownS
 	if _, err := strconv.ParseUint(id, 10, 64); err != nil {
 		return file{}, httpapi.NewProblem(404, "baidu_file_not_found", "Baidu file not found in the authorized directory")
 	}
-	params := url.Values{"method": {"filemetas"}, "fsids": {"[" + id + "]"}, "dlink": {"0"}}
+	files, err := c.filesMetadata(ctx, []string{id}, link)
+	if err != nil {
+		return file{}, err
+	}
+	if len(files) != 1 {
+		return file{}, httpapi.NewProblem(404, "baidu_file_not_found", "Baidu did not return the requested file")
+	}
+	f := files[0]
+	if fileID(f) != id || (f.IsDir != nil && *f.IsDir != 0) || !c.inRoot(f.Path) || (expectedPath != "" && f.Path != expectedPath) || (!ownShare && c.inTransferInbox(f.Path)) {
+		return file{}, httpapi.NewProblem(403, "baidu_file_scope", "Baidu file is outside the authorized source scope")
+	}
+	return f, nil
+}
+
+func (c *Client) filesMetadata(ctx context.Context, ids []string, link bool) ([]file, error) {
+	for _, id := range ids {
+		n, err := strconv.ParseUint(id, 10, 64)
+		if err != nil || n == 0 || strconv.FormatUint(n, 10) != id {
+			return nil, rangeProblem("baidu_file_id", "Baidu returned an invalid file ID")
+		}
+	}
+	params := url.Values{"method": {"filemetas"}, "fsids": {"[" + strings.Join(ids, ",") + "]"}, "dlink": {"0"}}
 	if link {
 		params.Set("dlink", "1")
 		if err := c.links.wait(ctx); err != nil {
-			return file{}, err
+			return nil, err
 		}
 	}
 	var out struct {
@@ -182,20 +203,17 @@ func (c *Client) fileMetadata(ctx context.Context, id, expectedPath string, ownS
 		} `json:"list"`
 	}
 	if err := c.call(ctx, "/multimedia", params, &out); err != nil {
-		return file{}, err
+		return nil, err
 	}
-	if len(out.List) != 1 {
-		return file{}, httpapi.NewProblem(404, "baidu_file_not_found", "Baidu did not return the requested file")
+	files := make([]file, 0, len(out.List))
+	for _, entry := range out.List {
+		f := entry.file
+		if entry.Bytes != nil {
+			f.Size, f.hasSize = *entry.Bytes, true
+		}
+		files = append(files, f)
 	}
-	entry := out.List[0]
-	f := entry.file
-	if entry.Bytes != nil {
-		f.Size, f.hasSize = *entry.Bytes, true
-	}
-	if fileID(f) != id || (f.IsDir != nil && *f.IsDir != 0) || !c.inRoot(f.Path) || (expectedPath != "" && f.Path != expectedPath) || (!ownShare && c.inTransferInbox(f.Path)) {
-		return file{}, httpapi.NewProblem(403, "baidu_file_scope", "Baidu file is outside the authorized source scope")
-	}
-	return f, nil
+	return files, nil
 }
 
 func fileID(f file) string { return strings.Trim(string(f.ID), `"`) }

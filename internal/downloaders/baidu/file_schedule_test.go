@@ -47,18 +47,28 @@ func TestMultiFileOfficialFlowReportsBodyBeforeRangeCommit(t *testing.T) {
 	base := cliInbox + "/" + attemptID
 	bodies := map[string][]byte{"100": bytes.Repeat([]byte("a"), 8192), "200": bytes.Repeat([]byte("b"), 512)}
 	started, release := make(chan struct{}), make(chan struct{})
+	smallStaged := make(chan struct{})
+	var stageOnce sync.Once
 	var once sync.Once
+	var batchCalls atomic.Int32
 	var resume sync.Once
 	finishLarge := func() { resume.Do(func() { close(release) }) }
 	control := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		id := strings.Trim(r.URL.Query().Get("fsids"), "[]")
-		data := bodies[id]
-		if data == nil {
-			t.Error("unknown OAuth file ID")
-			w.WriteHeader(400)
-			return
+		ids := strings.Split(strings.Trim(r.URL.Query().Get("fsids"), "[]"), ",")
+		if len(ids) > 1 {
+			batchCalls.Add(1)
 		}
-		fmt.Fprintf(w, `{"errno":0,"list":[{"fs_id":%s,"path":%q,"size":%d,"isdir":0,"md5":"%x","dlink":"https://d.pcs.baidu.com/file/%s"}]}`, id, base+"/"+id, len(data), md5.Sum(data), id)
+		results := make([]string, 0, len(ids))
+		for _, id := range ids {
+			data := bodies[id]
+			if data == nil {
+				t.Error("unknown OAuth file ID")
+				w.WriteHeader(400)
+				return
+			}
+			results = append(results, fmt.Sprintf(`{"fs_id":%s,"path":%q,"size":%d,"isdir":0,"md5":"%x","dlink":"https://d.pcs.baidu.com/file/%s"}`, id, base+"/"+id, len(data), md5.Sum(data), id))
+		}
+		fmt.Fprintf(w, `{"errno":0,"list":[%s]}`, strings.Join(results, ","))
 	}))
 	defer control.Close()
 	srv := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -110,6 +120,12 @@ func TestMultiFileOfficialFlowReportsBodyBeforeRangeCommit(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
 	defer cancel()
 	attempt := downloaders.Attempt{ID: attemptID, Folder: attemptID, Source: downloaders.Source{Kind: "baidu_share", URL: "https://pan.baidu.com/s/test"}}
+	attempt.StageOutput = func(_ context.Context, output downloaders.Output) error {
+		if strings.HasSuffix(output.RelativePath, "/200") {
+			stageOnce.Do(func() { close(smallStaged) })
+		}
+		return nil
+	}
 	if _, err := a.Submit(ctx, attempt); err != nil {
 		t.Fatal(err)
 	}
@@ -127,6 +143,14 @@ func TestMultiFileOfficialFlowReportsBodyBeforeRangeCommit(t *testing.T) {
 			t.Fatal("small file was stuck behind the large file or bytes were not counted")
 		}
 		time.Sleep(5 * time.Millisecond)
+	}
+	select {
+	case <-smallStaged:
+	case <-ctx.Done():
+		t.Fatal("small file did not start the publishing pipeline while the large file was blocked")
+	}
+	if batchCalls.Load() != 1 {
+		t.Fatalf("first files did not share one batched lookup: %d", batchCalls.Load())
 	}
 	if got := j.bytes.Load(); got != 512 {
 		t.Fatalf("partial Range counted as verified: %d", got)
@@ -231,11 +255,11 @@ func TestCDNTimeoutRequeuesTailAfterWriterStops(t *testing.T) {
 	meter := &rangeActivity{}
 	activity := &fileTransfer{phase: fileIdle, activity: meter, lanes: func(_ int) int { return 2 }}
 	history, tried := make(map[string]cdnMeasurement), make(map[int]bool)
-	failed, err := p.runCDN(ctx, f, meta, nodes, 0, history, tried, activity)
+	failed, err := p.runCDNWithLanes(ctx, f, meta, nodes, 0, history, tried, activity, 2)
 	if err != nil || !stalled.Load() || failed == 0 || received == int64(len(data)) {
 		t.Fatalf("first wave failed=%d received=%d err=%v", failed, received, err)
 	}
-	failed, err = p.runCDN(ctx, f, meta, nodes, 0, history, tried, activity)
+	failed, err = p.runCDNWithLanes(ctx, f, meta, nodes, 0, history, tried, activity, 2)
 	if err != nil || failed != 0 || received != int64(len(data)) || len(f.state.Parts) != f.count() || meter.retry.Load() == 0 {
 		t.Fatalf("tail not recovered: failed=%d received=%d retried=%d err=%v", failed, received, meter.retry.Load(), err)
 	}

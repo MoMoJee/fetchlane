@@ -15,6 +15,9 @@ import (
 func (a *CLIAdapter) fetchOfficial(ctx context.Context, attempt downloaders.Attempt, j *cliJob, folder *os.Root, entry preparedFile, index int, ownShare bool, refusal *httpapi.Problem, schedule *fileSchedule) (transferReport, string, error) {
 	started := time.Now()
 	transfer := &fileTransfer{activity: &j.activity, phase: fileIdle, lanes: func(pending int) int { return schedule.lanes(index, pending) }}
+	if entry.Size <= 4*a.official.chunkSize {
+		transfer.sharedPool = schedule.smallPool
+	}
 	transfer.setPhase(fileLink)
 	defer transfer.setPhase(fileIdle)
 	id := entry.StringID
@@ -29,7 +32,11 @@ func (a *CLIAdapter) fetchOfficial(ctx context.Context, attempt downloaders.Atte
 			return transferReport{}, "", err
 		}
 	}
-	meta, err := c.fileMetadata(ctx, id, entry.Path, ownShare && refusal == nil, false)
+	meta, ok := schedule.prefetched(entry, id)
+	var err error
+	if !ok {
+		meta, err = c.fileMetadata(ctx, id, entry.Path, ownShare && refusal == nil, false)
+	}
 	if err != nil {
 		if ctx.Err() != nil {
 			return transferReport{}, "", ctx.Err()

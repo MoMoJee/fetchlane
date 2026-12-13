@@ -107,7 +107,11 @@ func (p *parallelEngine) officialLink(ctx context.Context, f file) (*url.URL, er
 	if !sameBaiduFile(f, meta) || (p.api.protectedOriginal(f.Path) && (!meta.hasSize || meta.IsDir == nil || !matchesOriginalName(path.Base(f.Path), meta.Name, meta.Filename))) {
 		return nil, rangeProblem("baidu_file_changed", "Baidu file identity changed during download")
 	}
-	link, err := url.Parse(meta.Link)
+	return parseOfficialLink(meta.Link)
+}
+
+func parseOfficialLink(raw string) (*url.URL, error) {
+	link, err := url.Parse(raw)
 	if err != nil || !baiduHTTPS(link) {
 		return nil, rangeProblem("baidu_download_link", "Baidu returned an invalid download link")
 	}

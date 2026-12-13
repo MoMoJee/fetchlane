@@ -236,13 +236,19 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 	if err := folder.MkdirAll(filepath.Dir(name), 0700); err != nil {
 		return report, err
 	}
-	normal := p.pool(priority, 1, "", netip.Addr{})
-	defer normal.close()
+	normal := activity.sharedPool
+	if normal == nil {
+		normal = p.pool(priority, 1, "", netip.Addr{})
+		defer normal.close()
+	}
 	var control struct {
 		refs    []rangeReference
 		signed  []*url.URL
 		entry   *url.URL
 		retries int64
+	}
+	if meta.Link != "" {
+		control.entry, _ = parseOfficialLink(meta.Link)
 	}
 	remember := func(link *url.URL) {
 		if link == nil {
@@ -261,6 +267,8 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 
 	var nodes []netip.Addr
 	var ranked []cdnNode
+	waveLanes, previousLanes := 2, 0
+	var previousRate float64
 	history := map[string]cdnMeasurement{}
 	tried := make(map[int]bool)
 	fetch := func(i int) (string, *url.URL, error) {
@@ -388,7 +396,19 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 				}
 				var err error
 				activity.setPhase(fileReceiving)
-				failed, err = p.runCDN(ctx, f, meta, ranked, priority, history, tried, activity)
+				pending := f.count() - len(f.state.Parts)
+				lanes := min(waveLanes, activity.lanes(pending), pending)
+				waveStarted := time.Now()
+				waveBefore := len(f.state.Parts)
+				failed, err = p.runCDNWithLanes(ctx, f, meta, ranked, priority, history, tried, activity, lanes)
+				completed := len(f.state.Parts) - waveBefore
+				rate := float64(completed) / max(0.001, time.Since(waveStarted).Seconds())
+				if failed > 0 && failed*4 > int64(completed) || previousLanes > 0 && lanes > previousLanes && rate < previousRate*0.85 {
+					waveLanes = max(2, lanes/2)
+				} else if completed > 0 && (previousRate == 0 || rate >= previousRate*1.10 || lanes == 2 && previousLanes == 2 && rate >= previousRate) {
+					waveLanes = max(lanes+1, lanes*2)
+				}
+				previousLanes, previousRate = lanes, rate
 				control.retries += failed
 				if err != nil {
 					return report, err
@@ -457,7 +477,7 @@ func containsNode(list []netip.Addr, ip netip.Addr) bool {
 	return false
 }
 
-func (p *parallelEngine) runCDN(ctx context.Context, f *rangeFile, meta file, nodes []cdnNode, priority int, history map[string]cdnMeasurement, tried map[int]bool, activity *fileTransfer) (int64, error) {
+func (p *parallelEngine) runCDNWithLanes(ctx context.Context, f *rangeFile, meta file, nodes []cdnNode, priority int, history map[string]cdnMeasurement, tried map[int]bool, activity *fileTransfer, budget int) (int64, error) {
 	var todo []int
 	for i := 0; i < f.count(); i++ {
 		if _, ok := f.state.Parts[i]; !ok {
@@ -471,7 +491,7 @@ func (p *parallelEngine) runCDN(ctx context.Context, f *rangeFile, meta file, no
 	refresh := time.Now().Add(60 * time.Second)
 	// Each group owns its transport and draws intervals from the same queue.
 	// Faster connections exhaust more work without changing the file layout.
-	lanes := min(activity.lanes(len(todo)), len(todo))
+	lanes := min(budget, len(todo))
 	if len(todo) > lanes*3 {
 		todo = todo[:lanes*3]
 	}
