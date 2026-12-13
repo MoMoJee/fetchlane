@@ -52,6 +52,8 @@ var nonPublic = []netip.Prefix{
 	netip.MustParsePrefix("3fff::/20"),
 }
 
+var ErrNonPublicSource = errors.New("source resolved outside the public network")
+
 var globalIPv6 = netip.MustParsePrefix("2000::/3")
 
 // PublicAddress classifies an IP without making a DNS or network request.
@@ -113,7 +115,7 @@ func DialPublic(ctx context.Context, network, address string) (net.Conn, error) 
 	}
 	for _, addr := range addresses {
 		if !PublicAddress(addr) {
-			return nil, errors.New("source resolved outside the public network")
+			return nil, ErrNonPublicSource
 		}
 	}
 	dialer := net.Dialer{}

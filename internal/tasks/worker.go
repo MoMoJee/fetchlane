@@ -18,7 +18,7 @@ type work struct {
 	id, owner, attempt, requested, backend, job, state string
 	source, options                                    []byte
 	reason, volume, mapping, torrentMagnet             string
-	excludedBackend                                    string
+	excludedBackend, routingMode, effectiveURL         string
 	sourceBytes                                        int64
 	ipHint                                             routeHint
 	probe                                              bool
@@ -56,7 +56,7 @@ func (s Service) Run(ctx context.Context) {
 			}
 		}
 	}()
-	launch := func(w work) {
+	launch := func(w work, queueChecked <-chan struct{}) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
@@ -67,13 +67,21 @@ func (s Service) Run(ctx context.Context) {
 				}
 				return
 			}
-			if err := s.processWithRace(ctx, w); err != nil && ctx.Err() == nil {
+			step := s.processWithRace
+			if w.routed() {
+				<-queueChecked
+				step = s.smartStep
+			}
+			if err := step(ctx, w); err != nil && ctx.Err() == nil {
 				slog.Warn("task processing pending", "task_id", w.id, "state", w.state)
 			}
 		}()
 	}
-	launchRace := func(id string) {
+	launchRace := func(id string, smart bool) {
 		key := "race:" + id
+		if smart {
+			key = id
+		}
 		if _, running := active.LoadOrStore(key, struct{}{}); running {
 			return
 		}
@@ -81,13 +89,15 @@ func (s Service) Run(ctx context.Context) {
 		go func() {
 			defer wg.Done()
 			defer active.Delete(key)
-			if err := s.raceStep(ctx, id); err != nil && ctx.Err() == nil {
+			if err := s.runRaceTick(ctx, id); err != nil && ctx.Err() == nil {
 				slog.Warn("race processing pending", "task_id", id)
 			}
 		}()
 	}
 	for {
-		s.dispatchTick(ctx, &active, launch)
+		queueChecked := make(chan struct{})
+		s.dispatchTick(ctx, &active, func(w work) { launch(w, queueChecked) })
+		close(queueChecked)
 		s.dispatchRaces(ctx, launchRace)
 		select {
 		case <-ctx.Done():
@@ -116,6 +126,17 @@ func (s Service) dispatchTick(ctx context.Context, active *sync.Map, launch func
 			continue
 		}
 		if w.state == "queued" {
+			if w.routed() {
+				var retained bool
+				if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_races WHERE task_id=? AND reserved_bytes>0)`, w.id).Scan(&retained); err != nil {
+					active.Delete(w.id)
+					continue
+				}
+				if retained {
+					launch(w)
+					continue
+				}
+			}
 			ok, err := s.reserve(ctx, &w)
 			if w.probe {
 				launch(w)
@@ -136,7 +157,7 @@ func (s Service) dispatchTick(ctx context.Context, active *sync.Map, launch func
 }
 
 func (s Service) pending(ctx context.Context) ([]work, error) {
-	rows, err := s.DB.QueryContext(ctx, `SELECT id,owner_id,attempt_id,requested_backend,backend,job_id,state,source_json,options_json,cancel_ack,submit_started,reason,source_bytes,staging_volume,staging_map,torrent_magnet,surge_ip_hint,COALESCE((SELECT previous_backend FROM task_failovers WHERE task_id=tasks.id AND replacement_attempt_id=tasks.attempt_id),'') FROM tasks WHERE state IN ('queued','dispatching','running','reconciling','finalizing','cancel_requested') ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END,MIN(100,COALESCE((SELECT priority FROM user_policies WHERE user_id=tasks.owner_id),0)+MAX(0,(?-updated_at)/600)*10) DESC,created_at,id LIMIT 1024`, time.Now().Unix())
+	rows, err := s.DB.QueryContext(ctx, `SELECT id,owner_id,attempt_id,requested_backend,backend,job_id,state,source_json,options_json,cancel_ack,submit_started,reason,source_bytes,staging_volume,staging_map,torrent_magnet,surge_ip_hint,COALESCE((SELECT previous_backend FROM task_failovers WHERE task_id=tasks.id AND replacement_attempt_id=tasks.attempt_id),'') ,routing_mode,effective_url FROM tasks WHERE state IN ('queued','dispatching','running','reconciling','finalizing','cancel_requested') ORDER BY CASE state WHEN 'queued' THEN 1 ELSE 0 END,MIN(100,COALESCE((SELECT priority FROM user_policies WHERE user_id=tasks.owner_id),0)+MAX(0,(?-updated_at)/600)*10) DESC,created_at,id LIMIT 1024`, time.Now().Unix())
 	if err != nil {
 		return nil, err
 	}
@@ -144,7 +165,7 @@ func (s Service) pending(ctx context.Context) ([]work, error) {
 	var result []work
 	for rows.Next() {
 		var w work
-		if err := rows.Scan(&w.id, &w.owner, &w.attempt, &w.requested, &w.backend, &w.job, &w.state, &w.source, &w.options, &w.ack, &w.submitStarted, &w.reason, &w.sourceBytes, &w.volume, &w.mapping, &w.torrentMagnet, &w.ipHint, &w.excludedBackend); err != nil {
+		if err := rows.Scan(&w.id, &w.owner, &w.attempt, &w.requested, &w.backend, &w.job, &w.state, &w.source, &w.options, &w.ack, &w.submitStarted, &w.reason, &w.sourceBytes, &w.volume, &w.mapping, &w.torrentMagnet, &w.ipHint, &w.excludedBackend, &w.routingMode, &w.effectiveURL); err != nil {
 			return nil, err
 		}
 		result = append(result, w)
@@ -202,6 +223,13 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	if user >= maxUser {
 		return waiting("user_concurrency")
 	}
+	if s.SmartHTTP && w.requested == "" && smartHTTP(source) && w.routingMode == "" {
+		w.probe = true
+		return false, nil
+	}
+	if w.effectiveURL != "" {
+		source.URL = w.effectiveURL
+	}
 	if w.sourceBytes < 0 && (isTorrent(source) || (s.SourceSize != nil && s.RAIDBytes > 0 && source.Kind == "url") || (w.requested == "" && source.Kind == "url" && s.SurgeRouting.usesNetworks())) {
 		w.probe = true
 		return false, nil
@@ -241,7 +269,14 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	}
 	eligible, mapped, available := 0, 0, 0
 	privateTorrentCandidate := false
+	tried, err := routeTried(ctx, tx, w.id)
+	if err != nil {
+		return false, err
+	}
 	for _, engine := range s.Engines {
+		if w.routed() && tried[engine.ID] {
+			continue
+		}
 		if engine.ID == w.excludedBackend || !allowedEngine(permitted, engine.ID) || !engine.supports(source, w.requested) {
 			continue
 		}
@@ -259,6 +294,15 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 		mapped++
 		if !engine.readyFor(source) {
 			continue
+		}
+		if w.routed() {
+			cooldown, err := routeSubmitCooldown(ctx, tx, w.id, engine.ID, time.Now())
+			if err != nil {
+				return false, err
+			}
+			if cooldown {
+				continue
+			}
 		}
 		available++
 		count, limit, err := backendSlots(ctx, tx, engine)
@@ -287,6 +331,13 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 	}
 	if len(choices) == 0 {
 		if eligible == 0 {
+			if w.routed() && len(tried) > 0 {
+				_, err := tx.ExecContext(ctx, `UPDATE tasks SET state='failed',reason='routes_exhausted',error_json=(SELECT error_json FROM task_races WHERE task_id=tasks.id AND error_json IS NOT NULL ORDER BY started_at DESC LIMIT 1),finished_at=?,revision=revision+1,updated_at=? WHERE id=? AND state='queued'`, time.Now().Unix(), time.Now().Unix(), w.id)
+				if err != nil {
+					return false, err
+				}
+				return false, tx.Commit()
+			}
 			if w.excludedBackend != "" {
 				_, err := tx.ExecContext(ctx, `UPDATE tasks SET state='failed',reason='failover_no_eligible_downloader',error_json=(SELECT error_json FROM task_failovers WHERE task_id=tasks.id),updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=? AND state='queued'`, time.Now().Unix(), w.id, w.attempt)
 				if err != nil {
@@ -444,6 +495,9 @@ func (s Service) process(ctx context.Context, w work) error {
 	if err := json.Unmarshal(w.options, &options); err != nil {
 		return err
 	}
+	if w.effectiveURL != "" {
+		source.URL = w.effectiveURL
+	}
 	if w.backend == "xunlei" && isTorrent(source) {
 		if w.torrentMagnet == "" {
 			return s.recordDiagnostic(ctx, w, httpapi.NewProblem(422, "xunlei_torrent_conversion", "Recorded public magnet is unavailable"))
@@ -451,9 +505,9 @@ func (s Service) process(ctx context.Context, w work) error {
 		source = downloaders.Source{Kind: "url", URL: w.torrentMagnet}
 	}
 	attempt := downloaders.Attempt{ID: w.attempt, TaskID: w.id, Folder: w.attempt, Source: source, Options: options}
-	if w.backend == "xunlei" || w.backend == "aria2" || w.backend == "surge" {
+	if w.routed() || w.backend == "xunlei" || w.backend == "aria2" || w.backend == "surge" {
 		attempt.BeforeSubmit = func(ctx context.Context) error {
-			result, err := s.DB.ExecContext(ctx, `UPDATE tasks SET submit_started=1 WHERE id=? AND attempt_id=? AND state='dispatching' AND submit_started=0`, w.id, w.attempt)
+			result, err := s.DB.ExecContext(ctx, `UPDATE tasks SET submit_started=1,started_at=CASE WHEN routing_mode<>'' THEN unixepoch() ELSE started_at END WHERE id=? AND attempt_id=? AND state='dispatching' AND submit_started=0`, w.id, w.attempt)
 			if err != nil {
 				return err
 			}
@@ -523,7 +577,7 @@ func (s Service) process(ctx context.Context, w work) error {
 		}
 		return s.observe(ctx, w, o, nil)
 	}
-	if w.job == "" && w.state == "cancel_requested" && w.backend == "surge" {
+	if w.job == "" && w.state == "cancel_requested" && (w.backend == "surge" || w.routed()) {
 		// An absent record can precede a late submit. Reconcile until we have a
 		// native ID to stop, or keep the operation fenced until the drain expires.
 		o, err := adapter.Reconcile(ctx, attempt)
@@ -548,7 +602,7 @@ func (s Service) process(ctx context.Context, w work) error {
 		if err == nil {
 			var racing bool
 			err = s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_races WHERE task_id=?)`, w.id).Scan(&racing)
-			if err == nil && racing {
+			if err == nil && (racing || w.routingMode == routePublic) {
 				err = s.checkRaceOutput(ctx, w, outputs, w.sourceBytes, false)
 			}
 			if err == nil {
@@ -561,15 +615,15 @@ func (s Service) process(ctx context.Context, w work) error {
 				return beginErr
 			}
 			defer tx.Rollback()
-			handled, raceErr := markRacePrimaryFailure(ctx, tx, w, w.job, encodeDiagnostic(err, w.id))
+			handled, raceErr := markRacePrimaryFailure(ctx, tx, w, w.job, attemptDiagnostic(err, w))
 			if raceErr != nil {
 				return raceErr
 			}
 			if handled {
 				return tx.Commit()
 			}
-			if w.backend == "surge" {
-				if _, err := tx.ExecContext(ctx, `UPDATE tasks SET state='cancel_requested',reason='invalid_output',error_json=?,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND state='finalizing'`, encodeDiagnostic(err, w.id), time.Now().Unix(), w.id, w.attempt); err != nil {
+			if w.backend == "surge" || w.routed() {
+				if _, err := tx.ExecContext(ctx, `UPDATE tasks SET state='cancel_requested',reason='invalid_output',error_json=?,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=? AND state='finalizing'`, attemptDiagnostic(err, w), time.Now().Unix(), w.id, w.attempt); err != nil {
 					return err
 				}
 				return tx.Commit()
@@ -598,13 +652,17 @@ func (s Service) process(ctx context.Context, w work) error {
 			}
 		}
 		complete := err == nil && status.Phase == "complete"
+		if complete && w.reason == routeRotate {
+			_, err := s.DB.ExecContext(ctx, `UPDATE tasks SET state='finalizing',reason='',revision=revision+1 WHERE id=? AND attempt_id=? AND state='cancel_requested' AND reason=?`, w.id, w.attempt, routeRotate)
+			return err
+		}
 		if complete && (w.reason == "failover_stopping" || w.reason == surgeStopReason) {
 			return s.keepCompletedAttempt(ctx, w)
 		}
 		if confirmedMissing || (err == nil && status.Phase == "cancelled") || complete || status.Phase == "failed" {
 			var diagnostic []byte
 			if status.Phase == "failed" {
-				diagnostic = encodeDiagnostic(err, w.id)
+				diagnostic = attemptDiagnostic(err, w)
 			}
 			return s.finishStoppedAttempt(ctx, w, diagnostic)
 		}
@@ -652,7 +710,7 @@ func (s Service) observe(ctx context.Context, w work, o downloaders.Observation,
 	case "unknown":
 		next = "reconciling"
 	}
-	diagnostic := encodeDiagnostic(nativeErr, w.id)
+	diagnostic := attemptDiagnostic(nativeErr, w)
 	observed := max(o.Total, o.Bytes)
 	tx, err := s.DB.BeginTx(ctx, nil)
 	if err != nil {
@@ -675,7 +733,7 @@ func (s Service) observe(ctx context.Context, w work, o downloaders.Observation,
 	if o.Bytes > 0 || (o.Total > 0 && w.backend != "xunlei") {
 		received = o.Bytes
 	}
-	if w.backend == "xunlei" && o.Total > 0 {
+	if w.backend == "xunlei" && o.Bytes == 0 && o.Total > 0 {
 		received = int64(float64(o.Total) * o.Progress / 100)
 	}
 	now := time.Now()
@@ -703,6 +761,13 @@ func (s Service) observe(ctx context.Context, w work, o downloaders.Observation,
 				return tx.Commit()
 			}
 		}
+	}
+	if (next == "failed" || next == "cancelled") && w.routed() && w.routingMode != routeSingle {
+		_, err := tx.ExecContext(ctx, `UPDATE tasks SET state='reconciling',reason='race_primary_failed',job_id=?,error_json=?,revision=revision+1 WHERE id=? AND attempt_id=? AND state IN ('dispatching','running','reconciling')`, o.JobID, diagnostic, w.id, w.attempt)
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
 	}
 	if next == "failed" {
 		if handled, err := markRacePrimaryFailure(ctx, tx, w, o.JobID, diagnostic); handled || err != nil {
@@ -754,12 +819,19 @@ func (s Service) recordSubmitError(ctx context.Context, w work, err error) error
 		return updateErr
 	}
 	defer tx.Rollback()
+	if notSent != nil && w.routed() && w.routingMode != routeSingle {
+		_, err := tx.ExecContext(ctx, `UPDATE tasks SET state='reconciling',reason='race_primary_failed',submit_started=0,error_json=?,revision=revision+1 WHERE id=? AND attempt_id=? AND state='dispatching'`, attemptDiagnostic(err, w), w.id, w.attempt)
+		if err != nil {
+			return err
+		}
+		return tx.Commit()
+	}
 	if notSent != nil {
 		var issue *httpapi.Problem
 		if w.backend == "surge" && s.surgeControl() != nil && errors.As(err, &issue) && issue.Code == "surge_unavailable" {
 			// The proxy can lose readiness between reservation and the native fence.
 			// Keep this logical task waiting for a functioning route.
-			if handled, markErr := markRacePrimaryFailure(ctx, tx, w, "", encodeDiagnostic(err, w.id)); handled || markErr != nil {
+			if handled, markErr := markRacePrimaryFailure(ctx, tx, w, "", attemptDiagnostic(err, w)); handled || markErr != nil {
 				if markErr != nil {
 					return markErr
 				}
@@ -770,13 +842,13 @@ func (s Service) recordSubmitError(ctx context.Context, w work, err error) error
 			}
 			return tx.Commit()
 		}
-		if handled, err := markRacePrimaryFailure(ctx, tx, w, "", encodeDiagnostic(err, w.id)); handled || err != nil {
+		if handled, err := markRacePrimaryFailure(ctx, tx, w, "", attemptDiagnostic(err, w)); handled || err != nil {
 			if err != nil {
 				return err
 			}
 			return tx.Commit()
 		}
-		entered, fallbackErr := s.startFailover(ctx, tx, w, "", "native_failure", encodeDiagnostic(err, w.id), true)
+		entered, fallbackErr := s.startFailover(ctx, tx, w, "", "native_failure", attemptDiagnostic(err, w), true)
 		if fallbackErr != nil {
 			return fallbackErr
 		}
@@ -784,7 +856,7 @@ func (s Service) recordSubmitError(ctx context.Context, w work, err error) error
 			return tx.Commit()
 		}
 	}
-	_, updateErr = tx.ExecContext(ctx, `UPDATE tasks SET state=CASE WHEN state='cancel_requested' THEN CASE WHEN ?='failed' THEN 'cancelled' ELSE state END ELSE ? END,reserved_bytes=CASE WHEN ?='failed' THEN 0 ELSE reserved_bytes END,error_json=?,updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=?`, next, next, next, encodeDiagnostic(err, w.id), time.Now().Unix(), w.id, w.attempt)
+	_, updateErr = tx.ExecContext(ctx, `UPDATE tasks SET state=CASE WHEN state='cancel_requested' THEN CASE WHEN ?='failed' THEN 'cancelled' ELSE state END ELSE ? END,reserved_bytes=CASE WHEN ?='failed' THEN 0 ELSE reserved_bytes END,error_json=?,updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=?`, next, next, next, attemptDiagnostic(err, w), time.Now().Unix(), w.id, w.attempt)
 	if updateErr != nil {
 		return updateErr
 	}
@@ -797,7 +869,7 @@ func (s Service) recordSubmitError(ctx context.Context, w work, err error) error
 }
 
 func (s Service) recordDiagnostic(ctx context.Context, w work, err error) error {
-	_, updateErr := s.DB.ExecContext(ctx, `UPDATE tasks SET error_json=?,updated_at=? WHERE id=? AND attempt_id=?`, encodeDiagnostic(err, w.id), time.Now().Unix(), w.id, w.attempt)
+	_, updateErr := s.DB.ExecContext(ctx, `UPDATE tasks SET error_json=?,updated_at=? WHERE id=? AND attempt_id=?`, attemptDiagnostic(err, w), time.Now().Unix(), w.id, w.attempt)
 	return updateErr
 }
 
@@ -826,4 +898,18 @@ func canMeasureStall(state string) bool {
 	default:
 		return true
 	}
+}
+
+func attemptDiagnostic(err error, w work) []byte {
+	if err == nil || !w.routed() || w.routingMode == routePublic {
+		return encodeDiagnostic(err, w.id)
+	}
+	var problem *httpapi.Problem
+	if !errors.As(err, &problem) {
+		return encodeDiagnostic(err, w.id)
+	}
+	safe := *problem
+	safe.RawMessage = "Downloader did not complete the HTTP transfer"
+	safe.UpstreamRequestID, safe.HitCode = nil, nil
+	return encodeDiagnostic(&safe, w.id)
 }

@@ -13,6 +13,7 @@
 | [百度公用账号自分享](plan/2026-12-13-07-baidu-self-share.md) | 自分享原件核验、目录限制及官方分片 | 下一阶段 |
 | [下载器后台账号](downloader-accounts.md) | 管理员页面、管理 API 和适配器接入 | 已完成本地验证 |
 | [Surge 接入与智能下载提速](plan/2026-12-13-05-surge-viewturbo.md) | HTTP/HTTPS 适配、代理就绪、并行竞速与成品交付 | [已正式发布](plan/2026-12-13-05-surge-viewturbo.md#正式发布) |
+| [智能 HTTP 多引擎竞速](operations/smart-http-racing.md) | 路线显示、候选迁移与隔离验收 | 本地候选 |
 | [Surge 联调验收](plan/surge-integration-acceptance.md) | 隔离候选启动、现场用例与报告 | 已用于现场验收 |
 | [下载器健康采集契约](operations/downloader-health.md) | Surge、百度与迅雷的受限健康快照和验收条件 | 只读跨库联调通过 |
 | [迅雷适配器最小契约](xunlei-adapter-contract.md) | 平台接口、降级条件与现场验证 | 原版协议与现场结果已登记 |

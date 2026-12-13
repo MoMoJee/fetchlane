@@ -36,3 +36,8 @@ git config --local --get fetchlane.opsWorktree
 
 - 代理镜像由独立 ViewTurbo 项目交付。两个镜像均使用验收过的摘要，部署方管理会话卷和三类受限入口，分别用于 Surge 控制、HTTP 代理数据和 ViewTurbo 管理。服务间凭据在运行时注入。
 - 在实际部署点验证 Surge 的源站探测、跳转、分片和重试遵守代理边界。就绪判定使用端到端 HTTPS 探测，串联代理掉线、直连路径不可用和探测恢复的验收。ViewTurbo 的 HTTP 接口、镜像摘要及维护流程按私有运维登记交接。
+
+
+## 智能 HTTP 多引擎竞速
+
+使用 [智能 HTTP 候选验收](smart-http-racing.md) 核对新增迁移、现有槽位预算、专用 API 权限、实际三路进度、停止与回收。

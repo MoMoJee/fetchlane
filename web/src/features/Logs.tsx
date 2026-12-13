@@ -1,3 +1,4 @@
+import { displayTaskRoute } from './TaskRoutes';
 import { useState, type ReactNode } from 'react';
 import { Link } from 'react-router';
 import type { components } from '../api/generated';
@@ -21,6 +22,7 @@ type Task = Pick<
   | 'native_state'
   | 'queue_reason'
   | 'primary_file_id'
+  | 'routing'
 > & {
   owner_id?: string;
   owner_name?: string;
@@ -99,12 +101,13 @@ export function TaskLog({
   return (
     <LogTable label={live ? '活动任务' : admin ? '管理任务日志' : '下载记录'} columns={columns}>
       {items.map((task) => {
+        const display = displayTaskRoute(task);
         const route = `${admin ? '/admin' : ''}/tasks/${task.id}${search}`;
         const rate =
-          task.status === 'running'
-            ? task.speed_source === 'baidu_range_stream' && task.speed_bps != null
-              ? `${formatRate(task.speed_bps)} 接收`
-              : formatRate(task.speed_bps)
+          (task.status === 'running' || task.routing?.leader_attempt_id)
+            ? display.speed_source === 'baidu_range_stream' && display.speed_bps != null
+              ? `${formatRate(display.speed_bps)} 接收`
+              : formatRate(display.speed_bps)
             : task.average_bps != null && task.status === 'ready'
               ? `${formatRate(task.average_bps)} 平均`
               : '—';
@@ -128,18 +131,21 @@ export function TaskLog({
               <Link to={route}>{task.title || task.id.slice(0, 8)}</Link>
             </td>
             <td role="cell" data-label="下载器">
-              {task.downloader_id ? (engineNames[task.downloader_id] ?? task.downloader_id) : '待分配'}
+              {display.downloader_id ? (engineNames[display.downloader_id] ?? display.downloader_id) : '待分配'}
+              {task.routing && task.routing.active_count > 1 && (
+                <small>{task.routing.active_count} 路竞速{task.routing.leader_attempt_id && ' · 当前领先'}</small>
+              )}
             </td>
             <td role="cell" data-label="状态">
               <span className={`task-state state-${task.status}`}>{taskState(task)}</span>
             </td>
             <td role="cell" data-label="进度" className="log-number">
-              {task.status === 'running' && !task.total_bytes && !task.progress
+              {task.status === 'running' && !display.total_bytes && !display.progress
                 ? '大小未知'
-                : `${Number(task.progress.toFixed(1))}%`}
-              {task.total_bytes != null && (
+                : `${Number(display.progress.toFixed(1))}%`}
+              {display.total_bytes != null && (
                 <small>
-                  {formatBytes(task.received_bytes)} / {formatBytes(task.total_bytes)}
+                  {formatBytes(display.received_bytes)} / {formatBytes(display.total_bytes)}
                 </small>
               )}
             </td>

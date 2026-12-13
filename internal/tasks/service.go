@@ -44,6 +44,8 @@ type Service struct {
 	Identity                                         identity.Service
 	Engines                                          []Engine
 	SurgeRouting                                     *SurgeRouting
+	SmartHTTP                                        bool
+	httpRouteProbe                                   func(context.Context, downloaders.Source) httpRoute
 	DownloaderHealth                                 *DownloaderHealth
 	MaxRunning, UserMaxRunning                       int
 	SSD, RAID, Persistent                            string
@@ -88,6 +90,7 @@ func New(s Service) Service {
 }
 
 type Task struct {
+	Routing     *routingView    `json:"routing,omitempty"`
 	PrimaryFile string          `json:"primary_file_id,omitempty"`
 	NativeState string          `json:"native_state,omitempty"`
 	Title       string          `json:"title"`
@@ -280,23 +283,30 @@ func (s Service) create(ctx context.Context, owner, key string, input createInpu
 	return s.get(ctx, owner, taskID)
 }
 
-const taskFields = `id,state,backend,progress,created_at,revision,error_json,reason,source_json,received_bytes,byte_total,speed_bps,speed_source,sample_at,result_bytes,started_at,finished_at,native_state,CASE WHEN state='ready' THEN (SELECT CASE WHEN count(*)=1 THEN min(f.id) END FROM files f WHERE f.task_id=tasks.id AND f.owner_id=tasks.owner_id AND f.archive_id IS NULL) END,(SELECT json_object('previous_backend',previous_backend,'previous_selection_reason',previous_selection_reason,'cause',cause,'status',state,'error',json(CAST(error_json AS TEXT))) FROM task_failovers WHERE task_id=tasks.id)`
+const taskFields = `id,state,backend,progress,created_at,revision,error_json,reason,source_json,received_bytes,byte_total,speed_bps,speed_source,sample_at,result_bytes,started_at,finished_at,native_state,CASE WHEN state='ready' THEN (SELECT CASE WHEN count(*)=1 THEN min(f.id) END FROM files f WHERE f.task_id=tasks.id AND f.owner_id=tasks.owner_id AND f.archive_id IS NULL) END,(SELECT json_object('previous_backend',previous_backend,'previous_selection_reason',previous_selection_reason,'cause',cause,'status',state,'error',json(CAST(error_json AS TEXT))) FROM task_failovers WHERE task_id=tasks.id),` + routeFields + `,effective_url,source_filename,routing_mode`
 
 type scanner interface{ Scan(...any) error }
 
 func scanTask(row scanner, extra ...any) (Task, error) {
 	var t Task
 	var timestamp int64
-	var errorJSON, sourceJSON, failoverJSON []byte
+	var errorJSON, sourceJSON, failoverJSON, routingJSON []byte
+	var effectiveURL, sourceName, routingMode string
 	var received, total, speed, sampled, started, finished sql.NullInt64
 	var result int64
 	var file sql.NullString
-	columns := []any{&t.ID, &t.State, &t.Backend, &t.Progress, &timestamp, &t.Revision, &errorJSON, &t.Reason, &sourceJSON, &received, &total, &speed, &t.SpeedSource, &sampled, &result, &started, &finished, &t.NativeState, &file, &failoverJSON}
+	columns := []any{&t.ID, &t.State, &t.Backend, &t.Progress, &timestamp, &t.Revision, &errorJSON, &t.Reason, &sourceJSON, &received, &total, &speed, &t.SpeedSource, &sampled, &result, &started, &finished, &t.NativeState, &file, &failoverJSON, &routingJSON, &effectiveURL, &sourceName, &routingMode}
 	err := row.Scan(append(columns, extra...)...)
 	if err != nil {
 		return t, err
 	}
 	t.Title = taskTitle(sourceJSON)
+	if routingMode == "" {
+		t.Title = safePendingTitle(sourceJSON, t.Title)
+	}
+	if routingMode != "" {
+		t.Title = smartSourceTitle(sourceJSON, effectiveURL, sourceName)
+	}
 	t.PrimaryFile = file.String
 	if received.Valid {
 		t.Received = strconv.FormatInt(received.Int64, 10)
@@ -323,7 +333,7 @@ func scanTask(row scanner, extra ...any) (Task, error) {
 	}
 	t.Time = time.Unix(timestamp, 0).UTC().Format(time.RFC3339)
 	t.Error, t.Failover = errorJSON, failoverJSON
-	return t, err
+	return t, t.readRoutes(routingJSON, time.Now())
 }
 
 func missing() error { return httpapi.NewProblem(404, "task_not_found", "Task not found") }
@@ -387,7 +397,7 @@ func (s Service) cancel(ctx context.Context, owner, id string) (Task, error) {
 	if _, err := tx.ExecContext(ctx, `UPDATE task_failovers SET state='aborted' WHERE task_id=? AND state='stopping' AND EXISTS(SELECT 1 FROM tasks WHERE id=? AND owner_id=? AND reason='failover_stopping')`, id, id, owner); err != nil {
 		return Task{}, err
 	}
-	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'cancel_requested' END,reason=CASE WHEN reason IN ('failover_stopping','surge_fault_stopping','race_primary_failed','race_resume_dispatch') THEN '' ELSE reason END,revision=revision+1,updated_at=? WHERE id=? AND owner_id=? AND (state IN ('queued','dispatching','running','reconciling','finalizing') OR (state='cancel_requested' AND reason IN ('failover_stopping','surge_fault_stopping')))`, time.Now().Unix(), id, owner); err != nil {
+	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET state=CASE state WHEN 'queued' THEN 'cancelled' ELSE 'cancel_requested' END,reason=CASE WHEN reason IN ('failover_stopping','surge_fault_stopping','race_primary_failed','race_resume_dispatch','smart_route_rotate','smart_route_user_stop') THEN '' ELSE reason END,revision=revision+1,updated_at=? WHERE id=? AND owner_id=? AND (state IN ('queued','dispatching','running','reconciling','finalizing') OR (state='cancel_requested' AND reason IN ('failover_stopping','surge_fault_stopping','smart_route_rotate','smart_route_user_stop')))`, time.Now().Unix(), id, owner); err != nil {
 		return Task{}, err
 	}
 	if err := tx.Commit(); err != nil {
@@ -412,20 +422,30 @@ func (s Service) retry(ctx context.Context, owner, id, key string) (Task, error)
 	}
 	if errors.Is(err, sql.ErrNoRows) {
 		var state string
-		err = tx.QueryRowContext(ctx, `SELECT state FROM tasks WHERE owner_id=? AND id=?`, owner, id).Scan(&state)
+		var cleanup bool
+		err = tx.QueryRowContext(ctx, `SELECT state, EXISTS(SELECT 1 FROM task_races WHERE task_id=tasks.id AND reserved_bytes>0) FROM tasks WHERE owner_id=? AND id=?`, owner, id).Scan(&state, &cleanup)
 		if errors.Is(err, sql.ErrNoRows) {
 			return Task{}, missing()
 		}
 		if err != nil {
 			return Task{}, err
 		}
+		if cleanup {
+			return Task{}, httpapi.NewProblem(409, "routes_reconciling", "Wait for the previous routes to stop before retrying")
+		}
 		if state != "failed" && state != "cancelled" {
 			return Task{}, httpapi.NewProblem(409, "retry_state", "Only stopped tasks can be retried")
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM task_route_stops WHERE task_id=?`, id); err != nil {
+			return Task{}, err
+		}
+		if _, err = tx.ExecContext(ctx, `DELETE FROM task_route_decisions WHERE task_id=?`, id); err != nil {
+			return Task{}, err
 		}
 		if _, err = tx.ExecContext(ctx, `DELETE FROM task_races WHERE task_id=? AND reserved_bytes=0`, id); err != nil {
 			return Task{}, err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,retries=retries+1,selection_reason='',progress_at=NULL,first_byte_at=NULL,progress_high=0,received_high=0,received_bytes=NULL,byte_total=NULL,speed_bps=NULL,speed_source='',sample_at=NULL,native_state='',source_bytes=-1,torrent_magnet='',surge_ip_hint=0,staging_volume='ssd',staging_map='',state='queued',backend='',job_id='',progress=0,error_json=NULL,cancel_ack=0,submit_started=0,reserved_bytes=0,reason='',started_at=NULL,finished_at=NULL,result_bytes=0,revision=revision+1,updated_at=? WHERE id=? AND owner_id=?`, httpapi.RequestID(), time.Now().Unix(), id, owner); err != nil {
+		if _, err = tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,retries=retries+1,routing_mode='',effective_url='',source_etag='',source_modified='',source_media_type='',source_filename='',selection_reason='',progress_at=NULL,first_byte_at=NULL,progress_high=0,received_high=0,received_bytes=NULL,byte_total=NULL,speed_bps=NULL,speed_source='',sample_at=NULL,native_state='',source_bytes=-1,torrent_magnet='',surge_ip_hint=0,staging_volume='ssd',staging_map='',state='queued',backend='',job_id='',progress=0,error_json=NULL,cancel_ack=0,submit_started=0,reserved_bytes=0,reason='',started_at=NULL,finished_at=NULL,result_bytes=0,revision=revision+1,updated_at=? WHERE id=? AND owner_id=?`, httpapi.RequestID(), time.Now().Unix(), id, owner); err != nil {
 			return Task{}, err
 		}
 		if _, err = tx.ExecContext(ctx, `INSERT INTO task_idempotency VALUES(?,'retry',?,?,?)`, owner, key, id, id); err != nil {
@@ -480,6 +500,7 @@ func (s Service) Register(mux *http.ServeMux) {
 		httpapi.WriteJSON(w, 200, map[string]any{"items": result, "next_cursor": next})
 		return nil
 	}))
+	mux.HandleFunc("POST /api/v1/tasks/{id}/routes/{attempt}/cancel", s.authorized(s.stopRouteHTTP))
 	for _, op := range []string{"get", "cancel", "retry"} {
 		pattern := "GET /api/v1/tasks/{id}"
 		if op != "get" {

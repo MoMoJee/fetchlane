@@ -225,10 +225,10 @@ func (s Service) routingEvidence(ctx context.Context, tx *sql.Tx, source downloa
 	data.failures = min(2, data.failures+alternateFailures)
 	// A completion for the identical replayable URL is stronger cache evidence
 	// than a host average. Signed and otherwise unclassified URLs do not qualify.
-	if s.SurgeRouting.replayable(source) {
+	if smartHTTP(source) {
 		const query = `SELECT 1.0*result_bytes/max(1,updated_at-started_at) FROM tasks
 			WHERE backend=? AND surge_node_id=? AND source_host=? AND state='ready' AND result_bytes>0 AND started_at IS NOT NULL
-			AND updated_at>=? AND json_extract(CAST(source_json AS TEXT),'$.url')=?
+			AND updated_at>=? AND COALESCE(NULLIF(effective_url,''),json_extract(CAST(source_json AS TEXT),'$.url'))=?
 			AND (?<=0 OR result_bytes=?) ORDER BY updated_at DESC LIMIT 1`
 		err = tx.QueryRowContext(ctx, query, backend, node, cohort.host, now.Add(-48*time.Hour).Unix(), source.URL, cohort.bytes, cohort.bytes).Scan(&data.rate)
 		if err == nil {

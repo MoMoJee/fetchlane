@@ -1,3 +1,4 @@
+import { displayTaskRoute, TaskRoutes } from './TaskRoutes';
 import { AdminOverview } from './AdminOverview';
 import { DownloaderAccount } from './DownloaderAccount';
 import { DownloaderSessionHealth, SurgeDownloaderHealth } from './DownloaderHealth';
@@ -840,9 +841,10 @@ function TaskDetail({ session, id }: { session: Session; id: string }) {
     queryFn: ({ signal }) =>
       api<Task & { submission?: components['schemas']['TaskSubmission'] }>(`/api/v1/tasks/${id}`, { signal }),
     refetchInterval: (query) =>
-      ['ready', 'failed', 'cancelled'].includes(query.state.data?.status ?? '') ? false : 2000,
+      ['ready', 'failed', 'cancelled'].includes(query.state.data?.status ?? '') &&
+      !query.state.data?.routing?.candidates.some((route) => route.active === 1) ? false : 2000,
   });
-  async function mutate(op: 'cancel' | 'retry') {
+  async function mutate(op: 'cancel' | 'retry', attempt?: string) {
     if (busy) return;
     setBusy(true);
     setError(undefined);
@@ -852,7 +854,7 @@ function TaskDetail({ session, id }: { session: Session; id: string }) {
       headers['Idempotency-Key'] = retryKey.current;
     }
     try {
-      const result = await api<Task>(`/api/v1/tasks/${id}/${op}`, { method: 'POST', headers });
+      const result = await api<Task>(`/api/v1/tasks/${id}/${attempt ? `routes/${encodeURIComponent(attempt)}/cancel` : op}`, { method: 'POST', headers });
       retryKey.current = '';
       client.setQueryData<Task>(['task', id], (previous) => ({ ...previous, ...result }));
       void client.invalidateQueries({ queryKey: ['tasks'] });
@@ -863,10 +865,11 @@ function TaskDetail({ session, id }: { session: Session; id: string }) {
     }
   }
   const t = task.data;
+  const meter = t && displayTaskRoute(t);
   const canCancel =
     t &&
     (['queued', 'dispatching', 'running', 'reconciling', 'finalizing'].includes(t.status) ||
-      (t.status === 'cancel_requested' && t.queue_reason === 'failover_stopping'));
+      (t.status === 'cancel_requested' && ['failover_stopping', 'smart_route_rotate', 'smart_route_user_stop', 'surge_fault_stopping'].includes(t.queue_reason ?? '')));
   return (
     <section className="panel">
       <Link className="back" to={{ pathname: '/tasks', search }}>
@@ -878,7 +881,7 @@ function TaskDetail({ session, id }: { session: Session; id: string }) {
       </h1>
       {task.isPending && <p>正在读取任务…</p>}
       {task.isError && <ErrorMessage error={task.error} />}
-      {t && (
+      {t && meter && (
         <>
           <h2 className="file-title">
             <FileIcon name={t.title ?? ''} />
@@ -888,9 +891,11 @@ function TaskDetail({ session, id }: { session: Session; id: string }) {
             <span className={`task-state state-${t.status}`}>
               {t.status === 'ready' ? (t.primary_file_id ? '可取回' : '已完成') : taskState(t)}
             </span>{' '}
-            {engineNames[t.downloader_id ?? ''] ?? t.downloader_id}
+            {engineNames[meter.downloader_id ?? ''] ?? meter.downloader_id}
+            {t.routing?.active_count && t.routing.active_count > 1 && t.routing.leader_attempt_id ? ' · 当前领先' : ''}
           </p>
-          <TaskMeter task={t} />
+          <TaskMeter task={meter} />
+          <TaskRoutes routing={t.routing} busy={busy} onStop={(attempt) => void mutate('cancel', attempt)} />
 
           {t.queue_reason && <p>{waitingNames[t.queue_reason] ?? '正在等待调度'}</p>}
           {t.error && <IssueMessage issue={t.error} />}

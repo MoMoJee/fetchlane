@@ -1,3 +1,4 @@
+import { TaskRoutes } from './TaskRoutes';
 import { DiskGauge, Gauge } from './Charts';
 import { Icon } from '../app/Artwork';
 import { useQuery } from '@tanstack/react-query';
@@ -383,6 +384,7 @@ export function AdminTaskDetail({ id }: { id: string }) {
           error?: Issue;
           native_state?: string;
           failover?: TaskFailover;
+          routing?: components['schemas']['TaskRouting'];
         };
         submission?: components['schemas']['TaskSubmission'];
         owner_id: string;
@@ -424,6 +426,7 @@ export function AdminTaskDetail({ id }: { id: string }) {
           {data.task.native_state && <p>原生状态 {data.task.native_state}</p>}
           {data.task.error && <IssueMessage issue={data.task.error} />}
           <FailoverNotice failover={data.task.failover} />
+          <TaskRoutes routing={data.task.routing} />
           <SubmissionDetails submission={data.submission} />
         </section>
       )}

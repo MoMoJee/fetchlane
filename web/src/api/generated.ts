@@ -164,6 +164,23 @@ export interface paths {
         patch?: never;
         trace?: never;
     };
+    "/api/v1/tasks/{id}/routes/{attempt}/cancel": {
+        parameters: {
+            query?: never;
+            header?: never;
+            path?: never;
+            cookie?: never;
+        };
+        get?: never;
+        put?: never;
+        /** @description Stop one owned smart route. Requires a session with CSRF or a token with cancel scope. Returns 409 if only one route remains. Repeating a recorded stop returns 202. */
+        post: operations["cancelTaskRoute"];
+        delete?: never;
+        options?: never;
+        head?: never;
+        patch?: never;
+        trace?: never;
+    };
     "/api/v1/tasks/{id}/retry": {
         parameters: {
             query?: never;
@@ -724,6 +741,7 @@ export interface components {
             retryable: boolean;
         };
         Task: {
+            routing?: components["schemas"]["TaskRouting"];
             failover?: components["schemas"]["TaskFailover"];
             id: string;
             status: string;
@@ -747,6 +765,42 @@ export interface components {
             sampled_at?: string;
             queue_reason?: string;
             error?: components["schemas"]["Problem"];
+        };
+        TaskRouting: {
+            candidates: components["schemas"]["TaskRoute"][];
+            /** @description Runnable routes. Zero in a terminal task. */
+            active_count: number;
+            /** @description Routes pending native stop or reclamation after the task is terminal. */
+            cleanup_pending: number;
+            leader_attempt_id?: string;
+            leading_downloader_id?: string;
+            winner_attempt_id?: string;
+            extra_bytes: string;
+        };
+        TaskRoute: {
+            attempt_id?: string;
+            downloader_id: string;
+            node_id?: string;
+            status: string;
+            received_bytes: string;
+            total_bytes?: string;
+            speed_bps?: number;
+            rate_5?: number;
+            rate_15?: number;
+            /** @description UTC Unix seconds of the native observation. */
+            sample_time?: number;
+            /** @description UTC Unix seconds when this attempt was admitted. */
+            started_time?: number;
+            reason?: string;
+            /** @enum {integer} */
+            primary: 0 | 1;
+            /**
+             * @description Whether the attempt still has a live storage reservation or is the active primary route.
+             * @enum {integer}
+             */
+            active: 0 | 1;
+            eta_seconds?: number;
+            can_stop: boolean;
         };
         TaskFailover: {
             previous_backend: string;
@@ -1400,6 +1454,38 @@ export interface operations {
         requestBody?: never;
         responses: {
             /** @description Success */
+            202: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Task"];
+                };
+            };
+            /** @description Error */
+            default: {
+                headers: {
+                    [name: string]: unknown;
+                };
+                content: {
+                    "application/json": components["schemas"]["Problem"];
+                };
+            };
+        };
+    };
+    cancelTaskRoute: {
+        parameters: {
+            query?: never;
+            header?: never;
+            path: {
+                id: string;
+                attempt: string;
+            };
+            cookie?: never;
+        };
+        requestBody?: never;
+        responses: {
+            /** @description Stop accepted */
             202: {
                 headers: {
                     [name: string]: unknown;

@@ -16,7 +16,7 @@ const stallTimeout = 60 * time.Second
 // startFailover records the old attempt before issuing any native cancellation.
 // It stays in the active-slot and storage accounting until cleanup is confirmed.
 func (s Service) startFailover(ctx context.Context, tx *sql.Tx, w work, job, cause string, diagnostic []byte, stopped bool) (bool, error) {
-	if w.requested != "" {
+	if w.requested != "" || w.routed() {
 		return false, nil
 	}
 	var used bool
@@ -65,7 +65,7 @@ func (s Service) startFailover(ctx context.Context, tx *sql.Tx, w work, job, cau
 // missing job, or a submission proven not to have reached the backend.
 func (s Service) finishStoppedAttempt(ctx context.Context, w work, nativeDiagnostic []byte) error {
 	var racing bool
-	if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_races WHERE task_id=? AND reserved_bytes>0)`, w.id).Scan(&racing); err != nil || racing {
+	if err := s.DB.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM task_races WHERE task_id=? AND reserved_bytes>0)`, w.id).Scan(&racing); err != nil || (racing && !(w.routed() && routeOnlyStop(w.reason))) {
 		return err
 	}
 	if err := s.checkAttemptStorage(w.volume); err != nil {
@@ -96,6 +96,9 @@ func (s Service) finishStoppedAttempt(ctx context.Context, w work, nativeDiagnos
 		return err
 	}
 	now := time.Now().Unix()
+	if reason == routeRotate || reason == routeUserStop || (reason == surgeStopReason && w.routed() && (w.routingMode != routeSingle || !w.submitStarted)) {
+		return s.requeueSmartPrimary(ctx, tx, w, "stopped", reason, now)
+	}
 	if reason == "failover_stopping" {
 		next := httpapi.RequestID()
 		result, err := tx.ExecContext(ctx, `UPDATE task_failovers SET state='requeued',replacement_attempt_id=?,error_json=COALESCE(error_json,?) WHERE task_id=? AND previous_attempt_id=? AND state='stopping'`, next, nativeDiagnostic, w.id, w.attempt)
@@ -118,6 +121,10 @@ func (s Service) finishStoppedAttempt(ctx context.Context, w work, nativeDiagnos
 		}
 		return tx.Commit()
 	}
+	if reason == surgeStopReason && w.routingMode == routeSingle && w.submitStarted {
+		reason = "one_shot_interrupted"
+		nativeDiagnostic = encodeDiagnostic(httpapi.NewProblem(422, reason, "The source cannot be reused automatically"), w.id)
+	}
 	if reason == surgeStopReason {
 		if _, err := tx.ExecContext(ctx, `UPDATE tasks SET attempt_id=?,state='queued',backend='',job_id='',reserved_bytes=0,cancel_ack=0,submit_started=0,progress=0,progress_at=NULL,first_byte_at=NULL,progress_high=0,received_high=0,received_bytes=NULL,byte_total=NULL,speed_bps=NULL,speed_source='',sample_at=NULL,native_state='',started_at=NULL,finished_at=NULL,staging_volume='ssd',staging_map='',reason='surge_proxy_unavailable',selection_reason='',error_json=NULL,revision=revision+1,updated_at=? WHERE id=? AND attempt_id=?`, httpapi.RequestID(), now, w.id, w.attempt); err != nil {
 			return err
@@ -128,7 +135,7 @@ func (s Service) finishStoppedAttempt(ctx context.Context, w work, nativeDiagnos
 		return tx.Commit()
 	}
 	state := "cancelled"
-	if budgetStop(reason) || reason == "invalid_output" {
+	if budgetStop(reason) || reason == "invalid_output" || reason == "one_shot_interrupted" {
 		state = "failed"
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET state=?,reserved_bytes=0,error_json=COALESCE(?,error_json),updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=?`, state, nativeDiagnostic, now, w.id, w.attempt); err != nil {

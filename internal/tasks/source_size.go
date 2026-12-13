@@ -10,6 +10,7 @@ import (
 
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
 	"github.com/MoMoJee/fetchlane/internal/downloaders/surge"
+	"github.com/MoMoJee/fetchlane/internal/httpapi"
 )
 
 // HTTPSourceSize obtains an optional allocation hint without app credentials.
@@ -54,6 +55,27 @@ func headSourceSize(ctx context.Context, client *http.Client, sourceURL string) 
 func (s Service) recordSourceSize(ctx context.Context, w work) error {
 	var source downloaders.Source
 	if err := json.Unmarshal(w.source, &source); err != nil {
+		return err
+	}
+	if s.SmartHTTP && w.requested == "" && smartHTTP(source) && w.routingMode == "" {
+		probe := s.httpRouteProbe
+		if probe == nil {
+			probe = func(ctx context.Context, src downloaders.Source) httpRoute {
+				return inspectHTTPRoute(ctx, publicRouteClient, src)
+			}
+		}
+		route := probe(ctx, source)
+		if route.rejection != "" {
+			now := time.Now().Unix()
+			_, err := s.DB.ExecContext(ctx, `UPDATE tasks SET state='failed',routing_mode=?,error_json=?,updated_at=?,finished_at=?,revision=revision+1 WHERE id=? AND attempt_id=? AND state='queued' AND routing_mode=''`, route.mode, encodeDiagnostic(httpapi.NewProblem(422, route.rejection, "Source could not be verified as a public download"), w.id), now, now, w.id, w.attempt)
+			return err
+		}
+		effective := source
+		if route.landing != "" {
+			effective.URL = route.landing
+		}
+		ipHint := s.SurgeRouting.addressHint(ctx, effective)
+		_, err := s.DB.ExecContext(ctx, `UPDATE tasks SET source_bytes=?,routing_mode=?,effective_url=?,source_etag=?,source_modified=?,source_media_type=?,source_filename=?,source_host=?,surge_ip_hint=? WHERE id=? AND attempt_id=? AND state='queued' AND routing_mode=''`, route.size, route.mode, route.landing, route.etag, route.modified, route.media, route.filename, sourceHost(effective), ipHint, w.id, w.attempt)
 		return err
 	}
 	var size int64

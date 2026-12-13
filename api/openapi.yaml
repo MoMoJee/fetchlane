@@ -266,6 +266,27 @@ paths:
         required: true
         schema:
           type: string
+  /api/v1/tasks/{id}/routes/{attempt}/cancel:
+    post:
+      operationId: cancelTaskRoute
+      description: Stop one owned smart route. Requires a session with CSRF or a token with cancel scope. Returns 409 if only one route remains. Repeating a recorded stop returns 202.
+      security:
+      - session: []
+      - token: []
+      parameters:
+      - {in: path, name: id, required: true, schema: {type: string}}
+      - {in: path, name: attempt, required: true, schema: {type: string}}
+      responses:
+        '202':
+          description: Stop accepted
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Task'}
+        default:
+          description: Error
+          content:
+            application/json:
+              schema: {$ref: '#/components/schemas/Problem'}
   /api/v1/tasks/{id}/retry:
     post:
       operationId: retryTask
@@ -1241,6 +1262,8 @@ components:
     Task:
       type: object
       properties:
+        routing:
+          $ref: '#/components/schemas/TaskRouting'
         failover:
           $ref: '#/components/schemas/TaskFailover'
         id:
@@ -1288,6 +1311,39 @@ components:
       - progress
       - created_at
       - revision
+    TaskRouting:
+      type: object
+      required: [candidates, active_count, cleanup_pending, extra_bytes]
+      properties:
+        candidates:
+          type: array
+          items: {$ref: '#/components/schemas/TaskRoute'}
+        active_count: {type: integer, description: Runnable routes. Zero in a terminal task.}
+        cleanup_pending: {type: integer, description: Routes pending native stop or reclamation after the task is terminal.}
+        leader_attempt_id: {type: string}
+        leading_downloader_id: {type: string}
+        winner_attempt_id: {type: string}
+        extra_bytes: {type: string}
+    TaskRoute:
+      type: object
+      required: [downloader_id, status, received_bytes, primary, active, can_stop]
+      properties:
+        attempt_id: {type: string}
+        downloader_id: {type: string}
+        node_id: {type: string}
+        status: {type: string}
+        received_bytes: {type: string}
+        total_bytes: {type: string}
+        speed_bps: {type: integer}
+        rate_5: {type: number}
+        rate_15: {type: number}
+        sample_time: {type: integer, description: UTC Unix seconds of the native observation.}
+        started_time: {type: integer, description: UTC Unix seconds when this attempt was admitted.}
+        reason: {type: string}
+        primary: {type: integer, enum: [0, 1]}
+        active: {type: integer, enum: [0, 1], description: Whether the attempt still has a live storage reservation or is the active primary route.}
+        eta_seconds: {type: number}
+        can_stop: {type: boolean}
     TaskFailover:
       type: object
       required: [previous_backend, previous_selection_reason, cause, status]

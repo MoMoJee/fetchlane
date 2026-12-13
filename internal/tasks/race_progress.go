@@ -32,6 +32,9 @@ func recordRaceProgress(ctx context.Context, tx *sql.Tx, w work, now time.Time, 
 }
 
 func (s Service) samplesRace(w work) bool {
+	if w.routed() {
+		return w.routingMode != routeSingle
+	}
 	if !s.SurgeRouting.hasReplayHosts() || w.requested != "" || (w.backend != "aria2" && w.backend != "surge" && w.backend != "xunlei") {
 		return false
 	}
