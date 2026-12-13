@@ -147,6 +147,7 @@ func serve(settings config.Settings) error {
 				return err
 			}
 			engines[1].Adapter = baidu.NewParallelAdapter(client, b.CLIPath, b.CLIConfig, settings.Storage.SSD.Path, b.CLICleanup, b.CLIDownloadFallback)
+			client.ProtectSelfShareRoot(b.SelfShareRoot)
 			engines[1].Kinds = []string{"baidu_path", "baidu_file_id"}
 			if b.CLIPath != "" {
 				engines[1].Kinds = append(engines[1].Kinds, "baidu_share")

@@ -23,6 +23,7 @@ const openAPI = "https://pan.baidu.com/rest/2.0/xpan"
 
 type Client struct {
 	token, tokenFile, root, agent, base, transferRoot string
+	selfShareRoot                                     string
 	links                                             *linkPacer
 	http                                              *http.Client
 	share                                             ShareProvider
@@ -57,13 +58,15 @@ func officialDownloadHost(host string) bool {
 }
 
 type file struct {
-	ID    json.RawMessage `json:"fs_id"`
-	Path  string          `json:"path"`
-	Name  string          `json:"server_filename"`
-	Size  int64           `json:"size"`
-	MD5   string          `json:"md5"`
-	IsDir int             `json:"isdir"`
-	Link  string          `json:"dlink"`
+	ID       json.RawMessage `json:"fs_id"`
+	Path     string          `json:"path"`
+	Name     string          `json:"server_filename"`
+	Filename string          `json:"filename"`
+	Size     int64           `json:"size"`
+	MD5      string          `json:"md5"`
+	IsDir    *int            `json:"isdir"`
+	hasSize  bool
+	Link     string `json:"dlink"`
 }
 
 func (c *Client) inbox() string {
@@ -77,6 +80,18 @@ func (c *Client) inbox() string {
 }
 
 func (c *Client) inRoot(p string) bool { return path.Clean(p) == p && strings.HasPrefix(p, c.root+"/") }
+
+// ProtectSelfShareRoot configures the original-file directory before the client is used.
+func (c *Client) ProtectSelfShareRoot(root string) { c.selfShareRoot = root }
+
+func (c *Client) inTransferInbox(p string) bool {
+	inbox := c.inbox()
+	return p == inbox || strings.HasPrefix(p, inbox+"/")
+}
+
+func (c *Client) protectedOriginal(p string) bool {
+	return c.selfShareRoot != "" && strings.HasPrefix(p, c.selfShareRoot+"/") && !c.inTransferInbox(p)
+}
 
 func (c *Client) metadata(ctx context.Context, source downloaders.Source, attempt string, withLink bool) (file, error) {
 	var id string
@@ -96,7 +111,7 @@ func (c *Client) metadata(ctx context.Context, source downloaders.Source, attemp
 		source.Path = p
 		fallthrough
 	case "baidu_path":
-		if !c.inRoot(source.Path) || strings.HasPrefix(source.Path, c.inbox()+"/") && source.Kind != "baidu_share" {
+		if !c.inRoot(source.Path) || c.protectedOriginal(source.Path) || c.inTransferInbox(source.Path) && source.Kind != "baidu_share" {
 			return file{}, httpapi.NewProblem(403, "baidu_path_scope", "Baidu path is outside the permitted source directory")
 		}
 		found, err := c.pathID(ctx, source.Path)
@@ -107,7 +122,20 @@ func (c *Client) metadata(ctx context.Context, source downloaders.Source, attemp
 	case "baidu_file_id":
 		id = source.FileID
 	}
-	return c.fileMetadata(ctx, id, source.Path, source.Kind == "baidu_share", withLink)
+	if c.selfShareRoot == "" {
+		return c.fileMetadata(ctx, id, source.Path, source.Kind == "baidu_share", withLink)
+	}
+	f, err := c.fileMetadata(ctx, id, source.Path, source.Kind == "baidu_share", false)
+	if err != nil {
+		return file{}, err
+	}
+	if c.protectedOriginal(f.Path) {
+		return file{}, httpapi.NewProblem(403, "baidu_file_scope", "Baidu file is outside the authorized source scope")
+	}
+	if withLink {
+		return c.fileMetadata(ctx, id, f.Path, source.Kind == "baidu_share", true)
+	}
+	return f, nil
 }
 
 func (c *Client) pathID(ctx context.Context, name string) (string, error) {
@@ -124,7 +152,7 @@ func (c *Client) pathID(ctx context.Context, name string) (string, error) {
 			return "", err
 		}
 		for _, f := range out.List {
-			if f.Path == name && f.IsDir == 0 {
+			if f.Path == name && (f.IsDir == nil || *f.IsDir == 0) {
 				id = strings.Trim(string(f.ID), `"`)
 				break
 			}
@@ -148,7 +176,10 @@ func (c *Client) fileMetadata(ctx context.Context, id, expectedPath string, ownS
 		}
 	}
 	var out struct {
-		List []file `json:"list"`
+		List []struct {
+			file
+			Bytes *int64 `json:"size"`
+		} `json:"list"`
 	}
 	if err := c.call(ctx, "/multimedia", params, &out); err != nil {
 		return file{}, err
@@ -156,8 +187,12 @@ func (c *Client) fileMetadata(ctx context.Context, id, expectedPath string, ownS
 	if len(out.List) != 1 {
 		return file{}, httpapi.NewProblem(404, "baidu_file_not_found", "Baidu did not return the requested file")
 	}
-	f := out.List[0]
-	if fileID(f) != id || f.IsDir != 0 || !c.inRoot(f.Path) || (expectedPath != "" && f.Path != expectedPath) || (!ownShare && strings.HasPrefix(f.Path, c.inbox()+"/")) {
+	entry := out.List[0]
+	f := entry.file
+	if entry.Bytes != nil {
+		f.Size, f.hasSize = *entry.Bytes, true
+	}
+	if fileID(f) != id || (f.IsDir != nil && *f.IsDir != 0) || !c.inRoot(f.Path) || (expectedPath != "" && f.Path != expectedPath) || (!ownShare && c.inTransferInbox(f.Path)) {
 		return file{}, httpapi.NewProblem(403, "baidu_file_scope", "Baidu file is outside the authorized source scope")
 	}
 	return f, nil

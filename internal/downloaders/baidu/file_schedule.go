@@ -118,20 +118,22 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 	schedule := &fileSchedule{limit: a.official.budget.limit, remaining: make(map[int]int), claimed: make(map[string]bool)}
 	results := make(chan fileResult, maxParallelFiles)
 	active := 0
+	refusal := m.SelfShareRefusal
 	startNext := func() {
 		index := order[0]
 		order = order[1:]
 		entry := files[index]
+		verified := m.VerifiedFiles[entry.local]
 		ranges := int((max(entry.Size, 1)-1)/a.official.chunkSize + 1)
 		fileQueuedMS := time.Since(readyAt).Milliseconds()
 		schedule.start(index, ranges)
 		active++
 		go func() {
 			result := fileResult{index: index}
-			if matchesCLIFile(run, folder, entry.local, entry.cliFile) {
+			if matchesCLIFile(run, folder, entry.local, entry.cliFile) && (refusal == nil || verified || isMD5(entry.MD5)) {
 				j.bytes.Add(entry.Size)
 			} else {
-				result.report, result.id, result.err = a.fetchOfficial(run, attempt, j, folder, entry, index, share, schedule)
+				result.report, result.id, result.err = a.fetchOfficial(run, attempt, j, folder, entry, index, share, refusal, schedule)
 				if result.err == nil {
 					detail := map[string]any{"file_index": index, "bytes": entry.Size, "file_queue_ms": fileQueuedMS}
 					if !result.report.First.Before(readyAt) && !result.report.First.IsZero() {
@@ -171,7 +173,7 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 					cancel()
 				}
 			}
-		} else if share && a.fallback && mayCLIFallback(result.err) && run.Err() == nil {
+		} else if share && refusal == nil && a.fallback && mayCLIFallback(result.err) && run.Err() == nil {
 			fallbacks = append(fallbacks, result)
 		} else if firstErr == nil {
 			firstErr = result.err

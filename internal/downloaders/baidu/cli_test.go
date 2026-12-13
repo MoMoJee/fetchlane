@@ -111,7 +111,7 @@ func TestCLIIntegrityWithProviderIdentifier(t *testing.T) {
 		}
 	}
 }
-func TestParallelShareRejects13045WithoutOpeningOwnerFile(t *testing.T) {
+func TestDisabledSelfShareRejects13045WithoutOpeningOwnerFile(t *testing.T) {
 	const id = "0123456789abcdef0123456789abcdef"
 	client, err := NewClient("fixture-token", cliInbox, "pan.baidu.com test", nil)
 	if err != nil {

@@ -103,12 +103,13 @@ func TestOfficialShareUsesMultipleSignedDomainsAndRecoversExpiry(t *testing.T) {
 		fmt.Fprintf(w, `{"errno":0,"list":[{"fs_id":9007199254740997,"path":%q,"size":%d,"md5":%q,"dlink":"https://d.pcs.baidu.com/file/fixture"}]}`, cloud, size, md5sum)
 	}))
 	defer control.Close()
-	c, err := NewClient("fixture-oauth", cliInbox, "pan.baidu.com test", nil)
+	c, err := NewClient("fixture-oauth", selfShareTestRoot, "pan.baidu.com test", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
 	c.base = control.URL
 	c.links = newLinkPacer(8 * time.Millisecond)
+	c.ProtectSelfShareRoot(selfShareTestRoot)
 	a := NewParallelAdapter(c, "test", "", t.TempDir(), true, false)
 	a.official.budget = &connectionBudget{limit: 12}
 	a.official.chunkSize = chunk

@@ -62,14 +62,15 @@ type cliFile struct {
 }
 
 type cliManifest struct {
-	Report          transferReport       `json:"report,omitzero"`
-	UsedCLI         bool                 `json:"used_cli,omitempty"`
-	TransferStarted bool                 `json:"transfer_started"`
-	TransferDone    bool                 `json:"transfer_done"`
-	Files           []cliFile            `json:"files,omitempty"`
-	Outputs         []downloaders.Output `json:"outputs,omitempty"`
-	VerifiedFiles   map[string]bool      `json:"verified_files,omitempty"`
-	Failure         *httpapi.Problem     `json:"failure,omitempty"`
+	Report           transferReport       `json:"report,omitzero"`
+	UsedCLI          bool                 `json:"used_cli,omitempty"`
+	TransferStarted  bool                 `json:"transfer_started"`
+	TransferDone     bool                 `json:"transfer_done"`
+	Files            []cliFile            `json:"files,omitempty"`
+	Outputs          []downloaders.Output `json:"outputs,omitempty"`
+	VerifiedFiles    map[string]bool      `json:"verified_files,omitempty"`
+	Failure          *httpapi.Problem     `json:"failure,omitempty"`
+	SelfShareRefusal *httpapi.Problem     `json:"self_share_refusal,omitempty"`
 }
 
 func NewCLIAdapter(executable, config, ssd string, cleanup bool) *CLIAdapter {
@@ -198,7 +199,7 @@ func (a *CLIAdapter) Cancel(ctx context.Context, id string) error {
 	}
 }
 
-func (a *CLIAdapter) Outputs(_ context.Context, attempt downloaders.Attempt, id string) ([]downloaders.Output, error) {
+func (a *CLIAdapter) Outputs(ctx context.Context, attempt downloaders.Attempt, id string) ([]downloaders.Output, error) {
 	if !attemptName.MatchString(id) || id != attempt.ID || id != attempt.Folder {
 		return nil, errors.New("invalid Baidu output identifier")
 	}
@@ -208,10 +209,21 @@ func (a *CLIAdapter) Outputs(_ context.Context, attempt downloaders.Attempt, id 
 	}
 	defer folder.Close()
 	m, err := loadCLIManifest(folder)
-	if err == nil && len(m.Outputs) == 0 {
-		err = errors.New("Baidu download has no verified output")
+	if err != nil {
+		return nil, err
 	}
-	return m.Outputs, err
+	if m.Failure != nil {
+		return nil, m.Failure
+	}
+	if len(m.Outputs) == 0 {
+		return nil, errors.New("Baidu download has no verified output")
+	}
+	if m.SelfShareRefusal != nil {
+		if err := a.validateSelfShare(ctx, attempt, &m); err != nil {
+			return nil, err
+		}
+	}
+	return m.Outputs, nil
 }
 
 func loadCLIManifest(folder *os.Root) (cliManifest, error) {
@@ -252,6 +264,12 @@ func (a *CLIAdapter) downloadShare(ctx context.Context, attempt downloaders.Atte
 		return m.Failure
 	}
 	if len(m.Outputs) > 0 {
+		if m.SelfShareRefusal != nil {
+			if err := a.prepareSelfShare(ctx, attempt, j, folder, &m); err != nil {
+				return err
+			}
+		}
+
 		for _, output := range m.Outputs {
 			j.total.Add(output.Size)
 		}
@@ -262,6 +280,9 @@ func (a *CLIAdapter) downloadShare(ctx context.Context, attempt downloaders.Atte
 	if isShare {
 		if err := a.prepareShare(ctx, attempt, j, folder, &m, remote); err != nil {
 			return err
+		}
+		if m.SelfShareRefusal != nil {
+			remote = path.Dir(m.Files[0].Path)
 		}
 	} else {
 		f, err := a.official.api.metadata(ctx, attempt.Source, attempt.ID, false)
@@ -337,6 +358,9 @@ func (a *CLIAdapter) downloadShare(ctx context.Context, attempt downloaders.Atte
 }
 
 func (a *CLIAdapter) prepareShare(ctx context.Context, attempt downloaders.Attempt, j *cliJob, folder *os.Root, m *cliManifest, remote string) error {
+	if m.SelfShareRefusal != nil {
+		return a.prepareSelfShare(ctx, attempt, j, folder, m)
+	}
 	if !m.TransferDone {
 		if m.TransferStarted {
 			return httpapi.NewProblem(409, "baidu_transfer_unconfirmed", "Baidu transfer was interrupted before confirmation")
@@ -367,6 +391,14 @@ func (a *CLIAdapter) prepareShare(ctx context.Context, attempt downloaders.Attem
 			}
 		}
 		if err != nil {
+			var refusal *httpapi.Problem
+			if a.official != nil && a.official.api.selfShareRoot != "" && errors.As(err, &refusal) && nativeNumber(refusal.Errno) == "13045" {
+				m.SelfShareRefusal = refusal
+				if err := saveCLIManifest(folder, *m); err != nil {
+					return err
+				}
+				return a.prepareSelfShare(ctx, attempt, j, folder, m)
+			}
 			if errors.As(err, &m.Failure) {
 				_ = saveCLIManifest(folder, *m)
 			}

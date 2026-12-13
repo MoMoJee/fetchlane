@@ -12,7 +12,7 @@ import (
 	"github.com/MoMoJee/fetchlane/internal/httpapi"
 )
 
-func (a *CLIAdapter) fetchOfficial(ctx context.Context, attempt downloaders.Attempt, j *cliJob, folder *os.Root, entry preparedFile, index int, ownShare bool, schedule *fileSchedule) (transferReport, string, error) {
+func (a *CLIAdapter) fetchOfficial(ctx context.Context, attempt downloaders.Attempt, j *cliJob, folder *os.Root, entry preparedFile, index int, ownShare bool, refusal *httpapi.Problem, schedule *fileSchedule) (transferReport, string, error) {
 	started := time.Now()
 	transfer := &fileTransfer{activity: &j.activity, phase: fileIdle, lanes: func(pending int) int { return schedule.lanes(index, pending) }}
 	transfer.setPhase(fileLink)
@@ -29,14 +29,23 @@ func (a *CLIAdapter) fetchOfficial(ctx context.Context, attempt downloaders.Atte
 			return transferReport{}, "", err
 		}
 	}
-	meta, err := c.fileMetadata(ctx, id, entry.Path, ownShare, false)
+	meta, err := c.fileMetadata(ctx, id, entry.Path, ownShare && refusal == nil, false)
 	if err != nil {
 		if ctx.Err() != nil {
 			return transferReport{}, "", ctx.Err()
 		}
+		if refusal != nil {
+			return transferReport{}, "", refusal
+		}
 		return transferReport{}, "", err
 	}
+	if refusal != nil && (!meta.hasSize || meta.IsDir == nil || !matchesOriginalName(path.Base(meta.Path), meta.Name, meta.Filename)) {
+		return transferReport{}, "", refusal
+	}
 	if meta.Size != entry.Size || (isMD5(entry.MD5) && isMD5(meta.MD5) && !strings.EqualFold(entry.MD5, meta.MD5)) {
+		if refusal != nil {
+			return transferReport{}, "", refusal
+		}
 		return transferReport{}, "", rangeProblem("baidu_file_identity", "Baidu official API and transfer metadata differ")
 	}
 	if !schedule.claim(id) {
@@ -48,6 +57,13 @@ func (a *CLIAdapter) fetchOfficial(ctx context.Context, attempt downloaders.Atte
 	if err != nil {
 		j.bytes.Add(-committed)
 		return report, id, err
+	}
+	if refusal != nil && isMD5(entry.MD5) && !isMD5(meta.MD5) && !matchesCLIFile(ctx, folder, entry.local, entry.cliFile) {
+		j.bytes.Add(-committed)
+		if ctx.Err() != nil {
+			return report, id, ctx.Err()
+		}
+		return report, id, rangeProblem("baidu_integrity", "Baidu original did not match the verified checksum")
 	}
 	return report, id, nil
 }
@@ -127,7 +143,7 @@ func (a *CLIAdapter) CleanupAttempt(ctx context.Context, id string) error {
 	}
 	defer folder.Close()
 	m, err := loadCLIManifest(folder)
-	if err != nil || !m.TransferDone {
+	if err != nil || !m.TransferDone || m.SelfShareRefusal != nil {
 		return err
 	}
 	_, err = a.execute(ctx, 45*time.Second, nil, "rm", "--force", path.Join(cliInbox, id))

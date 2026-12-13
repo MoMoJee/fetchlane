@@ -82,6 +82,7 @@ type Xunlei struct {
 
 type Baidu struct {
 	ParallelDownload    bool   `json:"parallel_download"`
+	SelfShareRoot       string `json:"self_share_root"`
 	OAuthTokenFile      string `json:"oauth_token_file"`
 	CLIDownloadFallback bool   `json:"cli_download_fallback"`
 	CLIPath             string `json:"cli_path"`
@@ -226,6 +227,9 @@ func (s Settings) validate() error {
 	}
 	if b.CLIDownloadFallback && (!b.ParallelDownload || b.CLIPath == "") {
 		return fmt.Errorf("Baidu CLI fallback requires parallel download and CLI configuration")
+	}
+	if b.SelfShareRoot != "" && (!b.ParallelDownload || b.CLIPath == "" || !validBaiduSelfShareRoot(b.AppRoot, b.SelfShareRoot)) {
+		return fmt.Errorf("Baidu self-share root requires parallel download and CLI, and must be the existing FetchLane directory within app_root directly above the transfer inbox")
 	}
 	if b.ParallelDownload && b.ShareBroker != "" {
 		return fmt.Errorf("Baidu parallel share requires bdpan CLI")
@@ -455,7 +459,12 @@ func writable(folder string) error {
 	return removeErr
 }
 
+const baiduCLIInbox = "/apps/bdpan/FetchLane/inbox"
+
+func validBaiduSelfShareRoot(appRoot, root string) bool {
+	return root == path.Dir(baiduCLIInbox) && (root == appRoot || strings.HasPrefix(root, appRoot+"/"))
+}
+
 func validBaiduCLIRoot(root string, parallel bool) bool {
-	const inbox = "/apps/bdpan/FetchLane/inbox"
-	return root == inbox || parallel && (root == "/apps/bdpan" || root == "/apps/bdpan/FetchLane")
+	return root == baiduCLIInbox || parallel && (root == "/apps/bdpan" || root == path.Dir(baiduCLIInbox))
 }

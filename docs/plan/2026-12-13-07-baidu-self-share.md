@@ -28,3 +28,9 @@
 - 运行 `go test ./...`、`go test -race ./internal/downloaders/baidu` 和 `git diff --check`。记录运行环境和实际结果。回退前排空本功能的运行中尝试，并将上一版的 `app_root` 收窄到服务专用 inbox 或其他与原件区不相交且已有授权的目录，防止旧版直取入口覆盖原件。应用无需数据库迁移。
 
 参考 [百度 CLI 命令手册](https://github.com/baidu-netdisk/bdpan-storage/blob/main/skills/baidu-drive/reference/bdpan-commands.md)及[官方 Go SDK 文件元数据](https://github.com/baidu-netdisk/baidu-drive-sdk-go/blob/main/baidudriver/api/download_meta.go)。
+
+## 候选交接
+
+从 RC18 基线单独构建此补丁。保持现有 CLI 和 OAuth；`parallel_download` 启用后可选填 `self_share_root` 为百度网盘现有 FetchLane 应用目录。现有 `app_root` 若只覆盖 inbox，部署须选择持有授权的最窄 FetchLane 目录，并验证原件的路径与文件 ID 直取均返回 403。关闭或回退后若保留较宽 `app_root`，旧版直取范围可能覆盖原件，先恢复只包含 inbox 的配置。无数据库迁移。
+
+本地合成样本覆盖同一分享的缺码、错码和正确码取回，显式和链接内提取码均从持有人查询剥离。目录外、inbox、外部分享错码、`20013`、撤销后恢复及发布均有拒绝回归。正式切换前，现场用各自独立任务重跑矩阵，验证发布后仅任务所有者可取回，原件仍在，且撤销后提交不会取链或产生平台成品。
