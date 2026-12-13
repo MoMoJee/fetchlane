@@ -2,6 +2,7 @@ package store
 
 import (
 	"context"
+	"io"
 	"os"
 	"path/filepath"
 	"testing"
@@ -24,7 +25,9 @@ func TestE16OfflineBackupAndIsolatedRestore(t *testing.T) {
 	source := t.TempDir()
 	bundle := filepath.Join(root, "backup")
 	restore := filepath.Join(root, "restore")
-	if err := BackupCreate(ctx, db, source, bundle); err != nil {
+	if err := BackupCreate(ctx, db, source, bundle, func(root *os.Root, path, _, _ string, _ int64, _ string) (io.ReadCloser, error) {
+		return root.Open(path)
+	}); err != nil {
 		t.Fatal(err)
 	}
 	if err := BackupVerify(bundle); err != nil {

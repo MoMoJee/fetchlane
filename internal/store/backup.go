@@ -25,8 +25,16 @@ type backupManifest struct {
 	Entries []backupEntry `json:"entries"`
 }
 
+// BackupContentOpener opens a published artifact by its logical catalog entry.
+type BackupContentOpener func(root *os.Root, path, task, owner string, size int64, digest string) (io.ReadCloser, error)
+
+type catalogEntry struct {
+	backupEntry
+	Task, Owner string
+}
+
 // BackupCreate is an offline operation. Stop writers before selecting the database and content root.
-func BackupCreate(ctx context.Context, db *sql.DB, content, destination string) error {
+func BackupCreate(ctx context.Context, db *sql.DB, content, destination string, openContent BackupContentOpener) error {
 	base, err := filepath.Abs(destination)
 	if err != nil {
 		return err
@@ -63,14 +71,14 @@ func BackupCreate(ctx context.Context, db *sql.DB, content, destination string) 
 		return err
 	}
 	defer source.Close()
-	rows, err := db.QueryContext(ctx, `SELECT relative_path,bytes,sha256 FROM files ORDER BY relative_path`)
+	rows, err := db.QueryContext(ctx, `SELECT relative_path,bytes,sha256,task_id,owner_id FROM files ORDER BY relative_path`)
 	if err != nil {
 		return err
 	}
-	var entries []backupEntry
+	var entries []catalogEntry
 	for rows.Next() {
-		var entry backupEntry
-		if err := rows.Scan(&entry.Path, &entry.Size, &entry.Digest); err != nil {
+		var entry catalogEntry
+		if err := rows.Scan(&entry.Path, &entry.Size, &entry.Digest, &entry.Task, &entry.Owner); err != nil {
 			rows.Close()
 			return err
 		}
@@ -82,22 +90,29 @@ func BackupCreate(ctx context.Context, db *sql.DB, content, destination string) 
 	}
 	rows.Close()
 	manifest := backupManifest{Format: 1}
+	var missingDigests []backupEntry
 	for _, entry := range entries {
-		if !filepath.IsLocal(entry.Path) {
+		if !filepath.IsLocal(entry.Path) || filepath.Clean(entry.Path) != entry.Path || entry.Path == "." {
 			return errors.New("invalid content reference")
 		}
 		filename := filepath.Join("files", entry.Path)
 		if err := target.MkdirAll(filepath.Dir(filename), 0700); err != nil {
 			return err
 		}
-		got, err := copyChecked(source, target, entry.Path, filename)
+		got, err := copyCatalogContent(source, target, entry, filename, openContent)
 		if err != nil {
-			return err
+			return fmt.Errorf("backup content %s: %w", entry.Path, err)
 		}
-		if got.Digest != entry.Digest || got.Size != entry.Size {
+		if got.Size != entry.Size || (entry.Digest != "" && got.Digest != entry.Digest) {
 			return fmt.Errorf("live content checksum mismatch: %s", entry.Path)
 		}
+		if entry.Digest == "" {
+			missingDigests = append(missingDigests, backupEntry{Path: entry.Path, Size: got.Size, Digest: got.Digest})
+		}
 		manifest.Entries = append(manifest.Entries, got)
+	}
+	if err := supplementBackupDigests(ctx, filepath.Join(base, "db.sqlite"), missingDigests); err != nil {
+		return err
 	}
 	database, err := hashFile(target, "db.sqlite")
 	if err != nil {
@@ -117,6 +132,54 @@ func BackupCreate(ctx context.Context, db *sql.DB, content, destination string) 
 		return err
 	}
 	return f.Sync()
+}
+
+func copyCatalogContent(source, target *os.Root, entry catalogEntry, to string, openContent BackupContentOpener) (backupEntry, error) {
+	in, err := openContent(source, entry.Path, entry.Task, entry.Owner, entry.Size, entry.Digest)
+	if err != nil {
+		return backupEntry{}, err
+	}
+	defer in.Close()
+	return copyBackupReader(in, target, to)
+}
+
+// Materialized artifacts are ordinary files on restore. Store their real
+// whole-file hashes in the snapshot only, so those files can be backed up again.
+func supplementBackupDigests(ctx context.Context, snapshot string, entries []backupEntry) error {
+	if len(entries) == 0 {
+		return nil
+	}
+	db, err := Open(ctx, snapshot)
+	if err != nil {
+		return err
+	}
+	defer db.Close()
+	var mode string
+	if err := db.QueryRowContext(ctx, "PRAGMA journal_mode=DELETE").Scan(&mode); err != nil {
+		return err
+	}
+	if mode != "delete" {
+		return errors.New("backup digest changes require a single-file SQLite snapshot")
+	}
+	tx, err := db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	for _, entry := range entries {
+		result, err := tx.ExecContext(ctx, `UPDATE files SET sha256=? WHERE relative_path=? AND bytes=? AND sha256=''`, entry.Digest, entry.Path, entry.Size)
+		if err != nil {
+			return err
+		}
+		count, err := result.RowsAffected()
+		if err != nil {
+			return err
+		}
+		if count != 1 {
+			return fmt.Errorf("backup database content entry changed: %s", entry.Path)
+		}
+	}
+	return tx.Commit()
 }
 
 func BackupVerify(folder string) error {
@@ -221,6 +284,10 @@ func copyChecked(source, target *os.Root, from, to string) (backupEntry, error) 
 		return backupEntry{}, err
 	}
 	defer in.Close()
+	return copyBackupReader(in, target, to)
+}
+
+func copyBackupReader(in io.Reader, target *os.Root, to string) (backupEntry, error) {
 	out, err := target.OpenFile(to, os.O_CREATE|os.O_WRONLY|os.O_EXCL, 0600)
 	if err != nil {
 		return backupEntry{}, err

@@ -402,7 +402,7 @@ func backup(args []string) error {
 		if err := store.RequireCurrent(ctx, db); err != nil {
 			return err
 		}
-		return store.BackupCreate(ctx, db, s.Storage.Persistent.Path, *bundle)
+		return store.BackupCreate(ctx, db, s.Storage.Persistent.Path, *bundle, tasks.OpenBackupContent)
 	case "verify":
 		return store.BackupVerify(*bundle)
 	case "restore":
