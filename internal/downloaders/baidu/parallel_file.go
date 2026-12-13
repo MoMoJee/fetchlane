@@ -477,25 +477,27 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 				var err error
 				activity.setPhase(fileReceiving)
 				pending := f.count() - len(f.state.Parts)
-				if previousLanes == 0 {
-					// Ranking already checked file-specific reference bytes on each node.
+				// V32 observes each CDN during the wave. Keep the remaining
+				// lanes available to faster peers when one node slows down.
+				if p.requests != nil {
+					waveLanes = p.requests.limit
+				} else if previousLanes == 0 {
 					waveLanes = initialCDNLanes(meta.Size, len(ranked))
-					if p.requests != nil {
-						waveLanes = p.requests.limit
-					}
 				}
 				lanes := min(waveLanes, activity.lanes(pending), pending)
 				waveStarted := time.Now()
 				waveBefore := len(f.state.Parts)
 				failed, err = p.runCDNWithLanes(ctx, f, meta, ranked, priority, history, tried, activity, lanes)
-				completed := len(f.state.Parts) - waveBefore
-				rate := float64(completed) / max(0.001, time.Since(waveStarted).Seconds())
-				if failed > 0 && failed*4 > int64(completed) || previousLanes > 0 && lanes > previousLanes && rate < previousRate*0.85 {
-					waveLanes = max(2, lanes/2)
-				} else if completed > 0 && (previousRate == 0 || rate >= previousRate*1.10 || lanes == 2 && previousLanes == 2 && rate >= previousRate) {
-					waveLanes = max(lanes+1, lanes*2)
+				if p.requests == nil {
+					completed := len(f.state.Parts) - waveBefore
+					rate := float64(completed) / max(0.001, time.Since(waveStarted).Seconds())
+					if failed > 0 && failed*4 > int64(completed) || previousLanes > 0 && lanes > previousLanes && rate < previousRate*0.85 {
+						waveLanes = max(2, lanes/2)
+					} else if completed > 0 && (previousRate == 0 || rate >= previousRate*1.10 || lanes == 2 && previousLanes == 2 && rate >= previousRate) {
+						waveLanes = max(lanes+1, lanes*2)
+					}
+					previousLanes, previousRate = lanes, rate
 				}
-				previousLanes, previousRate = lanes, rate
 				control.retries += failed
 				if err != nil {
 					return report, err
@@ -587,161 +589,202 @@ func (p *parallelEngine) runCDNWithLanes(ctx context.Context, f *rangeFile, meta
 			todo = append(todo, i)
 		}
 	}
+	lanes := min(budget, len(todo))
+	if lanes <= 0 || len(nodes) == 0 {
+		return 0, nil
+	}
+	if p.requests == nil && len(todo) > lanes*3 {
+		todo = todo[:lanes*3]
+	}
 	run, cancel := context.WithCancelCause(ctx)
 	defer cancel(nil)
 	var wg sync.WaitGroup
 	var next, failures atomic.Int64
 	refresh := time.Now().Add(60 * time.Second)
-	// Each group owns its transport and draws intervals from the same queue.
-	// Faster connections exhaust more work without changing the file layout.
-	lanes := min(budget, len(todo))
-	if p.requests == nil && len(todo) > lanes*3 {
-		todo = todo[:lanes*3]
-	}
-	plan := allocateCDNLanes(lanes, nodes, history)
 	task, _ := ctx.Value(requestTaskKey{}).(string)
-	var reportMu sync.Mutex
+	plan := allocateCDNLanes(lanes, nodes, history)
+	var live *liveCDN
+	if p.requests != nil && len(nodes) > 1 {
+		live = newLiveCDN(nodes, history, time.Now())
+	}
+	pools := make([]*dataPool, len(nodes))
 	for i, node := range nodes {
 		workers := plan[i]
+		if live != nil {
+			workers = lanes
+		}
 		if workers == 0 {
 			continue
 		}
 		pool := p.pool(priority, workers, node.url.Hostname(), node.ip)
 		pool.expireDialsAt(node.expires)
 		defer pool.close()
-		for worker := range workers {
-			wg.Go(func() {
-				consecutive := 0
-				for run.Err() == nil && time.Now().Before(minTime(refresh, node.expires)) {
-					if p.requests != nil && task != "" && worker > 0 {
-						wait, done := context.WithDeadline(run, minTime(refresh, node.expires))
-						err := p.requests.waitWorker(wait, task, worker, workers)
-						done()
-						if err != nil {
-							return
-						}
-					}
-					index := int(next.Add(1) - 1)
-					if index >= len(todo) {
-						return
-					}
-					part := todo[index]
-					reportMu.Lock()
-					retry := tried[part]
-					tried[part] = true
-					reportMu.Unlock()
-					span := f.span(part)
-					started := time.Now()
-					trial, stop := context.WithDeadline(run, minTime(node.expires, started.Add(90*time.Second)))
-					idle := time.AfterFunc(time.Hour, stop)
-					idle.Stop()
-					// Only measure upstream inactivity after the global TCP budget
-					// admits a connection. A queued Dial is not a stalled CDN.
-					reset := func() { idle.Reset(p.rangeIdle) }
-					trial = httptrace.WithClientTrace(trial, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) { reset() }})
-					var received atomic.Int64
-					writer := io.NewOffsetWriter(f.data, span.start)
-					// Count successfully written bytes only, and acquire a fresh
-					// request permit if the tail moves to another CDN node.
-					dst := activity.observe(countingRangeWriter{writer, &received}, f.initial, reset, retry)
-					var stalled atomic.Bool
-					var watchOnce sync.Once
-					var watchDone chan struct{}
-					if p.requests != nil && len(nodes) > 1 && !retry {
-						watchDone = make(chan struct{})
-						trial = httptrace.WithClientTrace(trial, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
-							watchOnce.Do(func() {
-								go func() {
-									defer close(watchDone)
-									tick := time.NewTicker(time.Second)
-									defer tick.Stop()
-									started := time.Now()
-									var previous int64
-									for {
-										select {
-										case <-trial.Done():
-											return
-										case <-tick.C:
-											written := received.Load()
-											if time.Since(started) >= 4*time.Second && next.Load() >= int64(len(todo)) && written-previous < 1<<20 && span.length()-written > 2<<20 {
-												stalled.Store(true)
-												stop()
-												return
-											}
-											previous = written
-										}
-									}
-								}()
-							})
-						}})
-					}
-					hash, redirect, err := p.readRange(trial, pool, node.url, span, f.state.Size, dst)
-					idle.Stop()
-					stop()
-					// If GotConn was never called, no watcher owns the channel.
-					if watchDone != nil {
-						watchOnce.Do(func() { close(watchDone) })
-						<-watchDone
-					}
-					saved := received.Load()
-					if err != nil && stalled.Load() && run.Err() == nil && saved > 0 && saved < span.length() {
-						for _, alternate := range nodes {
-							if nodeKey(alternate) == nodeKey(node) || time.Until(alternate.expires) < time.Second {
-								continue
-							}
-							hash, redirect, err = p.finishRangeTail(run, f, span, saved, alternate, priority, activity)
-							if err == nil && redirect == nil {
-								activity.activity.resumed.Add(saved)
-							}
-							break
-						}
-					}
-					reportMu.Lock()
-					key := nodeKey(node)
-					measure := history[key]
-					measure.Host, measure.IP = node.url.Hostname(), node.ip
-					measure.SampledAt = time.Now().UTC()
-					measure.Requests++
-					measure.DurationMS += time.Since(started).Milliseconds()
-					if err == nil && redirect == nil {
-						measure.Bytes += f.span(part).length()
-					} else {
-						measure.Failures++
-						if detail := diagnosticForLog(err); detail != nil {
-							measure.LastIssue = detail
-						}
-					}
-					if measure.Requests > 1 || len(history) < 32 {
-						history[key] = measure
-					}
-					reportMu.Unlock()
-					if err != nil || redirect != nil {
-						if err != nil && isWriteFailure(err) {
-							cancel(err)
-							return
-						}
-						failures.Add(1)
-						consecutive++
-						if consecutive >= 2 {
-							return
-						}
-						continue
-					}
-					consecutive = 0
-					if err := f.commit(part, hash); err != nil {
-						cancel(err)
-						return
-					}
-					if p.requests == nil && p.budget.higherWaiting(priority) {
-						pool.close()
-						return
+		pools[i] = pool
+	}
+	var reportMu sync.Mutex
+	workerLoop := func(worker, workers, fixed int) {
+		consecutive, previous := 0, -1
+		for run.Err() == nil && time.Now().Before(refresh) && next.Load() < int64(len(todo)) {
+			if p.requests != nil && task != "" && worker > 0 {
+				wait, done := context.WithDeadline(run, refresh)
+				err := p.requests.waitWorker(wait, task, worker, workers)
+				done()
+				if err != nil {
+					return
+				}
+			}
+			index := int(next.Add(1) - 1)
+			if index >= len(todo) {
+				return
+			}
+			assigned := fixed
+			if live != nil {
+				assigned = live.assign(time.Now(), previous)
+				if assigned < 0 {
+					return
+				}
+				if previous >= 0 && assigned != previous {
+					if active, _ := p.budget.occupancy(); active >= p.budget.limit {
+						pools[previous].close()
 					}
 				}
+				previous = assigned
+			} else if !time.Now().Before(nodes[assigned].expires) {
+				return
+			}
+			node, pool := nodes[assigned], pools[assigned]
+			part := todo[index]
+			reportMu.Lock()
+			retry := tried[part]
+			tried[part] = true
+			reportMu.Unlock()
+			span := f.span(part)
+			started := time.Now()
+			until := node.expires
+			if p.requests != nil {
+				until = minTime(refresh, until)
+			}
+			var connected atomic.Bool
+			trial, stop, reset, idled := p.cdnRangeContext(run, until, func() {
+				if live != nil && connected.CompareAndSwap(false, true) {
+					live.startBody(assigned, time.Now())
+				}
 			})
+			var received atomic.Int64
+			writer := io.NewOffsetWriter(f.data, span.start)
+			var watched io.Writer = countingRangeWriter{writer, &received}
+			if live != nil {
+				watched = observedWriter{Writer: watched, onWrite: func(n int) { live.nodes[assigned].received.Add(int64(n)) }}
+			}
+			hash, redirect, err := p.readRange(trial, pool, node.url, span, f.state.Size, activity.observe(watched, f.initial, reset, retry))
+			stop()
+			failed := err != nil || redirect != nil
+			if live != nil {
+				live.finish(assigned, connected.Load(), failed, time.Now())
+			}
+			saved := received.Load()
+			reportMu.Lock()
+			key := nodeKey(node)
+			measure := history[key]
+			measure.Host, measure.IP = node.url.Hostname(), node.ip
+			measure.SampledAt = time.Now().UTC()
+			measure.Requests++
+			measure.DurationMS += time.Since(started).Milliseconds()
+			if failed {
+				measure.Failures++
+				if detail := diagnosticForLog(err); detail != nil {
+					measure.LastIssue = detail
+				}
+			}
+			if !failed || p.requests != nil {
+				measure.Bytes += saved
+			}
+			if measure.Requests > 1 || len(history) < 32 {
+				history[key] = measure
+			}
+			reportMu.Unlock()
+			if failed && idled.Load() && p.requests != nil && run.Err() == nil && saved > 0 && saved < span.length() {
+				for _, alt := range nodes {
+					if nodeKey(alt) == key || time.Until(alt.expires) < time.Second {
+						continue
+					}
+					hash, redirect, err = p.finishRangeTail(run, f, span, saved, alt, priority, activity)
+					if err == nil && redirect == nil {
+						activity.activity.resumed.Add(saved)
+					}
+					break
+				}
+			}
+			if err != nil || redirect != nil {
+				if err != nil && isWriteFailure(err) {
+					cancel(err)
+					return
+				}
+				failures.Add(1)
+				consecutive++
+				if consecutive >= 2 {
+					return
+				}
+				continue
+			}
+			consecutive = 0
+			if err := f.commit(part, hash); err != nil {
+				cancel(err)
+				return
+			}
+			if p.requests == nil && p.budget.higherWaiting(priority) {
+				pool.close()
+				return
+			}
+		}
+	}
+	if live != nil {
+		for i := range lanes {
+			wg.Go(func() { workerLoop(i, lanes, -1) })
+		}
+	} else {
+		for i, workers := range plan {
+			for j := range workers {
+				wg.Go(func() { workerLoop(j, workers, i) })
+			}
 		}
 	}
 	wg.Wait()
 	return failures.Load(), context.Cause(run)
+}
+
+// A signed link has a deadline for starting a request. Once a connection is
+// admitted, V32 lets a responsive body finish. Only an idle timer then stops
+// a stalled response, and the caller can preserve a verified partial prefix.
+func (p *parallelEngine) cdnRangeContext(ctx context.Context, admitUntil time.Time, admitted func()) (context.Context, func(), func(), *atomic.Bool) {
+	var trial context.Context
+	var cancel context.CancelFunc
+	var admission *time.Timer
+	if p.requests == nil {
+		trial, cancel = context.WithDeadline(ctx, minTime(admitUntil, time.Now().Add(90*time.Second)))
+	} else {
+		trial, cancel = context.WithCancel(ctx)
+		admission = time.AfterFunc(time.Until(admitUntil), cancel)
+	}
+	idled := new(atomic.Bool)
+	idle := time.AfterFunc(time.Hour, func() { idled.Store(true); cancel() })
+	idle.Stop()
+	reset := func() { idle.Reset(p.rangeIdle) }
+	trial = httptrace.WithClientTrace(trial, &httptrace.ClientTrace{GotConn: func(httptrace.GotConnInfo) {
+		if admission != nil {
+			admission.Stop()
+		}
+		admitted()
+		reset()
+	}})
+	stop := func() {
+		cancel()
+		if admission != nil {
+			admission.Stop()
+		}
+		idle.Stop()
+	}
+	return trial, stop, reset, idled
 }
 
 type countingRangeWriter struct {
@@ -760,9 +803,9 @@ func (p *parallelEngine) finishRangeTail(ctx context.Context, f *rangeFile, span
 	pool := p.pool(priority, 1, alt.url.Hostname(), alt.ip)
 	defer pool.close()
 	pool.expireDialsAt(alt.expires)
-	trial, cancel := context.WithDeadline(ctx, minTime(alt.expires, time.Now().Add(30*time.Second)))
-	defer cancel()
-	_, redirect, err := p.readRange(trial, pool, alt.url, tail, f.state.Size, activity.observe(io.NewOffsetWriter(f.data, tail.start), f.initial, nil, true))
+	trial, stop, reset, _ := p.cdnRangeContext(ctx, minTime(alt.expires, time.Now().Add(30*time.Second)), func() {})
+	defer stop()
+	_, redirect, err := p.readRange(trial, pool, alt.url, tail, f.state.Size, activity.observe(io.NewOffsetWriter(f.data, tail.start), f.initial, reset, true))
 	if err != nil || redirect != nil {
 		return "", redirect, err
 	}

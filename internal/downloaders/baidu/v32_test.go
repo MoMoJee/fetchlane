@@ -4,6 +4,8 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -255,5 +257,54 @@ func TestSingleParentSelectionLandsAtAttemptRootAndRestoresLogicalPaths(t *testi
 	}
 	if _, err := m.Selection.localPath(remote, remote+"/wrong/one"); err == nil {
 		t.Fatal("accepted nested landed path in flat mapping")
+	}
+}
+
+func Test20013ConfirmsOnlyTheAuthorizedAttemptWithoutResubmit(t *testing.T) {
+	remote := cliInbox + "/1234567890abcdef1234567890abcdef"
+	var listing, cli atomic.Int32
+	api := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		listing.Add(1)
+		query := r.URL.Query()
+		if query.Get("method") != "list" {
+			t.Errorf("unexpected method %s", query.Get("method"))
+			w.WriteHeader(400)
+			return
+		}
+		switch query.Get("dir") {
+		case cliInbox:
+			_ = json.NewEncoder(w).Encode(map[string]any{"errno": 0, "list": []map[string]any{{"path": remote, "isdir": 1, "fs_id": 42}}})
+		case remote:
+			_ = json.NewEncoder(w).Encode(map[string]any{"errno": 0, "list": []map[string]any{{"path": remote + "/file", "isdir": 0, "fs_id": 43, "size": 123}}})
+		default:
+			t.Errorf("unexpected directory %s", query.Get("dir"))
+			w.WriteHeader(400)
+		}
+	}))
+	defer api.Close()
+	c, err := NewClient("fixture-token", cliInbox, "pan.baidu.com test", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.base = api.URL
+	a := NewParallelAdapter(c, "fixture", "", t.TempDir(), false, false)
+	original := &httpapi.Problem{Status: 502, Code: 20013, Errno: json.RawMessage(`20013`), RawMessage: "scene: mkdir check: file list"}
+	a.execute = func(_ context.Context, _ time.Duration, _ []string, args ...string) (json.RawMessage, error) {
+		if args[0] != "mkdir" || args[1] != remote || cli.Add(1) != 1 {
+			t.Errorf("unexpected CLI action %v", args)
+		}
+		return nil, original
+	}
+	if err := a.makeTransferDirectory(t.Context(), remote); err != nil {
+		t.Fatal(err)
+	}
+	if a.confirmTransferDirectory(t.Context(), "/outside/unmanaged") {
+		t.Fatal("accepted an unmanaged path")
+	}
+	entry := shareChild{ID: "21", Relative: "file", Size: 123}
+	m := cliManifest{TransferStarted: true, Selection: &shareTransfer{Expected: []shareChild{entry}, Pending: []shareChild{entry}, Problem: original}}
+	missing, landed, err := a.confirmShareBatch(t.Context(), &m, remote, nil)
+	if err != nil || len(missing) != 0 || len(landed) != 1 || landed[0].Path != remote+"/file" || cli.Load() != 1 || listing.Load() != 2 {
+		t.Fatalf("missing=%v landed=%v cli=%d list=%d err=%v", missing, landed, cli.Load(), listing.Load(), err)
 	}
 }

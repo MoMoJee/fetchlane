@@ -4,6 +4,7 @@ package tasks
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
@@ -161,3 +162,54 @@ func TestFullAllocationRejectsFastProbeWithSlowTail(t *testing.T) {
 		t.Fatal("FIEMAP logical gap accepted", err)
 	}
 }
+
+func TestSequentialWritesKeepSlotsBusyAcrossTasks(t *testing.T) {
+	queue := newSequenceQueue()
+	const chunk = 3 * sequentialBlock
+	data := make([]byte, chunk)
+	digest := sha256.Sum256(data)
+	request := downloaders.RangeChunk{Length: chunk, SHA256: hex.EncodeToString(digest[:])}
+	first := make(chan struct{}, 3)
+	second := make(chan struct{}, 3)
+	drain := make(chan struct{})
+	var once sync.Once
+	unblock := func() { once.Do(func() { close(drain) }) }
+	defer unblock()
+	task := func(began chan struct{}) *sequenceBatch {
+		return &sequenceBatch{queue: queue, allocated: chunk, direct: testSequenceWriter(func(buf []byte, _ int64) (int, error) {
+			began <- struct{}{}
+			<-drain
+			return len(buf), nil
+		})}
+	}
+	run, stop := context.WithTimeout(t.Context(), 3*time.Second)
+	defer stop()
+	done := make(chan error, 2)
+	start := func(b *sequenceBatch) {
+		go func() { _, err := b.appendRange(run, bytes.NewReader(data), request, chunk); done <- err }()
+	}
+	start(task(first))
+	for range 3 {
+		select {
+		case <-first:
+		case <-run.Done():
+			t.Fatal("first task did not use its slots")
+		}
+	}
+	start(task(second))
+	select {
+	case <-second:
+	case <-run.Done():
+		t.Fatal("a second task waited for the first task's writes to drain")
+	}
+	unblock()
+	for range 2 {
+		if err := <-done; err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+type testSequenceWriter func([]byte, int64) (int, error)
+
+func (f testSequenceWriter) WriteAt(p []byte, off int64) (int, error) { return f(p, off) }

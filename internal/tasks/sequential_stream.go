@@ -12,11 +12,21 @@ import (
 	"path/filepath"
 	"slices"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
 )
+
+type sequenceQueue struct {
+	verify, writes, placement chan struct{}
+	appendMu                  sync.Mutex
+}
+
+func newSequenceQueue() *sequenceQueue {
+	return &sequenceQueue{verify: make(chan struct{}, 16), writes: make(chan struct{}, 6), placement: make(chan struct{}, 1)}
+}
 
 type sequenceBatch struct {
 	work            work
@@ -31,7 +41,6 @@ type sequenceBatch struct {
 	allocated, next int64
 	indexed         atomic.Int64
 	received        atomic.Int64
-	writeTurns      atomic.Int64
 }
 
 func (s Service) openSequentialBatch(ctx context.Context, w work, outputs []downloaders.Output) (func(context.Context, downloaders.RangeStream) error, func() error, error) {
@@ -81,7 +90,7 @@ func (s Service) openSequentialBatch(ctx context.Context, w work, outputs []down
 				started := time.Now()
 				finishErr = errors.Join(b.file.Truncate(b.next), b.file.Sync())
 				if finishErr == nil {
-					slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_batch_synced", "bytes", b.received.Load(), "files", b.indexed.Load(), "write_turns", b.writeTurns.Load(), "sync_ms", time.Since(started).Milliseconds())
+					slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_batch_synced", "bytes", b.received.Load(), "files", b.indexed.Load(), "sync_ms", time.Since(started).Milliseconds())
 				}
 			}
 			finishErr = errors.Join(finishErr, b.file.Close())
@@ -118,7 +127,7 @@ func (b *sequenceBatch) sampleWrites(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_write_progress", "bytes", b.received.Load(), "write_slots", len(b.queue.writes), "verification_slots", len(b.queue.verify), "write_turns", b.writeTurns.Load())
+			slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_write_progress", "bytes", b.received.Load(), "write_slots", len(b.queue.writes), "verification_slots", len(b.queue.verify))
 		}
 	}
 }
@@ -302,7 +311,41 @@ func (b *sequenceBatch) appendRange(ctx context.Context, source io.ReaderAt, chu
 	if !strings.EqualFold(chunk.SHA256, hex.EncodeToString(sum[:])) {
 		return sequentialExtent{}, downloaders.ErrInvalidOutput
 	}
-	return b.queue.write(ctx, b, buf, chunk)
+	b.queue.appendMu.Lock()
+	if err := ctx.Err(); err != nil {
+		b.queue.appendMu.Unlock()
+		return sequentialExtent{}, err
+	}
+	offset := b.next
+	if offset > b.allocated-padded {
+		b.queue.appendMu.Unlock()
+		return sequentialExtent{}, downloaders.ErrInvalidOutput
+	}
+	b.next += padded
+	extent := sequentialExtent{chunk.Offset, offset, chunk.Length, chunk.SHA256}
+	// Reserve offsets after verification. Enqueue adjacent writes in the same
+	// order while six worker slots issue I/O independently of checksum work.
+	var wg sync.WaitGroup
+	faults := make([]error, (len(buf)-1)/sequentialBlock+1)
+	for start := 0; start < len(buf); start += sequentialBlock {
+		b.queue.writes <- struct{}{}
+		wg.Go(func() {
+			defer func() { <-b.queue.writes }()
+			data := buf[start:min(len(buf), start+sequentialBlock)]
+			n, err := b.direct.WriteAt(data, offset+int64(start))
+			if err == nil && n != len(data) {
+				err = io.ErrShortWrite
+			}
+			faults[start/sequentialBlock] = err
+		})
+	}
+	b.queue.appendMu.Unlock()
+	wg.Wait()
+	err = errors.Join(faults...)
+	if err == nil {
+		b.received.Add(chunk.Length)
+	}
+	return extent, err
 }
 
 func savePreparedOutput(root *os.Root, rel string, receipt preparedOutput) error {

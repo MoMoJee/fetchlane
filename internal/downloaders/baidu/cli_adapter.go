@@ -474,6 +474,41 @@ func localCLIPath(base, cloudPath string) (string, error) {
 }
 
 func (a *CLIAdapter) listFiles(ctx context.Context, base string) ([]cliFile, error) {
+	return a.listCloudFiles(ctx, base, false)
+}
+
+func (a *CLIAdapter) listTransferPage(ctx context.Context, parent string, offset, limit int, preferOAuth bool) ([]cliFile, error) {
+	authorized := a.official != nil && a.official.api.inRoot(parent) && a.official.api.inTransferInbox(parent)
+	if authorized && preferOAuth {
+		check, stop := context.WithTimeout(ctx, 3*time.Second)
+		files, err := a.official.api.listTransferPage(check, parent, offset, limit)
+		stop()
+		if err == nil {
+			return files, nil
+		}
+	}
+	data, err := a.execute(ctx, 45*time.Second, nil, "ls", parent, "--limit", fmt.Sprint(limit), "--start", fmt.Sprint(offset))
+	if err != nil {
+		var native *httpapi.Problem
+		if authorized && !preferOAuth && errors.As(err, &native) && nativeNumber(native.Errno) == "20013" {
+			return a.official.api.listTransferPage(ctx, parent, offset, limit)
+		}
+		return nil, err
+	}
+	var files []cliFile
+	if json.Unmarshal(data, &files) == nil {
+		return files, nil
+	}
+	var wrapper struct {
+		Files []cliFile `json:"files"`
+	}
+	if json.Unmarshal(data, &wrapper) != nil || wrapper.Files == nil {
+		return nil, httpapi.NewProblem(502, "baidu_list_response", "bdpan returned invalid file metadata")
+	}
+	return wrapper.Files, nil
+}
+
+func (a *CLIAdapter) listCloudFiles(ctx context.Context, base string, preferOAuth bool) ([]cliFile, error) {
 	queue := []string{base}
 	var files []cliFile
 	seen := map[string]bool{}
@@ -481,27 +516,9 @@ func (a *CLIAdapter) listFiles(ctx context.Context, base string) ([]cliFile, err
 		parent := queue[i]
 		for offset := 0; ; {
 			const pageSize = 1000
-			data, err := a.execute(ctx, 45*time.Second, nil, "ls", parent, "--limit", fmt.Sprint(pageSize), "--start", fmt.Sprint(offset))
-			var page []cliFile
+			page, err := a.listTransferPage(ctx, parent, offset, pageSize, preferOAuth)
 			if err != nil {
-				var native *httpapi.Problem
-				if a.official == nil || !errors.As(err, &native) || nativeNumber(native.Errno) != "20013" || !a.official.api.inRoot(parent) || !a.official.api.inTransferInbox(parent) {
-					return nil, err
-				}
-				page, err = a.official.api.listTransferPage(ctx, parent, offset, pageSize)
-				if err != nil {
-					return nil, err
-				}
-			} else {
-				if json.Unmarshal(data, &page) != nil {
-					var wrapper struct {
-						Files []cliFile `json:"files"`
-					}
-					if json.Unmarshal(data, &wrapper) != nil || wrapper.Files == nil {
-						return nil, httpapi.NewProblem(502, "baidu_list_response", "bdpan returned invalid file metadata")
-					}
-					page = wrapper.Files
-				}
+				return nil, err
 			}
 			if offset == 0 && len(page) == 1 && page[0].Dir && page[0].Path == parent {
 				break

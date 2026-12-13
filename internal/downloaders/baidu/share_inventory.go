@@ -287,6 +287,9 @@ func (a *CLIAdapter) makeTransferDirectory(ctx context.Context, remote string) e
 			// directory listing still has to prove the expected contents.
 			return nil
 		case "20013":
+			if a.confirmTransferDirectory(ctx, remote) {
+				return nil
+			}
 			if retry == 2 {
 				return err
 			}
@@ -297,6 +300,37 @@ func (a *CLIAdapter) makeTransferDirectory(ctx context.Context, remote string) e
 			return err
 		}
 	}
+}
+
+// A failed CLI preflight can be followed by a read-only, directory-scoped
+// OAuth check. Only an exact directory match can skip an idempotent mkdir.
+func (a *CLIAdapter) confirmTransferDirectory(ctx context.Context, remote string) bool {
+	if a.official == nil {
+		return false
+	}
+	api := a.official.api
+	parent := path.Dir(remote)
+	if !api.inRoot(remote) || !api.inTransferInbox(parent) {
+		return false
+	}
+	check, stop := context.WithTimeout(ctx, 3*time.Second)
+	defer stop()
+	const limit = 1000
+	for offset := 0; offset < 10000; offset += limit {
+		page, err := api.listTransferPage(check, parent, offset, limit)
+		if err != nil {
+			return false
+		}
+		for _, entry := range page {
+			if entry.Dir && entry.Path == remote {
+				return true
+			}
+		}
+		if len(page) < limit {
+			break
+		}
+	}
+	return false
 }
 
 func (a *CLIAdapter) submitShareBatch(ctx context.Context, source downloaders.Source, secrets []string, j *cliJob, folder *os.Root, m *cliManifest, remote string) error {
@@ -361,8 +395,13 @@ func (a *CLIAdapter) confirmShareBatch(ctx context.Context, m *cliManifest, remo
 	x := m.Selection
 	run, cancel := context.WithTimeout(ctx, 55*time.Second)
 	defer cancel()
+	preferOAuth := x.Problem != nil && nativeNumber(x.Problem.Errno) == "20013"
+	delay := 300 * time.Millisecond
+	if preferOAuth {
+		delay = time.Second
+	}
 	for {
-		landed, err := a.listFiles(run, remote)
+		landed, err := a.listCloudFiles(run, remote, preferOAuth)
 		if err != nil && run.Err() == nil {
 			if x.Problem != nil {
 				return nil, nil, x.Problem
@@ -386,7 +425,7 @@ func (a *CLIAdapter) confirmShareBatch(ctx context.Context, m *cliManifest, remo
 				return nil, nil, x.Problem
 			}
 		}
-		if err := waitUntil(run, time.Now().Add(300*time.Millisecond)); err != nil {
+		if err := waitUntil(run, time.Now().Add(delay)); err != nil {
 			if ctx.Err() != nil {
 				return nil, nil, ctx.Err()
 			}
