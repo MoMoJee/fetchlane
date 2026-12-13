@@ -418,6 +418,12 @@ func (s Service) process(ctx context.Context, w work) error {
 			return err
 		}
 	}
+	if w.backend == "baidu" && (w.state == "queued" || w.job == "" || w.state == "reconciling" || w.state == "running") {
+		if err := s.DB.QueryRowContext(ctx, `SELECT COALESCE((SELECT priority FROM user_policies WHERE user_id=?),0)`, w.owner).Scan(&attempt.Priority); err != nil {
+			return err
+		}
+	}
+
 	attempt.ReserveBytes = func(ctx context.Context, size int64) error {
 		tx, err := s.DB.BeginTx(ctx, nil)
 		if err != nil {
@@ -474,7 +480,7 @@ func (s Service) process(ctx context.Context, w work) error {
 	if w.state == "cancel_requested" {
 		status, err := adapter.Query(ctx, w.job)
 		missing := errors.Is(err, downloaders.ErrJobMissing)
-		confirmedMissing := missing && (w.ack || budgetStop(w.reason))
+		confirmedMissing := missing && (w.ack || budgetStop(w.reason) || w.backend == "baidu")
 		if missing && !confirmedMissing && w.reason == "failover_stopping" && (w.backend == "xunlei" || w.backend == "aria2") {
 			// These two adapters reconcile by read-only attempt identity. This
 			// also closes a crash between native cancellation and its local ack.
@@ -561,7 +567,7 @@ func (s Service) observe(ctx context.Context, w work, o downloaders.Observation,
 	if count, ok := received.(int64); ok {
 		receivedCount = count
 	}
-	if next == "running" && w.requested == "" {
+	if next == "running" && w.requested == "" && (o.NativeState != "transferring" && o.NativeState != "waiting_transfer" && o.NativeState != "verifying") {
 		var last int64
 		if err := tx.QueryRowContext(ctx, `UPDATE tasks SET progress_at=CASE WHEN ? > progress_high OR ?>received_high THEN ? ELSE COALESCE(progress_at,?) END,progress_high=max(progress_high,?),received_high=max(received_high,?) WHERE id=? AND attempt_id=? RETURNING progress_at`, o.Progress, receivedCount, now.Unix(), now.Unix(), o.Progress, receivedCount, w.id, w.attempt).Scan(&last); err != nil {
 			return err

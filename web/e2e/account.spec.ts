@@ -180,7 +180,7 @@ test('E17 renders the full native errno and raw text as text', async ({ page }) 
   await page.route('**/api/v1/tasks/native-error', (route) =>
     route.fulfill({
       contentType: 'application/json',
-      body: '{"id":"native-error","status":"failed","progress":0,"error":{"code":9007199254740993,"errno":-310,"http_status":402,"raw_message":"<b>native error</b>"}}',
+      body: '{"id":"native-error","status":"failed","progress":0,"error":{"code":9007199254740993,"errno":-310,"http_status":402,"hitcode":102,"upstream_request_id":9223372036854776007,"raw_message":"<b>native error</b>"}}',
     }),
   );
   await page.goto('/tasks/native-error');
@@ -188,6 +188,8 @@ test('E17 renders the full native errno and raw text as text', async ({ page }) 
   await expect(issue).toContainText('9007199254740993');
   await expect(issue).toContainText('errno -310');
   await expect(issue).toContainText('HTTP 402');
+  await expect(issue).toContainText('hitcode 102');
+  await expect(issue).toContainText('9223372036854776007');
   await expect(issue).toContainText('<b>native error</b>');
   await expect(issue.locator('b')).toHaveCount(0);
 });

@@ -52,10 +52,19 @@ export function LogTable({
   );
 }
 
+const baiduPhases: Record<string, string> = {
+  transferring: '转存中',
+  waiting_transfer: '等待百度处理',
+  verifying: '校验中',
+  cli_downloading: '使用百度 CLI 下载',
+};
+
 export function taskState(task: Task) {
   if (task.queue_reason === 'failover_stopping') return '切换中';
   if (task.status === 'running' && ['PHASE_TYPE_PAUSED', 'paused'].includes(task.native_state ?? ''))
     return '已暂停';
+  if (task.status === 'running' && task.downloader_id === 'baidu' && task.native_state && baiduPhases[task.native_state])
+    return baiduPhases[task.native_state];
   if (task.status === 'ready' && task.primary_file_id) return '可取回';
   return stateNames[task.status] ?? task.status;
 }

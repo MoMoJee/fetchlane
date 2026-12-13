@@ -141,7 +141,17 @@ func serve(settings config.Settings) error {
 		if b.CLIPath != "" {
 			engines[1].Account = baidu.CLI{Path: b.CLIPath, Config: b.CLIConfig}
 		}
-		if b.Enabled && b.CLIPath != "" {
+		if b.Enabled && b.ParallelDownload {
+			client, err := baidu.NewOAuthClient(os.Getenv(b.AccessTokenEnv), b.OAuthTokenFile, b.AppRoot, b.UserAgent, nil)
+			if err != nil {
+				return err
+			}
+			engines[1].Adapter = baidu.NewParallelAdapter(client, b.CLIPath, b.CLIConfig, settings.Storage.SSD.Path, b.CLICleanup, b.CLIDownloadFallback)
+			engines[1].Kinds = []string{"baidu_path", "baidu_file_id"}
+			if b.CLIPath != "" {
+				engines[1].Kinds = append(engines[1].Kinds, "baidu_share")
+			}
+		} else if b.Enabled && b.CLIPath != "" {
 			engines[1].Adapter = baidu.NewCLIAdapter(b.CLIPath, b.CLIConfig, settings.Storage.SSD.Path, b.CLICleanup)
 			engines[1].Kinds = []string{"baidu_share"}
 		} else if b.Enabled {
@@ -153,7 +163,7 @@ func serve(settings config.Settings) error {
 				}
 				broker = provider
 			}
-			client, err := baidu.NewClient(os.Getenv(b.AccessTokenEnv), b.AppRoot, b.UserAgent, broker)
+			client, err := baidu.NewOAuthClient(os.Getenv(b.AccessTokenEnv), b.OAuthTokenFile, b.AppRoot, b.UserAgent, broker)
 			if err != nil {
 				return err
 			}

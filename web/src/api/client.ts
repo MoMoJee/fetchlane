@@ -2,7 +2,7 @@ import { isLosslessNumber, parse } from 'lossless-json';
 import type { components } from './generated';
 
 export type Session = components['schemas']['Session'];
-export type Issue = { code?: unknown; errno?: unknown; http_status?: unknown; raw_message?: string; source?: string };
+export type Issue = { code?: unknown; errno?: unknown; http_status?: unknown; hitcode?: unknown; upstream_request_id?: unknown; raw_message?: string; source?: string };
 
 export class ApiError extends Error {
   constructor(readonly status: number, readonly issue: Issue) {
@@ -31,7 +31,7 @@ export async function api<T>(path: string, options: RequestInit = {}): Promise<T
   }
   if (response.status === 204) return undefined as T;
   const text = await response.text();
-  return parse(text, (key, value) => isLosslessNumber(value) && !['code', 'errno'].includes(key) ? Number(value) : value) as T;
+  return parse(text, (key, value) => isLosslessNumber(value) && !['code', 'errno', 'hitcode', 'upstream_request_id'].includes(key) ? Number(value) : value) as T;
 }
 
 export function readBuild(signal?: AbortSignal) {

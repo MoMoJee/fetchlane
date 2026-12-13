@@ -13,15 +13,17 @@ import (
 )
 
 type Problem struct {
-	Status     int    `json:"-"`
-	Code       any    `json:"code"`
-	RawMessage string `json:"raw_message,omitempty"`
-	Source     string `json:"source"`
-	HTTPStatus int    `json:"http_status,omitempty"`
-	Errno      any    `json:"errno,omitempty"`
-	TaskID     string `json:"task_id,omitempty"`
-	RequestID  string `json:"request_id,omitempty"`
-	Retryable  bool   `json:"retryable"`
+	Status            int             `json:"-"`
+	Code              any             `json:"code"`
+	RawMessage        string          `json:"raw_message,omitempty"`
+	Source            string          `json:"source"`
+	HTTPStatus        int             `json:"http_status,omitempty"`
+	Errno             any             `json:"errno,omitempty"`
+	UpstreamRequestID json.RawMessage `json:"upstream_request_id,omitempty"`
+	HitCode           json.RawMessage `json:"hitcode,omitempty"`
+	TaskID            string          `json:"task_id,omitempty"`
+	RequestID         string          `json:"request_id,omitempty"`
+	Retryable         bool            `json:"retryable"`
 }
 
 func (p *Problem) Error() string { return fmt.Sprintf("%s: %v: %s", p.Source, p.Code, p.RawMessage) }
