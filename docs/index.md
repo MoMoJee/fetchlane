@@ -1,6 +1,6 @@
 # 文档索引
 
-> 最近核对 2026-12-15 · 最近一次[正式发布记录](changelog/2026-12-14-10-download-time-savings.md#正式发布)对应 `500318ac`。各专题分别标明代码能力和现场验收范围。
+> 最近核对 2026-12-15 · 最近一次[正式发布记录](changelog/2026-12-14-10-download-time-savings.md#对照修正发布)对应 `5bc510ef`。各专题分别标明代码能力和现场验收范围。
 
 从 [README](../README.md) 开始使用。开发接口见 [OpenAPI](../api/openapi.yaml) 和[数据与 API 契约](plan/first-release/backend-contracts.md)，部署从[运行配置与初始化](operations/runtime-contract.md)开始。
 
