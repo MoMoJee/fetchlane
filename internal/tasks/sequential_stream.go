@@ -2,9 +2,9 @@ package tasks
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"hash/crc32"
 	"io"
 	"log/slog"
 	"math"
@@ -17,15 +17,24 @@ import (
 	"time"
 
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
+	"github.com/MoMoJee/fetchlane/internal/rangehash"
 )
 
+// Reserve whole transfer units for new writes only. Readers keep accepting
+// legacy 4 KiB alignment. A short file tail must not misalign the next file.
+func alignedOutput(n int64) int64 {
+	const unit = 256 << 10
+	return (n + unit - 1) &^ (unit - 1)
+}
+
 type sequenceQueue struct {
-	verify, writes, placement chan struct{}
-	appendMu                  sync.Mutex
+	verify            writeAdmission
+	writes, placement chan struct{}
+	appendMu          sync.Mutex
 }
 
 func newSequenceQueue() *sequenceQueue {
-	return &sequenceQueue{verify: make(chan struct{}, 16), writes: make(chan struct{}, 6), placement: make(chan struct{}, 1)}
+	return &sequenceQueue{writes: make(chan struct{}, 12), placement: make(chan struct{}, 1)}
 }
 
 type sequenceBatch struct {
@@ -39,6 +48,7 @@ type sequenceBatch struct {
 	direct          io.WriterAt
 	closeDirect     func()
 	allocated, next int64
+	buffers         chan mappedBlock
 	indexed         atomic.Int64
 	received        atomic.Int64
 }
@@ -58,7 +68,7 @@ func (s Service) openSequentialBatch(ctx context.Context, w work, outputs []down
 		if out.Size < minSequentialSize || out.Size > (maxSequentialIndex/256)*(16<<20) {
 			continue
 		}
-		temp := alignedRange(out.Size)
+		temp := alignedOutput(out.Size)
 		if temp > math.MaxInt64-total {
 			return nil, nil, downloaders.ErrInvalidOutput
 		}
@@ -73,11 +83,15 @@ func (s Service) openSequentialBatch(ctx context.Context, w work, outputs []down
 		return nil, nil, err
 	}
 	run, stop := s.monitorPublish(ctx, w)
-	b := &sequenceBatch{work: w, queue: s.sequentialPublish, root: root, directory: filepath.Join(w.attempt, ".fetchlane-v31"), ready: make(chan struct{}), allocated: total}
+	b := &sequenceBatch{work: w, queue: s.sequentialPublish, root: root, directory: filepath.Join(w.attempt, ".fetchlane-v31"), ready: make(chan struct{}), allocated: total, buffers: make(chan mappedBlock, 16)}
 	go b.allocate(run)
 	sampled := make(chan struct{})
 	go func() { defer close(sampled); b.sampleWrites(run) }()
 	closeBatch := func() error {
+		for len(b.buffers) > 0 {
+			block := <-b.buffers
+			block.free()
+		}
 		stop()
 		<-sampled
 		<-b.ready
@@ -127,7 +141,7 @@ func (b *sequenceBatch) sampleWrites(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_write_progress", "bytes", b.received.Load(), "write_slots", len(b.queue.writes), "verification_slots", len(b.queue.verify))
+			slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_write_progress", "bytes", b.received.Load(), "write_slots", len(b.queue.writes), "verification_slots", b.queue.verify.count())
 		}
 	}
 }
@@ -288,27 +302,66 @@ func (b *sequenceBatch) stage(ctx context.Context, stream downloaders.RangeStrea
 	return nil
 }
 
+// Full-size buffers belong to this batch only. The release callback is kept
+// with the mapping so cancellation and short writes follow the same cleanup.
+type mappedBlock struct {
+	data []byte
+	free func()
+}
+
+func (b *sequenceBatch) borrow(n int) ([]byte, func(), error) {
+	if b.buffers == nil || n != 16<<20 {
+		return sequentialBuffer(n)
+	}
+	var block mappedBlock
+	select {
+	case block = <-b.buffers:
+	default:
+		data, release, err := sequentialBuffer(n)
+		if err != nil {
+			return nil, nil, err
+		}
+		block = mappedBlock{data, release}
+	}
+	return block.data, func() {
+		select {
+		case b.buffers <- block:
+		default:
+			block.free()
+		}
+	}, nil
+}
+
+func validStagedRange(chunk downloaders.RangeChunk, data []byte) bool {
+	if chunk.StagingCRC != nil {
+		return crc32.Checksum(data, crc32.MakeTable(crc32.Castagnoli)) == *chunk.StagingCRC
+	}
+	sum := rangehash.Sum256(data)
+	return strings.EqualFold(chunk.SHA256, hex.EncodeToString(sum[:]))
+}
+
 func (b *sequenceBatch) appendRange(ctx context.Context, source io.ReaderAt, chunk downloaders.RangeChunk, size int64) (sequentialExtent, error) {
 	if chunk.Offset < 0 || chunk.Offset%sequentialAlignment != 0 || chunk.Length <= 0 || chunk.Length > 32<<20 || chunk.Offset > size-chunk.Length {
 		return sequentialExtent{}, downloaders.ErrInvalidOutput
 	}
-	select {
-	case b.queue.verify <- struct{}{}:
-	case <-ctx.Done():
-		return sequentialExtent{}, ctx.Err()
+	if err := b.queue.verify.acquire(ctx, b.work.attempt, chunk.Length); err != nil {
+		return sequentialExtent{}, err
 	}
-	defer func() { <-b.queue.verify }()
-	padded := alignedRange(chunk.Length)
-	buf, free, err := sequentialBuffer(int(padded))
+	defer b.queue.verify.release()
+	if err := ctx.Err(); err != nil {
+		return sequentialExtent{}, err
+	}
+	padded := alignedOutput(chunk.Length)
+	buf, free, err := b.borrow(int(padded))
 	if err != nil {
 		return sequentialExtent{}, err
 	}
 	defer free()
+	clear(buf[chunk.Length:])
 	if _, err := source.ReadAt(buf[:chunk.Length], chunk.Offset); err != nil {
 		return sequentialExtent{}, err
 	}
-	sum := sha256.Sum256(buf[:chunk.Length])
-	if !strings.EqualFold(chunk.SHA256, hex.EncodeToString(sum[:])) {
+	if !validStagedRange(chunk, buf[:chunk.Length]) {
 		return sequentialExtent{}, downloaders.ErrInvalidOutput
 	}
 	b.queue.appendMu.Lock()
@@ -324,7 +377,7 @@ func (b *sequenceBatch) appendRange(ctx context.Context, source io.ReaderAt, chu
 	b.next += padded
 	extent := sequentialExtent{chunk.Offset, offset, chunk.Length, chunk.SHA256}
 	// Reserve offsets after verification. Enqueue adjacent writes in the same
-	// order while six worker slots issue I/O independently of checksum work.
+	// order while worker slots issue I/O independently of checksum work.
 	var wg sync.WaitGroup
 	faults := make([]error, (len(buf)-1)/sequentialBlock+1)
 	for start := 0; start < len(buf); start += sequentialBlock {

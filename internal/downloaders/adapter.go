@@ -44,6 +44,9 @@ type Attempt struct {
 }
 
 type RangeChunk struct {
+	// StagingCRC is a transient check of local I/O for fresh full ranges only.
+	// Never serialized. Resumed and stitched ranges use SHA256 on both reads.
+	StagingCRC     *uint32
 	Offset, Length int64
 	SHA256         string
 }

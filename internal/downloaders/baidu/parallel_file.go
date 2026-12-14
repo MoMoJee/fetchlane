@@ -7,6 +7,8 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"hash"
+	"hash/crc32"
 	"io"
 	"net/http/httptrace"
 	"net/netip"
@@ -117,12 +119,15 @@ func (r *rangeFile) initial() {
 	}
 }
 func (r *rangeFile) commit(i int, hash string) error {
+	return r.commitChecked(i, hash, nil)
+}
+func (r *rangeFile) commitChecked(i int, hash string, check *uint32) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
 	r.state.Parts[i] = hash
 	if r.notify != nil {
 		span := r.span(i)
-		r.completed = append(r.completed, downloaders.RangeChunk{Offset: span.start, Length: span.length(), SHA256: hash})
+		r.completed = append(r.completed, downloaders.RangeChunk{Offset: span.start, Length: span.length(), SHA256: hash, StagingCRC: check})
 		select {
 		case r.notify <- struct{}{}:
 		default:
@@ -676,7 +681,15 @@ func (p *parallelEngine) runCDNWithLanes(ctx context.Context, f *rangeFile, meta
 			if live != nil {
 				watched = observedWriter{Writer: watched, onWrite: func(n int) { live.nodes[assigned].received.Add(int64(n)) }}
 			}
-			hash, redirect, err := p.readRange(trial, pool, node.url, span, f.state.Size, activity.observe(watched, f.initial, reset, retry))
+			var dst io.Writer = watched
+			// Keep SHA-256 for the checkpoint and publication index. Reuse that digest
+			// when a transient CRC32C confirms that SSD staging preserved the bytes.
+			var check hash.Hash32
+			if f.notify != nil {
+				check = crc32.New(crc32.MakeTable(crc32.Castagnoli))
+				dst = io.MultiWriter(watched, check)
+			}
+			hash, redirect, err := p.readRange(trial, pool, node.url, span, f.state.Size, activity.observe(dst, f.initial, reset, retry))
 			stop()
 			failed := err != nil || redirect != nil
 			if live != nil {
@@ -728,7 +741,12 @@ func (p *parallelEngine) runCDNWithLanes(ctx context.Context, f *rangeFile, meta
 				continue
 			}
 			consecutive = 0
-			if err := f.commit(part, hash); err != nil {
+			var stagingCRC *uint32
+			if !failed && check != nil {
+				value := check.Sum32()
+				stagingCRC = &value
+			}
+			if err := f.commitChecked(part, hash, stagingCRC); err != nil {
 				cancel(err)
 				return
 			}

@@ -2,7 +2,6 @@ package baidu
 
 import (
 	"context"
-	"crypto/sha256"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -18,6 +17,7 @@ import (
 	"time"
 
 	"github.com/MoMoJee/fetchlane/internal/httpapi"
+	"github.com/MoMoJee/fetchlane/internal/rangehash"
 )
 
 const rangeBytes int64 = 32 << 20
@@ -92,8 +92,8 @@ func (p *parallelEngine) readRange(ctx context.Context, client *dataPool, target
 	if reply.Header.Get("Content-Range") != expected || (reply.ContentLength >= 0 && reply.ContentLength != r.length()) || (reply.Header.Get("Content-Encoding") != "" && reply.Header.Get("Content-Encoding") != "identity") {
 		return "", nil, rangeProblem("baidu_range", "Baidu returned a different byte interval or length")
 	}
-	hash := sha256.New()
-	n, err := io.CopyBuffer(io.MultiWriter(dst, hash), io.LimitReader(sharedBudget.reader(ctx, reply.Body), r.length()), make([]byte, 256<<10))
+	hash := rangehash.New()
+	n, err := copyRangeBody(dst, sharedBudget.reader(ctx, reply.Body), hash, r.length())
 	if err != nil {
 		return "", nil, err
 	}
@@ -105,6 +105,54 @@ func (p *parallelEngine) readRange(ctx context.Context, client *dataPool, target
 		return "", nil, rangeProblem("baidu_range_length", "Baidu returned more bytes than the requested Range")
 	}
 	return hex.EncodeToString(hash.Sum(nil)), nil, nil
+}
+
+var rangeBuffers = sync.Pool{New: func() any { return new([256 << 10]byte) }}
+
+// Fill a disk block directly from TLS records. The idle clock and progress
+// counter must see every read, including a partial block before a stalled peer.
+// Flush the prefix on read errors so byte counts used by tail retries stay exact.
+func copyRangeBody(dst io.Writer, src io.Reader, digest io.Writer, size int64) (int64, error) {
+	observed, tracked := dst.(observedWriter)
+	if tracked {
+		dst = observed.Writer
+	}
+	block := rangeBuffers.Get().(*[256 << 10]byte)
+	defer rangeBuffers.Put(block)
+	var total int64
+	for total < size {
+		buf := block[:min(int64(len(block)), size-total)]
+		used := 0
+		var readErr error
+		for used < len(buf) && readErr == nil {
+			n, err := src.Read(buf[used:])
+			if n > 0 && tracked {
+				observed.onWrite(n)
+			}
+			used += n
+			readErr = err
+		}
+		if used > 0 {
+			n, err := dst.Write(buf[:used])
+			total += int64(n)
+			if err != nil {
+				return total, err
+			}
+			if n != used {
+				return total, io.ErrShortWrite
+			}
+			if _, err := digest.Write(buf[:used]); err != nil {
+				return total, err
+			}
+		}
+		if readErr == io.EOF {
+			break
+		}
+		if readErr != nil {
+			return total, readErr
+		}
+	}
+	return total, nil
 }
 
 func rangeProblem(code, text string) error {
