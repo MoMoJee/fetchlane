@@ -2,6 +2,7 @@
 
 package tasks
 
+func availableSpace(string) (int64, error) { return 1 << 62, nil }
 func hostMetrics(string) map[string]any {
 	return map[string]any{"status": "missing", "reason": "host procfs collectors require Linux"}
 }

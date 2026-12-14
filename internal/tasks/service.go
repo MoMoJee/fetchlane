@@ -40,6 +40,9 @@ type Engine struct {
 	AcceptSource                  func(downloaders.Source) bool
 }
 type Service struct {
+	probes                                           *probes
+	CleanupMode                                      string
+	pressure                                         *atomic.Pointer[pressureReport]
 	DB                                               *sql.DB
 	Identity                                         identity.Service
 	Engines                                          []Engine
@@ -73,6 +76,8 @@ type Service struct {
 }
 
 func New(s Service) Service {
+	s.probes = &probes{slots: make(chan struct{}, 4)}
+	s.pressure = new(atomic.Pointer[pressureReport])
 	s.publishMu = new(sync.Mutex)
 	s.earlyPublish = make(chan struct{}, 1)
 	s.sequentialPublish = newSequenceQueue()
@@ -95,6 +100,8 @@ func New(s Service) Service {
 }
 
 type Task struct {
+	Reclaimed   int             `json:"reclaimed_files,omitempty"`
+	Comparison  *comparison     `json:"comparison,omitempty"`
 	Routing     *routingView    `json:"routing,omitempty"`
 	PrimaryFile string          `json:"primary_file_id,omitempty"`
 	NativeState string          `json:"native_state,omitempty"`
@@ -288,7 +295,7 @@ func (s Service) create(ctx context.Context, owner, key string, input createInpu
 	return s.get(ctx, owner, taskID)
 }
 
-const taskFields = `id,state,backend,progress,created_at,revision,error_json,reason,source_json,received_bytes,byte_total,speed_bps,speed_source,sample_at,result_bytes,started_at,finished_at,native_state,CASE WHEN state='ready' THEN (SELECT CASE WHEN count(*)=1 THEN min(f.id) END FROM files f WHERE f.task_id=tasks.id AND f.owner_id=tasks.owner_id AND f.archive_id IS NULL) END,(SELECT json_object('previous_backend',previous_backend,'previous_selection_reason',previous_selection_reason,'cause',cause,'status',state,'error',json(CAST(error_json AS TEXT))) FROM task_failovers WHERE task_id=tasks.id),` + routeFields + `,effective_url,source_filename,routing_mode`
+const taskFields = `id,state,backend,progress,created_at,revision,error_json,reason,source_json,received_bytes,byte_total,speed_bps,speed_source,sample_at,result_bytes,started_at,finished_at,native_state,CASE WHEN state='ready' THEN (SELECT CASE WHEN count(*)=1 THEN min(f.id) END FROM files f WHERE f.task_id=tasks.id AND f.owner_id=tasks.owner_id AND f.archive_id IS NULL) END,(SELECT json_object('previous_backend',previous_backend,'previous_selection_reason',previous_selection_reason,'cause',cause,'status',state,'error',json(CAST(error_json AS TEXT))) FROM task_failovers WHERE task_id=tasks.id),` + routeFields + `,effective_url,source_filename,routing_mode,(SELECT result FROM delivery_runs WHERE task_id=tasks.id AND round=tasks.retries),(SELECT count(*) FROM pressure_removals WHERE task_id=tasks.id AND done=1 AND original=1)`
 
 type scanner interface{ Scan(...any) error }
 
@@ -299,11 +306,15 @@ func scanTask(row scanner, extra ...any) (Task, error) {
 	var effectiveURL, sourceName, routingMode string
 	var received, total, speed, sampled, started, finished sql.NullInt64
 	var result int64
+	var savings []byte
 	var file sql.NullString
-	columns := []any{&t.ID, &t.State, &t.Backend, &t.Progress, &timestamp, &t.Revision, &errorJSON, &t.Reason, &sourceJSON, &received, &total, &speed, &t.SpeedSource, &sampled, &result, &started, &finished, &t.NativeState, &file, &failoverJSON, &routingJSON, &effectiveURL, &sourceName, &routingMode}
+	columns := []any{&t.ID, &t.State, &t.Backend, &t.Progress, &timestamp, &t.Revision, &errorJSON, &t.Reason, &sourceJSON, &received, &total, &speed, &t.SpeedSource, &sampled, &result, &started, &finished, &t.NativeState, &file, &failoverJSON, &routingJSON, &effectiveURL, &sourceName, &routingMode, &savings, &t.Reclaimed}
 	err := row.Scan(append(columns, extra...)...)
 	if err != nil {
 		return t, err
+	}
+	if t.State == "ready" && len(savings) > 0 {
+		_ = json.Unmarshal(savings, &t.Comparison)
 	}
 	t.Title = taskTitle(sourceJSON)
 	if routingMode == "" {

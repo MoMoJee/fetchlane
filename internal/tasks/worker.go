@@ -49,6 +49,7 @@ func (s Service) Run(ctx context.Context) {
 			_ = s.cleanExpired(ctx)
 			_ = s.cleanupRemovedFile(ctx)
 			_ = s.cleanupStaleAttempts(ctx)
+			s.pressureTick(ctx)
 			select {
 			case <-ctx.Done():
 				return
@@ -99,6 +100,7 @@ func (s Service) Run(ctx context.Context) {
 		}()
 	}
 	for {
+		s.cancelEndedProbes(ctx)
 		pass := &dispatchPass{done: make(chan struct{})}
 		pass.allowRace = s.dispatchTick(ctx, &active, func(w work) { launch(w, pass) })
 		close(pass.done)
@@ -323,13 +325,24 @@ func (s Service) reserve(ctx context.Context, w *work) (bool, error) {
 			if err != nil {
 				return false, err
 			}
-			choice.estimate = choice.evidence.estimate(engine.ID, cohort.bytes, choice.load, hint)
+			learned, e := s.learnRoute(ctx, tx, cohort, w.owner, engine.ID, time.Now())
+			if e != nil {
+				return false, e
+			}
+			if !choice.evidence.resource {
+				choice.evidence.rate = learned.blend(choice.evidence.rate)
+			}
+			choice.estimate = choice.evidence.estimate(engine.ID, cohort.bytes, choice.load, hint) * (1 + learned.Penalty)
 		} else if w.requested == "" {
 			stats, err := cohort.stats(ctx, tx, engine.ID, s.surgeNodeID(engine.ID), time.Now())
 			if err != nil {
 				return false, err
 			}
-			choice.rate, choice.degraded = stats.rate, stats.failures == 2
+			learned, e := s.learnRoute(ctx, tx, cohort, w.owner, engine.ID, time.Now())
+			if e != nil {
+				return false, e
+			}
+			choice.rate, choice.degraded = learned.blend(stats.rate)/(1+learned.Penalty), stats.failures == 2
 			choice.explore = (cohort.host != "" || cohort.protocol == publicBT) && stats.rate == 0 && stats.inFlight == 0 && stats.recent < 2
 		}
 		choices = append(choices, choice)
@@ -578,6 +591,7 @@ func (s Service) process(ctx context.Context, w work) error {
 				return s.recordSubmitError(ctx, w, &downloaders.Unsubmitted{Err: err})
 			}
 		}
+		s.startComparison(ctx, w, source)
 		o, err := adapter.Submit(ctx, attempt)
 		if o.JobID != "" && o.Phase == "failed" {
 			return s.observe(ctx, w, o, err)

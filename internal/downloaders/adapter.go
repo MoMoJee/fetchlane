@@ -74,6 +74,7 @@ type Observation struct {
 }
 
 type Output struct {
+	Transferred  bool `json:"-"`
 	RelativePath string
 	Size         int64
 	ExactSize    bool

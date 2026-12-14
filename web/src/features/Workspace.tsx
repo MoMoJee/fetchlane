@@ -3,7 +3,7 @@ import { displayTaskRoute, TaskRoutes } from './TaskRoutes';
 import { AdminOverview } from './AdminOverview';
 import { DownloaderAccount } from './DownloaderAccount';
 import { DownloaderSessionHealth, SurgeDownloaderHealth } from './DownloaderHealth';
-import { SubmissionDetails, TaskLog, taskState } from './Logs';
+import { Savings, SubmissionDetails, TaskLog, taskState } from './Logs';
 import { Retrieve } from './Retrieve';
 import { Gauge, OverviewCharts } from './Charts';
 import { Icon, FileIcon, Empty, Courier } from '../app/Artwork';
@@ -917,6 +917,8 @@ function TaskDetail({ session, id }: { session: Session; id: string }) {
               </button>
             )
           )}
+          <Savings value={t.comparison} detail />
+          {!!t.reclaimed_files && <p>存储空间紧张，已提前清理 {t.reclaimed_files} 个完整取回的文件。</p>}
           <TaskRoutes routing={t.routing} busy={busy} onStop={(attempt) => void mutate('cancel', attempt)} />
 
           {t.queue_reason && <p>{waitingNames[t.queue_reason] ?? '正在等待调度'}</p>}
@@ -1022,6 +1024,7 @@ function FileList({ session, taskID }: { session: Session; taskID: string }) {
         </h1>
         <Storage />
       </div>
+      <p>空间紧张时，可重新打包的 ZIP 闲置 1 小时后、已完整取回的原文件闲置 24 小时后可能提前清理。请及时保存到本机。</p>
       {taskID && (
         <div className="actions">
           <Link to="/files">查看全部文件</Link>

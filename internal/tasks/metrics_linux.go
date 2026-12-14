@@ -9,6 +9,11 @@ import (
 	"strings"
 )
 
+func availableSpace(path string) (int64, error) {
+	var st unix.Statfs_t
+	err := unix.Statfs(path, &st)
+	return int64(st.Bavail) * st.Bsize, err
+}
 func hostMetrics(network string) map[string]any {
 	out := map[string]any{"source": "procfs", "network_status": "missing", "cpu_status": "missing", "memory_status": "missing"}
 	if raw, err := os.ReadFile("/proc/stat"); err == nil {

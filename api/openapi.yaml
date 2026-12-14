@@ -1299,6 +1299,18 @@ components:
         native_state:
           type: string
           description: Downloader or adapter phase. The Baidu adapter can report fetching_link, probing, downloading, verifying, or cli_downloading.
+        reclaimed_files: {type: integer, minimum: 0}
+        comparison:
+          type: object
+          required: [method, actual_ms, baseline_ms, saved_ms, backend, bytes, version]
+          properties:
+            method: {type: string, enum: [baidu_transfer, standard, direct, zero_rate]}
+            actual_ms: {type: integer, format: int64}
+            baseline_ms: {type: integer, format: int64}
+            saved_ms: {type: integer, format: int64, minimum: 0}
+            backend: {type: string}
+            bytes: {type: integer, format: int64}
+            version: {type: integer}
         average_bps:
           type: integer
         sampled_at:
@@ -1707,6 +1719,16 @@ components:
       required: [sampled_at, last_cleanup_at, accounting, disks]
       properties:
         sampled_at: {type: string, format: date-time}
+        pressure:
+          type: object
+          nullable: true
+          properties:
+            mode: {type: string}
+            reason: {type: string}
+            target: {type: integer, format: int64}
+            candidates: {type: integer}
+            reclaimable: {type: integer, format: int64}
+            active: {type: boolean}
         last_cleanup_at: {type: integer, format: int64, nullable: true}
         accounting:
           type: object
@@ -1775,6 +1797,18 @@ components:
         owner_id: {type: string}
         owner_name: {type: string}
         requested_backend: {type: string}
+        learning:
+          type: array
+          nullable: true
+          items:
+            type: object
+            required: [backend, count, manual, wins, since]
+            properties:
+              backend: {type: string}
+              count: {type: integer}
+              manual: {type: integer}
+              wins: {type: integer}
+              since: {type: integer, format: int64}
         selection_reason: {type: string}
         staging_volume: {type: string}
         source_host: {type: string}

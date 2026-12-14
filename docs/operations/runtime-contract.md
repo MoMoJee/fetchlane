@@ -203,3 +203,7 @@ curl -fsS -D range.headers -H "Authorization: Bearer $FETCHLANE_TOKEN" \
 - [正式分享复测](../changelog/2026-12-14-03-baidu-storage-scheduler.md#正式构建验收)与隔离多任务数据分别记录。新构建须按相同来源、文件集合和计时口径复测。
 
 [百度开放平台分片说明](https://help.baidu.com/question?class=0&id=1002150&prod_id=257) · [官方 Go SDK 下载接口](https://pkg.go.dev/github.com/baidu-netdisk/baidu-drive-sdk-go/baidudriver/api) · [bdpan 转存命令](https://github.com/baidu-netdisk/bdpan-storage/blob/main/skills/baidu-drive/reference/bdpan-commands.md)
+
+## 存储提前回收
+
+迁移 0020 后可通过进程环境变量 `FETCHLANE_CLEANUP_MODE` 选择策略。缺省只按原有到期规则清理。`preview` 仅计算候选，`zip` 允许提前回收可重建归档，`full` 额外允许回收已完整取回的原件。变更后重启服务。先检查管理员存储页的目标占用和候选数，再分级启用。物理盘余量下限取 1 GiB 与配置的 RAID 低余量告警值中较大者。个人配额不足继续排队，超出总预算的请求不会单独触发清理。实际规则见[架构](../architecture.md)。

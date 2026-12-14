@@ -53,12 +53,12 @@ func (s Service) adminStorage(w http.ResponseWriter, r *http.Request, _ identity
 	disks, _ := s.readStorageMetrics()
 	var last *int64
 	var stamp int64
-	if err := s.DB.QueryRowContext(ctx, `SELECT created_at FROM audit_events WHERE action IN ('file_expired','file_removed','staging_reclaimed') ORDER BY id DESC LIMIT 1`).Scan(&stamp); err == nil {
+	if err := s.DB.QueryRowContext(ctx, `SELECT created_at FROM audit_events WHERE action IN ('pressure_removed','file_expired','file_removed','staging_reclaimed') ORDER BY id DESC LIMIT 1`).Scan(&stamp); err == nil {
 		last = &stamp
 	} else if !errors.Is(err, sql.ErrNoRows) {
 		return err
 	}
-	httpapi.WriteJSON(w, 200, map[string]any{"sampled_at": time.Unix(now, 0).UTC(), "accounting": accounting, "disks": disks, "last_cleanup_at": last})
+	httpapi.WriteJSON(w, 200, map[string]any{"sampled_at": time.Unix(now, 0).UTC(), "accounting": accounting, "disks": disks, "last_cleanup_at": last, "pressure": s.pressure.Load()})
 	return nil
 }
 
@@ -70,6 +70,14 @@ type alert struct {
 
 func (s Service) currentAlerts(stamp time.Time, disks map[string]map[string]any, engines map[string]map[string]any, storage map[string]string) []alert {
 	out := []alert{}
+	if s.pressure != nil {
+		if p := s.pressure.Load(); p != nil {
+			switch p.Reason {
+			case "protected", "external", "quota_limit", "check_failed":
+				out = append(out, alert{"storage_pressure", "raid", "自动清理受限，请检查存储余量、配额与受保护文件"})
+			}
+		}
+	}
 	if stamp.IsZero() {
 		return append(out, alert{"telemetry_missing", "host", "检查采集来源"})
 	}
@@ -124,7 +132,7 @@ func (s Service) adminTask(w http.ResponseWriter, r *http.Request, viewer identi
 		return err
 	}
 	w.Header().Set("Cache-Control", "no-store")
-	httpapi.WriteJSON(w, 200, map[string]any{"task": item, "submission": submission, "owner_id": owner, "owner_name": ownerName, "requested_backend": requested, "selection_reason": selection, "staging_volume": volume, "source_host": host, "retries": attempts, "started_at": nullableInt(started), "finished_at": nullableInt(finished)})
+	httpapi.WriteJSON(w, 200, map[string]any{"task": item, "submission": submission, "owner_id": owner, "owner_name": ownerName, "requested_backend": requested, "learning": s.learningSummary(r.Context(), host, owner), "selection_reason": selection, "staging_volume": volume, "source_host": host, "retries": attempts, "started_at": nullableInt(started), "finished_at": nullableInt(finished)})
 	return nil
 }
 

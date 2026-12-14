@@ -57,6 +57,18 @@ func (s Service) storageHeadroom(ctx context.Context, tx *sql.Tx, owner, folder,
 		return limits, err
 	}
 	limits.persistent -= persistentUsed
+	if s.CleanupMode == "full" || s.CleanupMode == "zip" {
+		var pending int64
+		if err := tx.QueryRowContext(ctx, "SELECT coalesce(sum(bytes),0) FROM pressure_removals WHERE done=0").Scan(&pending); err != nil {
+			return limits, err
+		}
+		limits.persistent -= pending
+		if free, err := availableSpace(s.Persistent); err != nil {
+			return limits, err
+		} else {
+			limits.persistent = min(limits.persistent, max(int64(0), free-max(int64(1<<30), s.MetricRAIDLowBytes)))
+		}
+	}
 	limits.user -= userUsed
 	rows, err := tx.QueryContext(ctx, `SELECT attempt_id,owner_id,reserved_bytes,staging_volume FROM tasks WHERE reserved_bytes>0 UNION ALL SELECT r.attempt_id,t.owner_id,r.reserved_bytes,r.staging_volume FROM task_races r JOIN tasks t ON t.id=r.task_id WHERE r.reserved_bytes>0 UNION ALL SELECT 'zip-'||id,owner_id,reserved_bytes,'ssd' FROM archives WHERE reserved_bytes>0`)
 	if err != nil {

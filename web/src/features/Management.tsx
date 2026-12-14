@@ -43,9 +43,7 @@ function TrendCanvas({ history, field, label }: { history: History; field: strin
     const span = Math.max(60, history.to - history.from);
     const tickTime = new Intl.DateTimeFormat(
       'zh-CN',
-      span > 86400
-        ? { month: 'numeric', day: 'numeric' }
-        : { hour: '2-digit', minute: '2-digit', hour12: false },
+      span > 86400 ? { month: 'numeric', day: 'numeric' } : { hour: '2-digit', minute: '2-digit', hour12: false },
     );
     function draw() {
       if (!node || !canvas) return;
@@ -57,8 +55,7 @@ function TrendCanvas({ history, field, label }: { history: History; field: strin
       canvas.scale(ratio, ratio);
       canvas.font = '11px system-ui, sans-serif';
       const ticks = [1, 0.75, 0.5, 0.25, 0];
-      const left =
-        Math.ceil(Math.max(...ticks.map((part) => canvas.measureText(axisValue(peak * part)).width))) + 10;
+      const left = Math.ceil(Math.max(...ticks.map((part) => canvas.measureText(axisValue(peak * part)).width))) + 10;
       const right = Math.max(left + 1, width - 12);
       const top = 14;
       const bottom = height - 26;
@@ -308,6 +305,7 @@ export function AdminStorage({ showFields }: { showFields: (fields: Fields) => R
         sampled_at: string;
         accounting: Fields;
         disks: Record<string, Fields>;
+        pressure?: { mode: string; reason: string; target: number; candidates: number; reclaimable: number };
         last_cleanup_at: number | null;
       }>('/api/v1/admin/storage', { signal }),
     refetchInterval: 5000,
@@ -323,6 +321,31 @@ export function AdminStorage({ showFields }: { showFields: (fields: Fields) => R
           <div className="metrics">
             <section>
               <h3>应用账本</h3>
+              {query.data.pressure && (
+                <p>
+                  空间清理 ·{' '}
+                  {query.data.pressure.mode === 'full'
+                    ? '归档及已取回文件'
+                    : query.data.pressure.mode === 'zip'
+                      ? '仅归档'
+                      : '预演'}{' '}
+                  · 恢复目标 {formatBytes(query.data.pressure.target)} · 可回收 {query.data.pressure.candidates} 项，
+                  {formatBytes(query.data.pressure.reclaimable)} ·{' '}
+                  {new Map(
+                    Object.entries({
+                      normal: '正常',
+                      budget: '预算紧张',
+                      queued: '任务等待',
+                      physical: '磁盘紧张',
+                      external: '外部占用',
+                      pending: '等待回收',
+                      protected: '无可清理文件',
+                      quota_limit: '请核查配额',
+                      check_failed: '检查失败',
+                    }),
+                  ).get(query.data.pressure.reason)}
+                </p>
+              )}
               <Gauge
                 label="剩余预算"
                 value={query.data.accounting.persistent_remaining_bytes}
@@ -332,9 +355,7 @@ export function AdminStorage({ showFields }: { showFields: (fields: Fields) => R
               {showFields(query.data.accounting)}
               <p>
                 最近清理{' '}
-                {query.data.last_cleanup_at
-                  ? new Date(query.data.last_cleanup_at * 1000).toLocaleString()
-                  : '暂无记录'}
+                {query.data.last_cleanup_at ? new Date(query.data.last_cleanup_at * 1000).toLocaleString() : '暂无记录'}
               </p>
             </section>
             {Object.entries(query.data.disks).map(([id, fields]) => (
@@ -390,6 +411,7 @@ export function AdminTaskDetail({ id }: { id: string }) {
         owner_id: string;
         owner_name: string;
         requested_backend: string;
+        learning?: { backend: string; count: number; manual: number; wins: number; since: number }[];
         selection_reason: string;
         staging_volume: string;
         source_host: string;
@@ -423,6 +445,12 @@ export function AdminTaskDetail({ id }: { id: string }) {
             {engineNames[data.requested_backend] ?? (data.requested_backend || '智能')} · 原因{' '}
             {selectionReasons[data.selection_reason] ?? (data.selection_reason || '未记录')}
           </p>
+          {data.learning?.map((row) => (
+            <p key={row.backend}>
+              {engineNames[row.backend] ?? row.backend} · 自 {new Date(row.since * 1000).toLocaleDateString('zh-CN')}{' '}
+              起同来源 {row.count} 条样本，完成 {row.wins} 次，该用户手动停路 {row.manual} 次
+            </p>
+          ))}
           {data.task.native_state && <p>原生状态 {data.task.native_state}</p>}
           {data.task.error && <IssueMessage issue={data.task.error} />}
           <FailoverNotice failover={data.task.failover} />
@@ -500,9 +528,11 @@ const tokenScopes = Object.keys(scopeLabels) as TokenScope[];
 export function TokenScopes({ busy }: { busy: boolean }) {
   const [selected, setSelected] = useState(tokenScopes);
   function toggle(scope: TokenScope, checked: boolean) {
-    setSelected((current) => checked
-      ? [...current, scope]
-      : current.filter((item) => item !== scope && !(scope === 'read' && item === 'source:read')));
+    setSelected((current) =>
+      checked
+        ? [...current, scope]
+        : current.filter((item) => item !== scope && !(scope === 'read' && item === 'source:read')),
+    );
   }
   const valid = selected.length > 0;
   return (
@@ -622,8 +652,7 @@ export function OwnTokens({ session }: { session: Session }) {
           </button>
         </section>
       )}
-      {error != null && <ErrorMessage error={error} />}{' '}
-      {query.isError && <ErrorMessage error={query.error} />}
+      {error != null && <ErrorMessage error={error} />} {query.isError && <ErrorMessage error={query.error} />}
       <ul className="record-list">
         {query.data?.items.map((item) => (
           <li key={item.id}>

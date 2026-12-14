@@ -762,6 +762,21 @@ export interface components {
             speed_source?: string;
             /** @description Downloader or adapter phase. The Baidu adapter can report fetching_link, probing, downloading, verifying, or cli_downloading. */
             native_state?: string;
+            reclaimed_files?: number;
+            comparison?: {
+                /** @enum {string} */
+                method: "baidu_transfer" | "standard" | "direct" | "zero_rate";
+                /** Format: int64 */
+                actual_ms: number;
+                /** Format: int64 */
+                baseline_ms: number;
+                /** Format: int64 */
+                saved_ms: number;
+                backend: string;
+                /** Format: int64 */
+                bytes: number;
+                version: number;
+            };
             average_bps?: number;
             /** Format: date-time */
             sampled_at?: string;
@@ -1050,6 +1065,16 @@ export interface components {
         AdminStorage: {
             /** Format: date-time */
             sampled_at: string;
+            pressure?: {
+                mode?: string;
+                reason?: string;
+                /** Format: int64 */
+                target?: number;
+                candidates?: number;
+                /** Format: int64 */
+                reclaimable?: number;
+                active?: boolean;
+            } | null;
             /** Format: int64 */
             last_cleanup_at: number | null;
             accounting: {
@@ -1108,6 +1133,14 @@ export interface components {
             owner_id: string;
             owner_name?: string;
             requested_backend: string;
+            learning?: {
+                backend: string;
+                count: number;
+                manual: number;
+                wins: number;
+                /** Format: int64 */
+                since: number;
+            }[] | null;
             selection_reason: string;
             staging_volume: string;
             source_host: string;

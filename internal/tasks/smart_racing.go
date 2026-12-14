@@ -182,8 +182,9 @@ func (s Service) admitSmartRoutes(ctx context.Context, id string, now time.Time,
 		return err
 	}
 	type candidate struct {
-		engine Engine
-		eta    float64
+		engine    Engine
+		eta       float64
+		deferSlow bool
 	}
 	var candidates []candidate
 	for _, engine := range s.Engines {
@@ -223,7 +224,16 @@ func (s Service) admitSmartRoutes(ctx context.Context, id string, now time.Time,
 		if err != nil {
 			return err
 		}
-		candidates = append(candidates, candidate{engine, evidence.estimate(engine.ID, total, float64(count)/float64(limit), hint)})
+		learned, e := s.learnRoute(ctx, tx, cohort, w.owner, engine.ID, now)
+		if e != nil {
+			return e
+		}
+		if !evidence.resource {
+			evidence.rate = learned.blend(evidence.rate)
+		}
+		eta := evidence.estimate(engine.ID, total, float64(count)/float64(limit), hint) * (1 + learned.Penalty)
+		deferSlow := learned.Weight >= 3 && speed > 0 && total > received && eta > 1.5*float64(total-received)/float64(speed)
+		candidates = append(candidates, candidate{engine, eta, deferSlow})
 	}
 	sort.SliceStable(candidates, func(i, j int) bool {
 		if age < 10 && early && (candidates[i].engine.ID == "surge") != (candidates[j].engine.ID == "surge") && w.backend != "surge" {
@@ -265,7 +275,9 @@ func (s Service) admitSmartRoutes(ctx context.Context, id string, now time.Time,
 			continue
 		}
 		why := ""
-		if active >= s.MaxRunning {
+		if c.deferSlow && w.state == "running" && now.Unix()-advanced < 5 && w.reason == "" {
+			why = "awaiting_reassessment"
+		} else if active >= s.MaxRunning {
 			why = "platform_concurrency"
 		} else if user >= userMax {
 			why = "user_concurrency"

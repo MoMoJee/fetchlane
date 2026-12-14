@@ -231,6 +231,9 @@ func (a *CLIAdapter) Outputs(ctx context.Context, attempt downloaders.Attempt, i
 			return nil, err
 		}
 	}
+	if m.TransferDone && m.SelfShareRefusal == nil {
+		m.Outputs[0].Transferred = true
+	}
 	return m.Outputs, nil
 }
 

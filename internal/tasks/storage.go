@@ -211,6 +211,9 @@ func (s Service) deliver(ctx context.Context, w work, outputs []downloaders.Outp
 		WHERE id=? AND EXISTS(SELECT 1 FROM task_races WHERE task_id=?)`, time.Now().Unix(), w.id, w.id); err != nil {
 		return err
 	}
+	if err := s.settle(ctx, tx, w, total, len(outputs) > 0 && outputs[0].Transferred); err != nil {
+		return err
+	}
 	if w.backend == "baidu" {
 		published := time.Now()
 		if _, err := tx.ExecContext(ctx, `INSERT INTO audit_events(action,subject_id,created_at,detail_json) VALUES('baidu_published',?,?,json_object('at_ms',?,'bytes',?,'publish_started_at_ms',?,'publish_copy_ms',?,'publish_ms',?))`, w.id, published.Unix(), published.UnixMilli(), total, publishStarted.UnixMilli(), copyFinished.Sub(publishStarted).Milliseconds(), published.Sub(publishStarted).Milliseconds()); err != nil {
@@ -491,7 +494,7 @@ func (s Service) content(w http.ResponseWriter, r *http.Request, p identity.Prin
 	http.ServeContent(writer, r, f.Name, time.Unix(f.created, 0), content)
 	expect, _ := strconv.ParseInt(w.Header().Get("Content-Length"), 10, 64)
 	if r.Method == http.MethodGet && (writer.status == 200 || writer.status == 206) && !writer.failed && writer.bytes == expect && r.Context().Err() == nil {
-		_, _ = s.DB.ExecContext(context.WithoutCancel(r.Context()), `UPDATE files SET last_access=max(last_access,?) WHERE id=? AND owner_id=?`, time.Now().Unix(), f.ID, p.ID)
+		_, _ = s.DB.ExecContext(context.WithoutCancel(r.Context()), `UPDATE files SET last_access=max(last_access,?),retrieved_at=CASE WHEN bytes=? AND bytes>0 THEN unixepoch() ELSE retrieved_at END WHERE id=? AND owner_id=?`, time.Now().Unix(), writer.bytes, f.ID, p.ID)
 	}
 	return nil
 }
