@@ -6,7 +6,7 @@
 |---|---|---|
 | [需求](requirements.md) | 首版范围与验收条件 | 规划 |
 | [首版验收](acceptance.md) | 现场执行口径、通过标准和证据 | [RC12 已上线，逐项证据](plan/first-release/candidate-acceptance.md) |
-| [荟下载 AI 助手技能](../SKILL.md) | 已授权的 AI 在本机下载大文件过慢时主动加速，取回后继续原任务 | [本地验证](changelog/2026-12-14-06-token-download-skill.md) |
+| [荟下载 AI 助手技能](../SKILL.md) | 已授权的 AI 在本机下载大文件过慢时主动加速，取回后继续原任务 | [配套权限已上线](changelog/2026-12-14-06-token-download-skill.md#正式发布) |
 | [默认配置](../config/defaults.json) | 应用默认值 | 已接入 |
 | [架构](architecture.md) | 数据流、适配器和调度设计 | 规划 |
 | [下载器能力表](downloader-capabilities.md) | 首版后端、声明能力与实测证据 | 已登记 RC12 单文件多路实测 |
@@ -23,7 +23,7 @@
 | [Web 面板](plan/first-release/web.md) | 任务分组、直接下载和打包进度 | [已上线](changelog/2026-12-14-05-task-files.md#正式发布) |
 | [开发](development.md) | 研发、验证和 Git 流程 | 实施中 |
 | [文档规范](documentation.md) | 文档定位、命名和维护 | 当前规范 |
-| [运维](operations/index.md) | 部署与私有运维登记入口 | 规划 |
+| [运维](operations/index.md) | 部署与私有运维登记入口 | `fdde2a5d` 正式运行 |
 | [首版执行手册](plan/first-release/index.md) | 工程基线、React 页面、实施任务与测试运行 | 实施与验收 |
 | [计划](plan/index.md) | 在办与历史工作的入口 | 当前索引 |
 | [变更记录](changelog/index.md) | 已完成变更和验证的入口 | 当前索引 |
