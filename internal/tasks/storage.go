@@ -31,6 +31,7 @@ type fileEntry struct {
 	Bytes     string `json:"bytes"`
 	Hash      string `json:"sha256"`
 	Expires   string `json:"expires_at"`
+	Created   string `json:"created_at"`
 	rel       string
 	created   int64
 	accessed  int64
@@ -292,6 +293,7 @@ func (s Service) file(ctx context.Context, owner, id string) (fileEntry, error) 
 	var size, expires int64
 	err := s.DB.QueryRowContext(ctx, `SELECT id,task_id,name,bytes,sha256,relative_path,created_at,last_access,archive_id IS NOT NULL,last_access+CASE WHEN archive_id IS NULL THEN ? ELSE ? END FROM files WHERE owner_id=? AND id=?`, s.FileTTL, s.ZIPTTL, owner, id).Scan(&f.ID, &f.TaskID, &f.Name, &size, &f.Hash, &f.rel, &f.created, &f.accessed, &f.Archive, &expires)
 	f.Bytes = strconv.FormatInt(size, 10)
+	f.Created = time.Unix(f.created, 0).UTC().Format(time.RFC3339)
 	f.Expires = time.Unix(expires, 0).UTC().Format(time.RFC3339)
 	if errors.Is(err, sql.ErrNoRows) {
 		return fileEntry{}, httpapi.NewProblem(404, "file_not_found", "File not found")
@@ -346,6 +348,7 @@ func (s Service) registerFiles(mux *http.ServeMux) {
 				f.TaskTitle = taskTitle(source)
 			}
 			f.Bytes = strconv.FormatInt(bytes, 10)
+			f.Created = time.Unix(f.created, 0).UTC().Format(time.RFC3339)
 			f.Expires = time.Unix(expires, 0).UTC().Format(time.RFC3339)
 			result = append(result, f)
 		}

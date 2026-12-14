@@ -69,6 +69,7 @@ type Service struct {
 	publishMu                                        *sync.Mutex
 	earlyPublish                                     chan struct{}
 	fileMu                                           *sync.RWMutex
+	archiveMeter                                     *atomic.Pointer[archiveMeter]
 }
 
 func New(s Service) Service {
@@ -76,6 +77,7 @@ func New(s Service) Service {
 	s.earlyPublish = make(chan struct{}, 1)
 	s.sequentialPublish = newSequenceQueue()
 	s.fileMu = new(sync.RWMutex)
+	s.archiveMeter = new(atomic.Pointer[archiveMeter])
 	s.watermark = new(atomic.Bool)
 	s.metrics = &metricSampler{}
 	s.traffic = &transferMeters{}

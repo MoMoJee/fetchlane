@@ -51,7 +51,7 @@ test('E05/E07/E13 browser download, native Range, and archive', async ({ page })
   await page.getByRole('button', { name: '开始下载', exact: true }).click();
   await expect(page.getByRole('link', { name: '查看文件' })).toBeVisible({ timeout: 15_000 });
   const downloadEvent = page.waitForEvent('download');
-  await page.getByRole('link', { name: '取回文件' }).click();
+  await page.getByRole('link', { name: '下载到本机' }).click();
   const download = await downloadEvent;
   expect(await download.failure()).toBeNull();
   expect(download.suggestedFilename()).toBe('same.bin');
@@ -78,15 +78,27 @@ test('E05/E07/E13 browser download, native Range, and archive', async ({ page })
   expect(archive.status()).toBe(202);
   const { id } = (await archive.json()) as { id: string };
   await page.goto(`/archives/${id}`);
-  await expect(page.getByRole('link', { name: '取回 ZIP' })).toBeVisible({ timeout: 15_000 });
+  await expect(page.getByRole('link', { name: '下载 ZIP' })).toBeVisible({ timeout: 15_000 });
   await expect(page.getByRole('heading', { name: '包内文件' })).toBeVisible();
   await expect(page.getByText('same.bin', { exact: true })).toBeVisible();
   const zipEvent = page.waitForEvent('download');
-  await page.getByRole('link', { name: '取回 ZIP' }).click();
+  await page.getByRole('link', { name: '下载 ZIP' }).click();
   const zip = await zipEvent;
   expect(await zip.failure()).toBeNull();
   expect(zip.suggestedFilename()).toMatch(/\.zip$/);
   await expect(page).toHaveURL(new RegExp(`/archives/${id}$`));
+  await page.goto(`/files?task_id=${task}`);
+  await page.getByLabel('全选任务').check();
+  const originalEvent = page.waitForEvent('download');
+  await page.getByRole('button', { name: '直接下载' }).click();
+  const original = await originalEvent;
+  expect(original.suggestedFilename()).toBe('same.bin');
+  expect(await original.failure()).toBeNull();
+  const packedEvent = page.waitForEvent('download');
+  await page.getByRole('button', { name: '打包下载' }).click();
+  const packed = await packedEvent;
+  expect(packed.suggestedFilename()).toMatch(/\.zip$/);
+  expect(await packed.failure()).toBeNull();
 });
 
 test('E08 downloader schema drives selectable options and submits typed values', async ({ page }) => {
@@ -351,14 +363,16 @@ test('generated ZIP is not selectable, and deletion names the file', async ({ pa
   await page.getByLabel('本地账号').fill('fixture-user');
   await page.getByLabel('密码').fill('fixture-user-password');
   await page.getByRole('button', { name: '使用本地账号登录' }).click();
-  await expect(page.getByRole('checkbox')).toHaveCount(2);
+  await expect(page.getByRole('checkbox')).toHaveCount(4);
+  await page.getByText(/已打包的 ZIP/).click();
+  await expect(page.getByRole('checkbox', { name: '选择 generated.zip' })).toHaveCount(0);
   const busy = page.getByRole('listitem').filter({ hasText: 'busy.pdf' });
   await expect(busy).toContainText('正在打包');
   await expect(busy.getByRole('button', { name: '删除' })).toHaveCount(0);
   await page.getByRole('checkbox', { name: '选择 original.zip' }).check();
-  await expect(page.getByRole('button', { name: '创建 ZIP' })).toBeEnabled();
+  await expect(page.getByRole('button', { name: '打包下载' })).toBeEnabled();
   const row = page.getByRole('listitem').filter({ hasText: 'original.zip' });
-  await row.getByRole('link', { name: 'trip.zip' }).click();
+  await page.getByRole('link', { name: '查看任务', exact: true }).click();
   await page.goBack();
   await expect(page.getByRole('checkbox', { name: '选择 original.zip' })).toBeChecked();
   await row.getByText('文件信息').click();
@@ -560,4 +574,62 @@ test('batch preserves rejected lines and retries without resubmitting successes'
   await expect(page.getByText(fixtureURL, { exact: true })).toBeVisible();
   await expect(page.getByRole('button', { name: '复制', exact: true })).toBeVisible();
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(390);
+});
+
+test('E13 task selection spans pages, downloads originals and automatically retrieves the finished ZIP', async ({ page }) => {
+  await loginFromFixtureIP(page, '192.0.2.35');
+  const file = { task_id: 'task-a', task_title: '旅行影像', bytes: '4096', expires_at: '2030-01-01T00:00:00Z', is_archive: false, sha256: '' };
+  await page.route('**/api/v1/files?**', (route) => route.fulfill({ json:
+    new URL(route.request().url()).searchParams.get('cursor')
+      ? { items: [{ ...file, id: 'c', name: '海边.jpg' }] }
+      : { items: [{ ...file, id: 'a', name: '日落.mp4' }, { ...file, id: 'b', name: '路线.pdf', task_id: 'task-b', task_title: '行程资料' }], next_cursor: 'next' },
+  }));
+  let posted: string[] = [];
+  await page.route('**/api/v1/archives', (route) => {
+    if (route.request().method() === 'GET') return route.fulfill({ json: { items: [] } });
+    posted = route.request().postDataJSON().file_ids;
+    return route.fulfill({ status: 202, json: { id: 'test-zip' } });
+  });
+  let stage = 'running';
+  await page.route('**/api/v1/archives/test-zip', (route) => route.fulfill({ json: {
+    id: 'test-zip', file_count: 2, created_at: '2026-12-14T00:00:00Z',
+    status: stage === 'ready' ? 'ready' : 'running', file_id: stage === 'ready' ? 'zip' : undefined,
+    progress: { processed_bytes: stage === 'running' ? '4096' : '8192', total_bytes: '8192', completed_files: stage === 'running' ? 1 : 2, saving: stage === 'saving' },
+  } }));
+  const downloads: string[] = [];
+  page.on('download', (download) => downloads.push(download.url().split('/').at(-2)!));
+  await page.route('**/api/v1/files/*/content', (route) => route.fulfill({
+    headers: { 'Content-Disposition': `attachment; filename=${route.request().url().split('/').at(-2)}.bin` }, body: 'fixture',
+  }));
+  await page.goto('/login?return=/files');
+  await page.getByLabel('本地账号').fill('fixture-user');
+  await page.getByLabel('密码').fill('fixture-user-password');
+  await page.getByRole('button', { name: '使用本地账号登录' }).click();
+  await expect(page.getByText('2 个任务 · 3 个文件')).toBeVisible();
+  const search = page.getByLabel('搜索任务或文件');
+  await search.fill('海边');
+  await expect(page.getByText('1 个任务 · 2 个文件')).toBeVisible();
+  await page.getByLabel('选择任务 旅行影像').check();
+  await expect(page.getByLabel('选择 日落.mp4')).toBeChecked();
+  await search.clear();
+  await expect(page.getByLabel('选择任务 行程资料')).not.toBeChecked();
+  const all = page.getByLabel('全选任务');
+  await all.check();
+  await page.getByRole('button', { name: /旅行影像/ }).click();
+  await page.getByLabel('选择 海边.jpg').uncheck();
+  await expect(page.getByLabel('选择任务 旅行影像')).toHaveJSProperty('indeterminate', true);
+  await expect(all).toHaveJSProperty('indeterminate', true);
+  await page.getByRole('button', { name: '直接下载' }).click();
+  await expect.poll(() => downloads.slice().sort()).toEqual(['a', 'b']);
+  await page.getByRole('button', { name: '打包下载' }).click();
+  await expect(page.getByRole('progressbar', { name: '打包进度' })).toHaveAttribute('value', '50');
+  expect(posted.sort()).toEqual(['a', 'b']);
+  stage = 'saving';
+  await expect(page.getByText('正在保存 ZIP')).toBeVisible();
+  stage = 'ready';
+  await expect.poll(() => downloads).toContain('zip');
+  await expect(page.getByRole('link', { name: '下载 ZIP' })).toBeVisible();
+  await page.reload();
+  await expect(page.getByRole('link', { name: '下载 ZIP' })).toBeVisible();
+  expect(downloads).toHaveLength(3);
 });

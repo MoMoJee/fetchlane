@@ -60,7 +60,7 @@ const baiduPhases: Record<string, string> = {
   waiting_transfer: '等待百度处理',
   fetching_link: '获取下载链接',
   probing: '探测下载节点',
-  downloading: '接收正文',
+  downloading: '下载中',
   verifying: '校验中',
   cli_downloading: '使用百度 CLI 下载',
 };
@@ -71,8 +71,7 @@ export function taskState(task: Task) {
     return '已暂停';
   if (task.status === 'running' && task.downloader_id === 'baidu' && task.native_state && baiduPhases[task.native_state])
     return baiduPhases[task.native_state];
-  if (task.status === 'finalizing' && task.downloader_id === 'baidu') return '发布到持久存储';
-  if (task.status === 'ready' && task.primary_file_id) return '可取回';
+  if (task.status === 'finalizing' && task.downloader_id === 'baidu') return '正在保存文件';
   return stateNames[task.status] ?? task.status;
 }
 
@@ -156,7 +155,9 @@ export function TaskLog({
               {!admin && task.status === 'ready' && task.primary_file_id ? (
                 <Retrieve id={task.primary_file_id} />
               ) : (
-                <Link to={route}>详情</Link>
+                !admin && task.status === 'ready' ? (
+                  <Link className="button secondary" to={`/files?task_id=${encodeURIComponent(task.id)}`}>选择文件</Link>
+                ) : <Link to={route}>{!admin && task.status === 'failed' ? '查看原因' : '详情'}</Link>
               )}
             </td>
           </tr>

@@ -942,6 +942,8 @@ export interface components {
             maximum?: number;
         };
         File: {
+            /** Format: date-time */
+            created_at?: string;
             /** @description Display name of the source task on listed original files. */
             task_title?: string;
             /** @description True on listed files needed by a queued or running archive. Deletion is unavailable. */
@@ -958,6 +960,13 @@ export interface components {
             sha256: string;
         };
         Archive: {
+            /** @description Live input counts while running. Saving covers ZIP finalization and publication. Restarting a job resets its counters. */
+            progress?: {
+                processed_bytes: string;
+                total_bytes: string;
+                completed_files: number;
+                saving: boolean;
+            };
             /** Format: date-time */
             created_at?: string;
             file_count?: number;

@@ -13,7 +13,9 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/MoMoJee/fetchlane/internal/httpapi"
@@ -26,15 +28,57 @@ type archiveInputLabel struct {
 	TaskTitle  string `json:"task_title,omitempty"`
 }
 
+// publishMu serializes ZIP writers. Readers never wait for compression or disk I/O.
+type archiveMeter struct {
+	id        string
+	total     int64
+	written   atomic.Int64
+	completed atomic.Int64
+	saving    atomic.Bool
+}
+
+type archiveWriter struct {
+	dest  io.Writer
+	meter *archiveMeter
+}
+
+func (w archiveWriter) Write(data []byte) (int, error) {
+	n, err := w.dest.Write(data)
+	w.meter.written.Add(int64(n))
+	return n, err
+}
+
+type archiveProgress struct {
+	Processed string `json:"processed_bytes"`
+	Total     string `json:"total_bytes"`
+	Completed int64  `json:"completed_files"`
+	Saving    bool   `json:"saving"`
+}
+
+func (s Service) attachArchiveProgress(a *archiveEntry) {
+	if a.State != "running" {
+		return
+	}
+	m := s.archiveMeter.Load()
+	if m == nil || m.id != a.ID {
+		return
+	}
+	progress := &archiveProgress{Saving: m.saving.Load(), Completed: m.completed.Load()}
+	progress.Processed = strconv.FormatInt(m.written.Load(), 10)
+	progress.Total = strconv.FormatInt(m.total, 10)
+	a.Progress = progress
+}
+
 type archiveEntry struct {
-	Inputs  []archiveInputLabel `json:"inputs,omitempty"`
-	Created string              `json:"created_at"`
-	Count   int                 `json:"file_count"`
-	ID      string              `json:"id"`
-	State   string              `json:"status"`
-	FileID  string              `json:"file_id,omitempty"`
-	Expires string              `json:"expires_at,omitempty"`
-	Error   json.RawMessage     `json:"error,omitempty"`
+	Progress *archiveProgress    `json:"progress,omitempty"`
+	Inputs   []archiveInputLabel `json:"inputs,omitempty"`
+	Created  string              `json:"created_at"`
+	Count    int                 `json:"file_count"`
+	ID       string              `json:"id"`
+	State    string              `json:"status"`
+	FileID   string              `json:"file_id,omitempty"`
+	Expires  string              `json:"expires_at,omitempty"`
+	Error    json.RawMessage     `json:"error,omitempty"`
 }
 
 func scanArchive(row scanner) (archiveEntry, error) {
@@ -55,6 +99,9 @@ func (s Service) getArchive(ctx context.Context, owner, id string) (archiveEntry
 	a, err := scanArchive(s.DB.QueryRowContext(ctx, `SELECT id,state,COALESCE(destination_id,''),error_json,(SELECT last_access+? FROM files WHERE id=destination_id),created_at,(SELECT count(*) FROM archive_inputs WHERE archive_id=archives.id) FROM archives WHERE id=? AND owner_id=?`, s.ZIPTTL, id, owner))
 	if errors.Is(err, sql.ErrNoRows) {
 		return a, httpapi.NewProblem(404, "archive_not_found", "Archive not found")
+	}
+	if err == nil {
+		s.attachArchiveProgress(&a)
 	}
 	return a, err
 }
@@ -143,6 +190,7 @@ func (s Service) registerArchives(mux *http.ServeMux) {
 			if err != nil {
 				return err
 			}
+			s.attachArchiveProgress(&a)
 			result = append(result, a)
 		}
 		if err := rows.Err(); err != nil {
@@ -337,6 +385,12 @@ func (s Service) buildArchive(ctx context.Context, id, owner string) error {
 	}
 	defer out.Close()
 	limited := &cappedWriter{Writer: out, Remaining: limit}
+	meter := &archiveMeter{id: id}
+	for _, item := range items {
+		meter.total += item.bytes
+	}
+	s.archiveMeter.Store(meter)
+	defer s.archiveMeter.Store(nil)
 	zipper := zip.NewWriter(limited)
 	names := make(map[string]bool)
 	for _, f := range items {
@@ -352,7 +406,7 @@ func (s Service) buildArchive(ctx context.Context, id, owner string) error {
 		if err != nil {
 			return err
 		}
-		written, copyErr := io.Copy(dest, contextReader{ctx, src})
+		written, copyErr := io.Copy(archiveWriter{dest, meter}, contextReader{ctx, src})
 		src.Close()
 		if copyErr != nil {
 			return copyErr
@@ -360,7 +414,9 @@ func (s Service) buildArchive(ctx context.Context, id, owner string) error {
 		if written != f.bytes {
 			return io.ErrUnexpectedEOF
 		}
+		meter.completed.Add(1)
 	}
+	meter.saving.Store(true)
 	if err := zipper.Close(); err != nil {
 		return err
 	}

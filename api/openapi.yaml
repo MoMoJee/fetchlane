@@ -1533,6 +1533,7 @@ components:
     File:
       type: object
       properties:
+        created_at: {type: string, format: date-time}
         task_title:
           type: string
           description: Display name of the source task on listed original files.
@@ -1565,6 +1566,15 @@ components:
     Archive:
       type: object
       properties:
+        progress:
+          type: object
+          description: Live input counts while running. Saving covers ZIP finalization and publication. Restarting a job resets its counters.
+          required: [processed_bytes, total_bytes, completed_files, saving]
+          properties:
+            processed_bytes: {type: string}
+            total_bytes: {type: string}
+            completed_files: {type: integer, minimum: 0}
+            saving: {type: boolean}
         created_at: {type: string, format: date-time}
         file_count: {type: integer, minimum: 0}
         inputs:

@@ -1,6 +1,6 @@
 # 数据、API 与任务执行契约
 
-> 2026-12-12 · Web 相关契约已核对 · [执行手册索引](index.md)
+> 2026-12-14 · Web 相关契约已核对 · [执行手册索引](index.md)
 
 先建立 OpenAPI 和迁移，再按 [任务清单](implementation.md) 分批提交。接口统一前缀 `/api/v1`，OIDC 跳转与探活独立。Go 的 HTTP 层负责解析与序列化，授权与业务规则进入共享服务层，Web 和外部调用走同一规则。
 
@@ -36,8 +36,8 @@ SQLite 迁移按版本与校验值登记，单实例执行并拦截未知较高�
 | `GET /api/v1/downloaders` | 按当前账号策略返回获准的下载器、来源类型、协议、参数和可用状态。槽位仅由管理接口返回。 | 普通用户只看可申请后端，与提交时同一服务再次校验。参数声明含 `name`、`type`、`label`、适用的上下界和单位。后端声明 `parameter_mode`，未显式提交的参数使用引擎默认值。 |
 | `POST /api/v1/tasks`、`GET /api/v1/tasks`、`GET /api/v1/tasks/{id}` | `source` 区分 `url`、`baidu_path`、`baidu_file_id`、`baidu_share`；`selection.mode` 为 `smart`/`manual`，后者必带 `downloader_id`；`options` 按能力声明。创建返回 `202` 和任务 ID，列表用游标及 `status`、`downloader_id` 筛选。 | 读写均校验归属。按用户与操作对 `Idempotency-Key` 去重；同键同规范化请求返回原任务，同键异参 `409`。 |
 | `POST /api/v1/tasks/{id}/cancel`、`POST /api/v1/tasks/{id}/retry` | 排队取消可立即终止，已派发使用 `202` 及取消中状态。重试返回原任务的新尝试或已有重试结果。 | 取消是幂等的，重试需要幂等键及许可的状态；终态冲突 `409`，跨用户按无权可见对象处理。 |
-| `GET /api/v1/files`、`GET /api/v1/files/{id}`、`GET`/`HEAD /api/v1/files/{id}/content` | 分页元数据、大小、摘要、归属、有效期；内容提供 `Content-Length`、`Content-Disposition`、`Accept-Ranges`、稳定 ETag，单范围返回 `206` 与 `Content-Range`。 | 在读元数据与开启内容前校验权限、可用状态与引用，范围不满足返回 `416`，多范围明确拒绝。成功传完请求数据才刷新取回时间；`HEAD` 和断开失败不刷新。 |
-| `POST /api/v1/archives`、`GET /api/v1/archives`、`GET /api/v1/archives/{id}`、`POST /api/v1/archives/{id}/cancel` | 创建接受 `file_ids` 和幂等键，`202` 返回归档；结束后引用标准内容接口文件 ID。 | 入队和执行时各校验权限与引用，纳入用户和全局容量；部分输入无效时整个请求拒绝。 |
+| `GET /api/v1/files`、`GET /api/v1/files/{id}`、`GET`/`HEAD /api/v1/files/{id}/content` | 分页元数据、大小、摘要、任务归属、完成时间 `created_at` 和有效期；内容提供 `Content-Length`、`Content-Disposition`、`Accept-Ranges`、稳定 ETag，单范围返回 `206` 与 `Content-Range`。 | 在读元数据与开启内容前校验权限、可用状态与引用，范围不满足返回 `416`，多范围明确拒绝。成功传完请求数据才刷新取回时间；`HEAD` 和断开失败不刷新。 |
+| `POST /api/v1/archives`、`GET /api/v1/archives`、`GET /api/v1/archives/{id}`、`POST /api/v1/archives/{id}/cancel` | 创建接受 1 至 200 个 `file_ids` 和幂等键，`202` 返回归档。列表和详情在运行中可返回 `progress`，包括十进制字节串 `processed_bytes`、`total_bytes`，完成件数 `completed_files` 和保存标记 `saving`。重启重做时计数重置，只有 `ready` 且存在 `file_id` 时可下载。 | 入队和执行时各校验权限与引用，纳入用户和全局容量；部分输入无效时整个请求拒绝。 |
 | `GET /api/v1/admin/overview`、`/admin/downloaders`、`/admin/queue`、`/admin/users`、`/admin/users/{id}` | 指标样本、运行与预留、队列原因、用户用量和策略；所有路径均沿用 `/api/v1`。 | 只给管理员；按角色和任务授权决定错误详情。 |
 | `PATCH /api/v1/admin/users/{id}/policy` | `version` 与变更的配额、并发、后端、优先级。成功返回新版本。 | 只给管理员，版本冲突 `409`，策略对下一次派发生效。 |
 | `POST`/`GET /api/v1/admin/users/{id}/tokens`、`DELETE /api/v1/admin/users/{id}/tokens/{tokenId}` | 签发返回一次性明文和标识，查询只给元数据，撤销同步提交。 | 只给管理员；响应禁缓存；撤销后的下一次调用立即拒绝。 |

@@ -1,3 +1,4 @@
+import { FileLibrary, fileTime, loadLibrary, requestDownload, type FileItem } from './FileLibrary';
 import { displayTaskRoute, TaskRoutes } from './TaskRoutes';
 import { AdminOverview } from './AdminOverview';
 import { DownloaderAccount } from './DownloaderAccount';
@@ -7,7 +8,7 @@ import { Retrieve } from './Retrieve';
 import { Gauge, OverviewCharts } from './Charts';
 import { Icon, FileIcon, Empty, Courier } from '../app/Artwork';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { useRef, useState, type FormEvent } from 'react';
+import { useEffect, useRef, useState, type FormEvent } from 'react';
 import { Link, NavLink, useLocation, useNavigate, useSearchParams } from 'react-router';
 import type { components, operations } from '../api/generated';
 import { ApiError, api, type Issue, type Session } from '../api/client';
@@ -51,7 +52,6 @@ type Task = Omit<components['schemas']['Task'], 'error' | 'failover'> & {
   error?: Issue;
   failover?: components['schemas']['TaskFailover'] & { error?: Issue | null };
 };
-type FileItem = components['schemas']['File'];
 const waitingNames: Record<string, string> = {
   user_quota: '空间不足，请先删除不需要的文件。',
   platform_concurrency: '正在等待空闲下载位置',
@@ -342,6 +342,7 @@ function NewTask({ session, onCreated }: { session: Session; onCreated?: () => v
             <Icon name="sliders" />
             高级下载
           </h1>
+          <p>不确定怎么选？保留自动识别和智能选择，填入链接即可开始下载。</p>
         </>
       )}
       <form onSubmit={submit}>
@@ -384,7 +385,7 @@ function NewTask({ session, onCreated }: { session: Session; onCreated?: () => v
                     rows={3}
                     autoComplete="off"
                     spellCheck={false}
-                    placeholder="每行一个下载链接"
+                    placeholder="粘贴下载链接，多条链接请每行放一条"
                     value={source}
                     disabled={pending}
                     onChange={(e) => changeSource(e.target.value)}
@@ -611,7 +612,7 @@ function NewTask({ session, onCreated }: { session: Session; onCreated?: () => v
       {error != null && <ErrorMessage error={error} />}
       {created.length > 0 && (
         <p role="status">
-          已添加 {created.length} 项下载
+          已添加 {created.length} 项下载，关掉此页也会继续下载。
           {created.length === 1 && (
             <>
               {' '}
@@ -733,6 +734,9 @@ function TaskList({ session }: { session: Session }) {
       <section className="download-hero">
         <div>
           <h1>下载任务</h1>
+          <ol className="download-steps" aria-label="下载步骤">
+            <li>粘贴链接</li><li>等待任务完成</li><li>在<Link to="/files">「我的文件」</Link>保存到本机</li>
+          </ol>
           <NewTask
             session={session}
             onCreated={() => {
@@ -889,22 +893,18 @@ function TaskDetail({ session, id }: { session: Session; id: string }) {
           </h2>
           <p>
             <span className={`task-state state-${t.status}`}>
-              {t.status === 'ready' ? (t.primary_file_id ? '可取回' : '已完成') : taskState(t)}
+              {taskState(t)}
             </span>{' '}
             {engineNames[meter.downloader_id ?? ''] ?? meter.downloader_id}
             {t.routing?.active_count && t.routing.active_count > 1 && t.routing.leader_attempt_id ? ' · 当前领先' : ''}
           </p>
           <TaskMeter task={meter} />
-          <TaskRoutes routing={t.routing} busy={busy} onStop={(attempt) => void mutate('cancel', attempt)} />
-
-          {t.queue_reason && <p>{waitingNames[t.queue_reason] ?? '正在等待调度'}</p>}
-          {t.error && <IssueMessage issue={t.error} />}
-          <FailoverNotice failover={t.failover} />
-          <SubmissionDetails submission={t.submission} />
           {t.status === 'ready' ? (
             <div className="actions">
               {t.primary_file_id && <Retrieve id={t.primary_file_id} primary />}
-              <Link to={`/files?task_id=${encodeURIComponent(id)}`}>查看文件</Link>
+              <Link className={t.primary_file_id ? '' : 'button'} to={`/files?task_id=${encodeURIComponent(id)}`}>
+                {t.primary_file_id ? '查看文件' : '选择文件下载'}
+              </Link>
             </div>
           ) : ['cancelled', 'failed'].includes(t.status) ? (
             <button disabled={busy} onClick={() => void mutate('retry')}>
@@ -917,6 +917,12 @@ function TaskDetail({ session, id }: { session: Session; id: string }) {
               </button>
             )
           )}
+          <TaskRoutes routing={t.routing} busy={busy} onStop={(attempt) => void mutate('cancel', attempt)} />
+
+          {t.queue_reason && <p>{waitingNames[t.queue_reason] ?? '正在等待调度'}</p>}
+          {t.error && <IssueMessage issue={t.error} />}
+          <FailoverNotice failover={t.failover} />
+          <SubmissionDetails submission={t.submission} />
         </>
       )}
       {error != null && <ErrorMessage error={error} />}
@@ -932,10 +938,9 @@ function Files({ session }: { session: Session }) {
 }
 
 function FileList({ session, taskID }: { session: Session; taskID: string }) {
-  const [cursor, setCursor] = useState('');
   const client = useQueryClient();
   const selectionKey = ['file-selection', session.user.id, taskID];
-  const [ids, setSelected] = useState<string[]>(() => client.getQueryData<string[]>(selectionKey) ?? []);
+  const [selected, setSelected] = useState<string[]>(() => client.getQueryData<string[]>(selectionKey) ?? []);
   function setIDs(next: string[]) {
     setSelected(next);
     client.setQueryData(selectionKey, next);
@@ -944,7 +949,6 @@ function FileList({ session, taskID }: { session: Session; taskID: string }) {
   const [busy, setBusy] = useState(false);
   const submission = useRef({ body: '', key: '', inFlight: false });
   const navigate = useNavigate();
-  const params = new URLSearchParams({ cursor, task_id: taskID });
   const archives = useQuery({
     queryKey: ['archives', undefined],
     queryFn: ({ signal }) => api<{ items: Archive[] }>('/api/v1/archives', { signal }),
@@ -958,7 +962,7 @@ function FileList({ session, taskID }: { session: Session; taskID: string }) {
     setError(undefined);
     try {
       await api(`/api/v1/files/${file.id}`, { method: 'DELETE', headers: { 'X-CSRF-Token': session.csrf } });
-      setIDs(ids.filter((id) => id !== file.id));
+      setIDs(selected.filter((id) => id !== file.id));
       client.setQueriesData<string[]>({ queryKey: ['file-selection', session.user.id] }, (list) =>
         list?.filter((id) => id !== file.id),
       );
@@ -975,11 +979,13 @@ function FileList({ session, taskID }: { session: Session; taskID: string }) {
     }
   }
   const files = useQuery({
-    queryKey: ['files', taskID, cursor, activeArchive?.id],
-    queryFn: ({ signal }) =>
-      api<{ items: FileItem[]; next_cursor?: string }>(`/api/v1/files?${params}`, { signal }),
+    queryKey: ['files', taskID, activeArchive?.id],
+    queryFn: ({ signal }) => loadLibrary(taskID, signal),
+    placeholderData: (previous) => previous,
   });
   async function archive() {
+    const available = new Set(files.data?.filter((f) => !f.is_archive).map((f) => f.id));
+    const ids = selected.filter((id) => available.has(id));
     if (activeArchive || submission.current.inFlight || ids.length === 0 || ids.length > 200) return;
     const body = JSON.stringify({ file_ids: ids });
     if (submission.current.body !== body)
@@ -995,7 +1001,7 @@ function FileList({ session, taskID }: { session: Session; taskID: string }) {
       });
       setIDs([]);
       void client.invalidateQueries({ queryKey: ['archives'] });
-      navigate(`/archives/${a.id}`);
+      navigate(`/archives/${a.id}`, { state: { download: a.id } });
     } catch (problem) {
       setError(problem);
       if (problem instanceof ApiError && problem.status === 404) {
@@ -1024,9 +1030,10 @@ function FileList({ session, taskID }: { session: Session; taskID: string }) {
       )}
       {files.isError && <ErrorMessage error={files.error} />}
       {files.isPending && <p role="status">正在读取文件…</p>}
-      {files.data?.items.length === 0 && (
-        <Empty icon="folder" title={taskID ? '这项任务下没有可取回的文件' : '还没有可取回的文件'}>
-          <Link to="/tasks">查看下载任务</Link>
+      {files.data?.length === 0 && (
+        <Empty icon="folder" title={taskID ? '这项任务没有可下载的文件' : '还没有可下载的文件'}>
+          <p>{taskID ? '文件可能已过期或被删除。' : '先添加下载链接，任务完成后，文件就会出现在这里。'}</p>
+          <Link className="button" to="/tasks">前往下载任务</Link>
         </Empty>
       )}
       {error != null && <ErrorMessage error={error} />}
@@ -1035,79 +1042,8 @@ function FileList({ session, taskID }: { session: Session; taskID: string }) {
           正在打包文件。<Link to={`/archives/${activeArchive.id}`}>查看打包进度</Link>
         </p>
       )}
-      {(files.data?.items.some((f) => !f.is_archive) || ids.length > 0) && (
-        <div className="selection actions">
-          <span role="status">已选 {ids.length} 个文件</span>
-          {ids.length > 0 && (
-            <button className="plain" disabled={busy} onClick={() => setIDs([])}>
-              清空选择
-            </button>
-          )}
-          <button disabled={!!activeArchive || !ids.length || busy} onClick={() => void archive()}>
-            {busy && !removing ? '正在提交…' : '创建 ZIP'}
-          </button>
-        </div>
-      )}
-      <ul className="rows">
-        {files.data?.items.map((f) => (
-          <li className="file-row" key={f.id}>
-            {f.is_archive ? (
-              <span />
-            ) : (
-              <input
-                aria-label={`选择 ${f.name}`}
-                type="checkbox"
-                checked={ids.includes(f.id)}
-                disabled={busy || (ids.length >= 200 && !ids.includes(f.id))}
-                onChange={(e) => setIDs(e.target.checked ? [...ids, f.id] : ids.filter((id) => id !== f.id))}
-              />
-            )}
-            <FileIcon name={f.name} />
-            <div>
-              <strong>{f.name}</strong>
-              {f.task_title && f.task_title !== f.name && (
-                <p className="task-meta">
-                  来自任务 <Link to={`/tasks/${f.task_id}`}>{f.task_title}</Link>
-                </p>
-              )}
-              {f.is_archive && <span className="task-state">已打包</span>}
-              <details>
-                <summary>文件信息</summary>
-                <p>{f.bytes} B</p>
-                {f.sha256 && <p>SHA-256 · {f.sha256}</p>}
-                {!f.is_archive && (!f.task_title || f.task_title === f.name) && (
-                  <Link to={`/tasks/${f.task_id}`}>查看原任务</Link>
-                )}
-              </details>
-              <p className="task-meta">
-                {formatBytes(f.bytes)} · {new Date(f.expires_at).toLocaleString()} 到期
-              </p>
-            </div>
-            <div className="actions">
-              <Retrieve id={f.id} zip={f.is_archive} />
-              {f.in_active_archive ? (
-                <span className="task-meta">正在打包，暂时无法删除</span>
-              ) : (
-                <button type="button" className="plain danger" disabled={busy} onClick={() => setRemoving(f)}>
-                  删除
-                </button>
-              )}
-            </div>
-          </li>
-        ))}
-      </ul>
-      <div className="actions">
-        {cursor && (
-          <button className="secondary" onClick={() => setCursor('')}>
-            返回第一页
-          </button>
-        )}
-        {files.data?.next_cursor && (
-          <button className="secondary" onClick={() => setCursor(files.data?.next_cursor ?? '')}>
-            下一页
-          </button>
-        )}
-      </div>
+      {files.data && <FileLibrary files={files.data} ids={selected} select={setIDs} remove={setRemoving}
+        archive={() => void archive()} active={!!activeArchive} busy={busy} />}
       {removing && (
         <dialog
           ref={(el) => {
@@ -1141,8 +1077,26 @@ function FileList({ session, taskID }: { session: Session; taskID: string }) {
 }
 
 type Archive = Omit<components['schemas']['Archive'], 'error'> & { error?: Issue };
+function ArchiveProgress({ archive }: { archive: Archive }) {
+  if (!['queued', 'running'].includes(archive.status)) return null;
+  const progress = archive.progress;
+  const total = Number(progress?.total_bytes);
+  const percent = total > 0 && progress && !progress.saving
+    ? Math.min(99, Math.floor(Number(progress.processed_bytes) * 100 / total)) : undefined;
+  return <div className="archive-progress">
+    <div><strong>{archive.status === 'queued' ? '等待打包' : !progress ? '正在准备文件' :
+      progress.saving ? '正在保存 ZIP' : `正在压缩${percent == null ? '' : ` · ${percent}%`}`}</strong>
+      {progress && <span>{progress.completed_files} / {archive.file_count} 个文件 · {formatBytes(progress.processed_bytes)} / {formatBytes(progress.total_bytes)}</span>}
+    </div>
+    <progress aria-label="打包进度" max={100} value={percent} />
+  </div>;
+}
+
 function Archives({ session }: { session: Session }) {
-  const id = useLocation().pathname.split('/')[2];
+  const location = useLocation();
+  const id = location.pathname.split('/')[2];
+  const navigate = useNavigate();
+  const requested = useRef('');
   const client = useQueryClient();
   const query = useQuery({
     queryKey: ['archives', id],
@@ -1151,10 +1105,17 @@ function Archives({ session }: { session: Session }) {
         ? { items: [await api<Archive>(`/api/v1/archives/${id}`, { signal })] }
         : api<{ items: Archive[] }>('/api/v1/archives', { signal }),
     refetchInterval: (state) =>
-      id && state.state.data?.items.every((item) => ['ready', 'failed', 'cancelled'].includes(item.status))
-        ? false
-        : 4000,
+      state.state.data?.items.some((item) => ['queued', 'running'].includes(item.status))
+        ? 1200 : id && state.state.data ? false : 5000,
   });
+  const detail = id ? query.data?.items[0] : undefined;
+  useEffect(() => {
+    if (!detail || detail.id !== location.state?.download || requested.current === detail.id ||
+        detail.status !== 'ready' || !detail.file_id) return;
+    requested.current = detail.id;
+    requestDownload(detail.file_id);
+    navigate(location.pathname, { replace: true, state: { requested: detail.id } });
+  }, [detail, location, navigate]);
   const [error, setError] = useState<unknown>();
   const [cancelling, setCancelling] = useState(false);
   async function cancel(id: string) {
@@ -1186,7 +1147,7 @@ function Archives({ session }: { session: Session }) {
           <Icon name="box" />
           {id ? '打包详情' : '打包记录'}
         </h1>
-        {!query.data?.items.some((item) => ['queued', 'running'].includes(item.status)) && (
+        {!id && !query.data?.items.some((item) => ['queued', 'running'].includes(item.status)) && (
           <Link className="button secondary" to="/files">
             选择文件打包
           </Link>
@@ -1210,14 +1171,14 @@ function Archives({ session }: { session: Session }) {
                 )}
                 {a.created_at && (
                   <p className="task-meta">
-                    {a.file_count} 个文件 · {new Date(a.created_at).toLocaleString()} 创建
+                    {a.file_count} 个文件 · {fileTime(a.created_at)} 创建
                   </p>
                 )}
-                {a.expires_at && <p className="task-meta">{new Date(a.expires_at).toLocaleString()} 到期</p>}
+                {a.expires_at && <p className="task-meta">{fileTime(a.expires_at)} 到期</p>}
               </div>
               <span className={`task-state state-${a.status}`}>
                 {a.status === 'ready' && !a.file_id
-                  ? '文件已清理'
+                  ? 'ZIP 已过期或已删除'
                   : a.status === 'running'
                     ? '打包中'
                     : (stateNames[a.status] ?? a.status)}
@@ -1229,7 +1190,16 @@ function Archives({ session }: { session: Session }) {
                 </button>
               )}
             </div>
+            <ArchiveProgress archive={a} />
+            {id && location.state?.download === a.id && ['queued', 'running'].includes(a.status) && (
+              <p className="task-meta">留在此页，打包完成后将自动下载。也可以稍后到「打包记录」下载。</p>
+            )}
+            {id && location.state?.requested === a.id && a.file_id && (
+              <p role="status" className="task-meta">已请求下载。如未开始，请点击「下载 ZIP」。</p>
+            )}
+            {id && a.status === 'ready' && a.file_id && <p className="task-meta">下载后，打开 ZIP 并选择「解压」即可查看文件。</p>}
             {a.error && <IssueMessage issue={a.error} />}
+            {id && ['failed', 'cancelled'].includes(a.status) && <Link to="/files">重新选择文件打包</Link>}
             {a.inputs && (
               <section className="archive-inputs">
                 <h2>{a.status === 'ready' ? '包内文件' : '打包来源'}</h2>
@@ -1253,7 +1223,7 @@ function Archives({ session }: { session: Session }) {
       </ul>
       {query.data?.items.length === 0 && (
         <Empty icon="zip" title="还没有打包记录">
-          在“我的文件”中勾选文件，再点“创建 ZIP”。
+          在“我的文件”中勾选任务或文件，再点“打包下载”。
         </Empty>
       )}
     </section>

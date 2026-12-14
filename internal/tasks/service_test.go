@@ -182,6 +182,22 @@ func TestE05ToE13BrowserAPIIsolationDeliveryAndArchive(t *testing.T) {
 	if listing := request(mux, "GET", "/api/v1/files", "", a, nil); listing.Code != 200 || !strings.Contains(listing.Body.String(), `"in_active_archive":true`) {
 		t.Fatal(listing.Code, listing.Body.String())
 	}
+	var ownedArchive string
+	if err := s.DB.QueryRow(`SELECT id FROM archives WHERE owner_id=?`, userA.ID).Scan(&ownedArchive); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.DB.Exec(`UPDATE archives SET state='running' WHERE id=?`, ownedArchive); err != nil {
+		t.Fatal(err)
+	}
+	meter := &archiveMeter{id: ownedArchive, total: 26}
+	meter.written.Store(13)
+	s.archiveMeter.Store(meter)
+	for _, path := range []string{"/api/v1/archives", "/api/v1/archives/" + ownedArchive} {
+		w := request(mux, "GET", path, "", a, nil)
+		if w.Code != 200 || !strings.Contains(w.Body.String(), `"processed_bytes":"13"`) || !strings.Contains(w.Body.String(), `"total_bytes":"26"`) {
+			t.Fatal(w.Code, w.Body.String())
+		}
+	}
 	if err := s.archiveTick(ctx); err != nil {
 		t.Fatal(err)
 	}
@@ -189,12 +205,8 @@ func TestE05ToE13BrowserAPIIsolationDeliveryAndArchive(t *testing.T) {
 	if listed.Code != 200 || strings.Contains(listed.Body.String(), `"in_active_archive":true`) || !strings.Contains(listed.Body.String(), `"is_archive":true`) || !strings.Contains(listed.Body.String(), `"is_archive":false`) {
 		t.Fatal(listed.Code, listed.Body.String())
 	}
-	var ownedArchive string
-	if err := s.DB.QueryRow(`SELECT id FROM archives WHERE owner_id=?`, userA.ID).Scan(&ownedArchive); err != nil {
-		t.Fatal(err)
-	}
 	detail := request(mux, "GET", "/api/v1/archives/"+ownedArchive, "", a, nil)
-	if detail.Code != 200 || !strings.Contains(detail.Body.String(), `"stored_name":"same.bin"`) || !strings.Contains(detail.Body.String(), `"task_title":"same.bin"`) || strings.Contains(detail.Body.String(), "a.example") || !strings.Contains(detail.Body.String(), `"file_count":1`) {
+	if s.archiveMeter.Load() != nil || detail.Code != 200 || strings.Contains(detail.Body.String(), `"progress"`) || !strings.Contains(detail.Body.String(), `"stored_name":"same.bin"`) || !strings.Contains(detail.Body.String(), `"task_title":"same.bin"`) || strings.Contains(detail.Body.String(), "a.example") || !strings.Contains(detail.Body.String(), `"file_count":1`) {
 		t.Fatal(detail.Code, detail.Body.String())
 	}
 	if other := request(mux, "GET", "/api/v1/archives/"+ownedArchive, "", b, nil); other.Code != 404 {

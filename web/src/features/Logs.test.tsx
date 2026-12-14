@@ -22,7 +22,7 @@ test('the Baidu task shows actual receive speed before any interval is verified'
       <TaskLog items={[{ ...baiduTask, native_state: 'downloading', speed_source: 'baidu_range_stream', speed_bps: 1048576 }]} />
     </MemoryRouter>,
   );
-  expect(screen.getByText('接收正文')).toBeTruthy();
+  expect(screen.getByText('下载中')).toBeTruthy();
   expect(screen.getByText('0%')).toBeTruthy();
   expect(screen.getByText(/\/s 接收$/)).toBeTruthy();
   rerender(
@@ -30,5 +30,5 @@ test('the Baidu task shows actual receive speed before any interval is verified'
       <TaskLog items={[{ ...baiduTask, status: 'finalizing', progress: 100 }]} />
     </MemoryRouter>,
   );
-  expect(screen.getByText('发布到持久存储')).toBeTruthy();
+  expect(screen.getByText('正在保存文件')).toBeTruthy();
 });
