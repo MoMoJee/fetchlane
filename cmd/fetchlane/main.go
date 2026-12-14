@@ -13,6 +13,7 @@ import (
 	"net/netip"
 	"os"
 	"os/signal"
+	"strconv"
 	"strings"
 	"syscall"
 	"time"
@@ -49,6 +50,13 @@ func run(args []string) error {
 		fmt.Printf("FetchLane %s (%s)\n", version, commit)
 		return nil
 	case "serve":
+		if raw := os.Getenv("FETCHLANE_BAIDU_BYTES_PER_SECOND"); raw != "" {
+			rate, err := strconv.ParseInt(raw, 10, 64)
+			if err != nil || rate < 0 {
+				return errors.New("invalid FETCHLANE_BAIDU_BYTES_PER_SECOND")
+			}
+			baidu.ConfigureBandwidth(rate)
+		}
 		flags := flag.NewFlagSet("serve", flag.ContinueOnError)
 		listen := flags.String("listen", "", "override HTTP listen address")
 		file := flags.String("config", "", "JSON configuration")

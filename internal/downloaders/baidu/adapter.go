@@ -199,7 +199,7 @@ func (a *Adapter) download(ctx context.Context, attempt downloaders.Attempt, j *
 		lastSync := time.Now()
 		for offset < metadata.Size {
 			want := min(int64(len(buffer)), metadata.Size-offset)
-			n, readErr := io.ReadFull(body, buffer[:want])
+			n, readErr := io.ReadFull(sharedBudget.reader(ctx, body), buffer[:want])
 			if n > 0 {
 				if _, err := out.Write(buffer[:n]); err != nil {
 					return "", err

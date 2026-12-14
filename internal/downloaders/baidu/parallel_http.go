@@ -93,7 +93,7 @@ func (p *parallelEngine) readRange(ctx context.Context, client *dataPool, target
 		return "", nil, rangeProblem("baidu_range", "Baidu returned a different byte interval or length")
 	}
 	hash := sha256.New()
-	n, err := io.CopyBuffer(io.MultiWriter(dst, hash), io.LimitReader(reply.Body, r.length()), make([]byte, 256<<10))
+	n, err := io.CopyBuffer(io.MultiWriter(dst, hash), io.LimitReader(sharedBudget.reader(ctx, reply.Body), r.length()), make([]byte, 256<<10))
 	if err != nil {
 		return "", nil, err
 	}
