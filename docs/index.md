@@ -19,7 +19,7 @@
 | [Surge 联调验收](plan/surge-integration-acceptance.md) | 隔离候选启动、现场用例与报告 | 已用于现场验收 |
 | [下载器健康采集契约](operations/downloader-health.md) | Surge、百度与迅雷的受限健康快照和验收条件 | 只读跨库联调通过 |
 | [迅雷适配器最小契约](xunlei-adapter-contract.md) | 平台接口、降级条件与现场验证 | 原版协议与现场结果已登记 |
-| [Web 面板](plan/first-release/web.md) | 任务分组、直接下载和打包进度 | [本地验证通过](changelog/2026-12-14-05-task-files.md) |
+| [Web 面板](plan/first-release/web.md) | 任务分组、直接下载和打包进度 | [已上线](changelog/2026-12-14-05-task-files.md#正式发布) |
 | [开发](development.md) | 研发、验证和 Git 流程 | 实施中 |
 | [文档规范](documentation.md) | 文档定位、命名和维护 | 当前规范 |
 | [运维](operations/index.md) | 部署与私有运维登记入口 | 规划 |
