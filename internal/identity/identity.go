@@ -243,10 +243,21 @@ func (s Service) CheckOrigin(r *http.Request) bool {
 	return origin == r.Header.Get("Origin")
 }
 
-// Token scope checks apply only to newly scoped tokens. Legacy tokens keep the
-// permissions they had before the scope migration until they are rotated.
+// Unscoped legacy tokens retain only the original five permissions.
+func legacyScope(scope string) bool {
+	switch scope {
+	case "submit", "read", "archives", "cancel", "delete":
+		return true
+	}
+	return false
+}
+
+func ValidTokenScope(scope string) bool {
+	return legacyScope(scope) || scope == "source:read" || scope == "tokens:read"
+}
+
 func (p Principal) Allows(scope string) bool {
-	return p.Session || p.Scopes == nil || slices.Contains(p.Scopes, scope)
+	return p.Session || slices.Contains(p.Scopes, scope) || (p.Scopes == nil && legacyScope(scope))
 }
 
 func (s Service) Require(r *http.Request, admin bool) (Principal, error) {

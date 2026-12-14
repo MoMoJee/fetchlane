@@ -527,7 +527,7 @@ func (s Service) Register(mux *http.ServeMux) {
 				return err
 			}
 			if op == "get" {
-				submission, err := s.taskSubmission(r.Context(), user.ID, id, user.Session)
+				submission, err := s.taskSubmission(r.Context(), user.ID, id, user.Allows("source:read"))
 				if err != nil {
 					return err
 				}
@@ -560,6 +560,9 @@ func (s Service) authorized(handler func(http.ResponseWriter, *http.Request, ide
 }
 
 func tokenScope(r *http.Request) string {
+	if r.Pattern == "GET /api/v1/tokens" {
+		return "tokens:read"
+	}
 	if strings.HasPrefix(r.URL.Path, "/api/v1/archives") {
 		return "archives"
 	}

@@ -60,6 +60,7 @@ paths:
   /api/v1/session:
     get:
       operationId: session
+      security: [{session: []}, {token: []}]
       responses:
         '200':
           description: Session
@@ -214,6 +215,7 @@ paths:
   /api/v1/tasks/{id}:
     get:
       operationId: task
+      description: Bearer access requires read. Include source:read to retrieve the original source of your own task.
       security:
       - session: []
       - token: []
@@ -612,7 +614,8 @@ paths:
   /api/v1/tokens:
     get:
       operationId: ownTokens
-      security: [{session: []}]
+      description: List up to 100 of your own tokens, newest first, with scopes and Unix timestamps. Bearer access requires tokens:read. Secrets are never returned.
+      security: [{session: []}, {token: []}]
       responses:
         '200':
           description: Metadata for this account's tokens
@@ -1652,7 +1655,7 @@ components:
         remaining_bytes: {type: string}
     TokenScope:
       type: string
-      enum: [submit, read, archives, cancel, delete]
+      enum: [submit, read, archives, cancel, delete, 'source:read', 'tokens:read']
     TokenInput:
       type: object
       required: [label]
@@ -1663,6 +1666,7 @@ components:
           type: array
           minItems: 1
           uniqueItems: true
+          description: The web form preselects every scope. The source:read scope requires read. Omitting scopes from an API request grants only submit and read.
           default: [submit, read]
           items: {$ref: '#/components/schemas/TokenScope'}
     TokenList:
@@ -1737,11 +1741,12 @@ components:
         source_policy: {type: string}
         strategies: {type: array, items: {type: string}}
     TaskSubmission:
+      description: Original url, path, file_id and name are visible to the owner with a session or both read and source:read. Torrent bytes and separately entered extraction codes are omitted.
       type: object
       required: [kind]
       properties:
         kind: {type: string}
-        url: {type: string, description: Original source URL visible to the signed-in owner.}
+        url: {type: string, description: Original source URL including any query parameters.}
         path: {type: string}
         file_id: {type: string}
         name: {type: string}
@@ -1793,7 +1798,7 @@ components:
         issued_by: {type: string, description: Issuer ID is omitted for tokens issued by someone else in personal lists.}
         last_used_at: {type: integer, format: int64}
         scopes:
-          description: Null identifies a token issued with the legacy permissions.
+          description: Null identifies legacy permissions (submit, read, archives, cancel, delete).
           type: array
           nullable: true
           items: {$ref: '#/components/schemas/TokenScope'}

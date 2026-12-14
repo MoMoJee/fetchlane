@@ -633,3 +633,39 @@ test('E13 task selection spans pages, downloads originals and automatically retr
   await expect(page.getByRole('link', { name: '下载 ZIP' })).toBeVisible();
   expect(downloads).toHaveLength(3);
 });
+
+test('E04 personal token defaults, optional permissions and read-only metadata', async ({ page, request }) => {
+  await loginFromFixtureIP(page, '192.0.2.41');
+  await page.goto('/login');
+  await page.getByLabel('本地账号').fill('fixture-user');
+  await page.getByLabel('密码').fill('fixture-user-password');
+  await page.getByRole('button', { name: '使用本地账号登录' }).click();
+  await page.getByRole('button', { name: /账号菜单/ }).click();
+  await page.getByRole('link', { name: '我的 API Token' }).click();
+  const boxes = page.getByRole('checkbox');
+  await expect(boxes).toHaveCount(7);
+  await expect(page.getByRole('checkbox', { checked: true })).toHaveCount(7);
+  const label = `personal-${test.info().project.name}`;
+  await page.getByLabel('用途').fill(label);
+  const issue = page.getByRole('button', { name: '签发' });
+  await issue.click();
+  const token = await page.getByLabel('Token 明文').inputValue();
+  const headers = { Authorization: `Bearer ${token}` };
+  const response = await request.get('/api/v1/tokens', { headers });
+  expect(response.status()).toBe(200);
+  const { items } = await response.json();
+  expect(items).toContainEqual(expect.objectContaining({
+    label, scopes: ['submit', 'read', 'archives', 'cancel', 'delete', 'source:read', 'tokens:read'],
+  }));
+  await page.getByRole('button', { name: '关闭' }).click();
+  await page.getByLabel('查看与取回').uncheck();
+  const source = page.getByLabel('查看原始来源');
+  await expect(source).toBeDisabled();
+  await expect(source).not.toBeChecked();
+  for (const box of await boxes.all()) if (await box.isChecked()) await box.uncheck();
+  await expect(issue).toBeDisabled();
+  await page.getByLabel('查看我的 Token 列表').check();
+  await expect(issue).toBeEnabled();
+  await page.getByRole('listitem').filter({ hasText: label }).getByRole('button', { name: '撤销' }).click();
+  await expect(page.getByRole('listitem').filter({ hasText: label })).toContainText('已撤销');
+});

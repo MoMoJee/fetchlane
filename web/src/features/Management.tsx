@@ -485,29 +485,47 @@ export function SlotForm({
   );
 }
 
+type TokenScope = components['schemas']['TokenScope'];
+const scopeLabels: Record<TokenScope, string> = {
+  submit: '提交任务',
+  read: '查看与取回',
+  archives: '管理压缩包',
+  cancel: '取消任务',
+  delete: '删除文件',
+  'source:read': '查看原始来源',
+  'tokens:read': '查看我的 Token 列表',
+};
+const tokenScopes = Object.keys(scopeLabels) as TokenScope[];
+
 export function TokenScopes({ busy }: { busy: boolean }) {
-  const [valid, setValid] = useState(true);
-  const options = [
-    ['submit', '提交任务', true],
-    ['read', '查看与取回', true],
-    ['archives', '管理压缩包', false],
-    ['cancel', '取消任务', false],
-    ['delete', '删除文件', false],
-  ] as const;
+  const [selected, setSelected] = useState(tokenScopes);
+  function toggle(scope: TokenScope, checked: boolean) {
+    setSelected((current) => checked
+      ? [...current, scope]
+      : current.filter((item) => item !== scope && !(scope === 'read' && item === 'source:read')));
+  }
+  const valid = selected.length > 0;
   return (
     <>
-      <fieldset
-        className="token-scopes"
-        onChange={(e) => setValid(!!e.currentTarget.querySelector('input:checked'))}
-      >
+      <fieldset className="token-scopes">
         <legend>Token 权限</legend>
-        {options.map(([code, label, defaultChecked]) => (
+        {tokenScopes.map((code) => (
           <label key={code}>
-            <input type="checkbox" name="scope" value={code} defaultChecked={defaultChecked} />
-            {label}
+            <input
+              type="checkbox"
+              name="scope"
+              value={code}
+              checked={selected.includes(code)}
+              disabled={code === 'source:read' && !selected.includes('read')}
+              onChange={(event) => toggle(code, event.target.checked)}
+            />
+            {scopeLabels[code]}
           </label>
         ))}
       </fieldset>
+      <p className="task-meta">
+        查看原始来源需同时勾选“查看与取回”。原始链接可能含提取码或签名。Token 列表只显示权限、有效期等信息。
+      </p>
       {!valid && <p role="alert">请至少选择一项权限。</p>}
       <button disabled={busy || !valid}>签发</button>
     </>
@@ -525,7 +543,7 @@ export function OwnTokens({ session }: { session: Session }) {
           label: string;
           expires_at: number;
           revoked_at: number | null;
-          scopes: string[] | null;
+          scopes: TokenScope[] | null;
           last_used_at?: number;
         }[];
       }>(route, { signal }),
@@ -612,7 +630,7 @@ export function OwnTokens({ session }: { session: Session }) {
             <strong>{item.label}</strong>
             <p className="task-meta">
               到期 {new Date(item.expires_at * 1000).toLocaleDateString()} ·{' '}
-              {item.scopes?.join(' / ') ?? '旧版权限'}
+              {item.scopes?.map((scope) => scopeLabels[scope] ?? scope).join(' / ') ?? '旧版权限'}
               {item.last_used_at && ` · 最近调用 ${new Date(item.last_used_at * 1000).toLocaleString()}`}
             </p>
             {item.revoked_at ? (

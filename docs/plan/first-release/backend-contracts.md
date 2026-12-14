@@ -18,13 +18,13 @@ SQLite 迁移按版本与校验值登记，单实例执行并拦截未知较高�
 
 ## Web 接口的可见范围
 
-- 任务详情的 `submission` 返回来源类型、请求的下载器以及显式参数。原始 URL、网盘路径与文件标识只向提交人的浏览器会话返回。下载列表和跨用户管理详情不返回这些值，种子内容与单独填入的提取码也不返回。详情响应禁缓存。
+- 任务详情的 `submission` 返回来源类型、请求的下载器以及显式参数。原始 URL（含链接内参数）、网盘路径、文件标识和种子文件名向提交人的浏览器会话或同时拥有 `read` 和 `source:read` 的本人 Token 返回。只有 `read` 时，存在受限来源将返回 `source_private=true`。下载列表和跨用户管理详情不返回这些值，种子内容与单独填入的提取码也不返回。详情响应禁缓存。
 - 总览的 `activity` 和 `downloader_activity` 汇总运行任务最近 15 秒内有效速率，同时给出运行及已采集任务数。空闲时为零，全缺样时为 `null`。`top_users` 按成品用量排序取 5 位，`traffic` 的取回速率按 HTTP 实际发送字节采集。
 - 审计接口可用 `action` 筛选，分页仍沿用 `before` 游标，记录包含可查到的操作人显示名。
 
 - 个人任务和文件按所有者读取。文件列表的 `task_title` 复用任务显示名。`is_archive` 区分平台打包产物和下载的原始 ZIP，`in_active_archive` 标记打包占用。删除时服务端重新检查占用和读取状态。
 - 打包列表返回创建时间和文件数。详情按输入顺序返回 `inputs`，包含仍能查到的原名、来源任务和包内名称。原文件清理后，无法确定的字段留空。
-- 个人 Token 列表隐藏代签人 ID，保留本人签发的标识。管理员查询用户 Token 时可见签发人。两种列表均不返回明文。
+- 个人 Token 列表允许本人会话或 `tokens:read` 单独读取，按创建时间倒序返回最近 100 条元数据和秒级 Unix 时间戳。隐藏代签人 ID，保留本人签发的标识。管理员查询用户 Token 时可见签发人。两种列表均不返回明文。
 - 管理队列和管理任务详情返回 `owner_name` 与 `owner_id`。队列筛选 `status=active` 与总览的运行数同口径，包括派发、下载、核对、取消中和保存。管理用户列表先按 `q` 匹配姓名片段或完整 ID，再取最多 100 人。`running_limit` 给出可设的并发上限。
 - 普通下载器接口移除了 `slots`。依赖该字段的管理客户端需使用管理接口。字段定义见 [OpenAPI](../../../api/openapi.yaml)。
 
@@ -33,6 +33,7 @@ SQLite 迁移按版本与校验值登记，单实例执行并拦截未知较高�
 | 操作 | 主要输入与输出 | 权限与失败 |
 |---|---|---|
 | `GET /api/v1/session`、`POST /api/v1/session/local`、`DELETE /api/v1/session`；`GET /auth/oidc/start`、`GET /auth/oidc/callback` | 返回用户、角色与 CSRF 元数据；本地登录成功和 OIDC 回调建立会话，退出立即失效。 | 校验来源、口令频率登录限制、OIDC state/nonce/PKCE/签名/issuer/audience 与站内返回路径；接受的组织用户按主体自动开通。 |
+| `GET /api/v1/tokens`、`POST /api/v1/tokens`、`DELETE /api/v1/tokens/{tokenId}` | 查看个人 Token 列表、签发和撤销。写操作仅限浏览器会话。 | 签发页默认全选七项。直接调用签发接口省略 `scopes` 时仍为 `submit` 和 `read`。单选 `source:read` 缺少 `read` 时返回 422。历史无范围 Token 保留 `submit`、`read`、`archives`、`cancel`、`delete`，不获得新增的两项只读权限。 |
 | `GET /api/v1/downloaders` | 按当前账号策略返回获准的下载器、来源类型、协议、参数和可用状态。槽位仅由管理接口返回。 | 普通用户只看可申请后端，与提交时同一服务再次校验。参数声明含 `name`、`type`、`label`、适用的上下界和单位。后端声明 `parameter_mode`，未显式提交的参数使用引擎默认值。 |
 | `POST /api/v1/tasks`、`GET /api/v1/tasks`、`GET /api/v1/tasks/{id}` | `source` 区分 `url`、`baidu_path`、`baidu_file_id`、`baidu_share`；`selection.mode` 为 `smart`/`manual`，后者必带 `downloader_id`；`options` 按能力声明。创建返回 `202` 和任务 ID，列表用游标及 `status`、`downloader_id` 筛选。 | 读写均校验归属。按用户与操作对 `Idempotency-Key` 去重；同键同规范化请求返回原任务，同键异参 `409`。 |
 | `POST /api/v1/tasks/{id}/cancel`、`POST /api/v1/tasks/{id}/retry` | 排队取消可立即终止，已派发使用 `202` 及取消中状态。重试返回原任务的新尝试或已有重试结果。 | 取消是幂等的，重试需要幂等键及许可的状态；终态冲突 `409`，跨用户按无权可见对象处理。 |

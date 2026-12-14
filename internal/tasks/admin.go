@@ -50,8 +50,8 @@ func (s Service) admin(handler func(http.ResponseWriter, *http.Request, identity
 func (s Service) registerAdmin(mux *http.ServeMux) {
 	own := func(handler func(http.ResponseWriter, *http.Request, identity.Principal) error) http.HandlerFunc {
 		return s.authorized(func(w http.ResponseWriter, r *http.Request, p identity.Principal) error {
-			if !p.Session {
-				return httpapi.NewProblem(403, "session_required", "Managing tokens requires a browser session")
+			if !p.Session && r.Pattern != "GET /api/v1/tokens" {
+				return httpapi.NewProblem(403, "session_required", "Issuing or revoking tokens requires a browser session")
 			}
 			r.SetPathValue("id", p.ID)
 			return handler(w, r, p)
@@ -330,6 +330,7 @@ func (s Service) listTokens(w http.ResponseWriter, r *http.Request, _ identity.P
 	if err := rows.Err(); err != nil {
 		return err
 	}
+	w.Header().Set("Cache-Control", "no-store")
 	httpapi.WriteJSON(w, 200, map[string]any{"items": result})
 	return nil
 }
@@ -354,10 +355,13 @@ func (s Service) issueToken(w http.ResponseWriter, r *http.Request, actor identi
 	}
 	seen := map[string]bool{}
 	for _, scope := range input.Scopes {
-		if seen[scope] || (scope != "submit" && scope != "read" && scope != "archives" && scope != "cancel" && scope != "delete") {
+		if seen[scope] || !identity.ValidTokenScope(scope) {
 			return httpapi.NewProblem(422, "token_scope", "Unknown or duplicate scope")
 		}
 		seen[scope] = true
+	}
+	if seen["source:read"] && !seen["read"] {
+		return httpapi.NewProblem(422, "token_scope", "Reading original sources also requires read")
 	}
 	if len(input.Scopes) == 0 {
 		return httpapi.NewProblem(422, "token_scope", "At least one scope is required")

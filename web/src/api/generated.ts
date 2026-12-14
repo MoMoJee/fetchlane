@@ -139,6 +139,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @description Bearer access requires read. Include source:read to retrieve the original source of your own task. */
         get: operations["task"];
         put?: never;
         post?: never;
@@ -316,6 +317,7 @@ export interface paths {
             path?: never;
             cookie?: never;
         };
+        /** @description List up to 100 of your own tokens, newest first, with scopes and Unix timestamps. Bearer access requires tokens:read. Secrets are never returned. */
         get: operations["ownTokens"];
         put?: never;
         post: operations["issueOwnToken"];
@@ -1007,12 +1009,13 @@ export interface components {
             remaining_bytes: string;
         };
         /** @enum {string} */
-        TokenScope: "submit" | "read" | "archives" | "cancel" | "delete";
+        TokenScope: "submit" | "read" | "archives" | "cancel" | "delete" | "source:read" | "tokens:read";
         TokenInput: {
             label: string;
             /** @default 30 */
             days: number;
             /**
+             * @description The web form preselects every scope. The source:read scope requires read. Omitting scopes from an API request grants only submit and read.
              * @default [
              *       "submit",
              *       "read"
@@ -1078,9 +1081,10 @@ export interface components {
             source_policy: string;
             strategies: string[];
         };
+        /** @description Original url, path, file_id and name are visible to the owner with a session or both read and source:read. Torrent bytes and separately entered extraction codes are omitted. */
         TaskSubmission: {
             kind: string;
-            /** @description Original source URL visible to the signed-in owner. */
+            /** @description Original source URL including any query parameters. */
             url?: string;
             path?: string;
             file_id?: string;
@@ -1123,7 +1127,7 @@ export interface components {
             issued_by?: string;
             /** Format: int64 */
             last_used_at?: number;
-            /** @description Null identifies a token issued with the legacy permissions. */
+            /** @description Null identifies legacy permissions (submit, read, archives, cancel, delete). */
             scopes: components["schemas"]["TokenScope"][] | null;
         };
     };
