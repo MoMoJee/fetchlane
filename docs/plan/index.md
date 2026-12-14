@@ -22,4 +22,4 @@
 | [2026-12-14-03-baidu-storage-scheduler](2026-12-14-03-baidu-storage-scheduler.md) | 百度分享 V31 顺序存储与 V32 动态调度 | done | [隔离和正式实测](../changelog/2026-12-14-03-baidu-storage-scheduler.md) |
 | [2026-12-14-04-v31-backup](2026-12-14-04-v31-backup.md) | V31 索引成品备份与恢复 | 现场单件恢复通过 | [实施记录](../changelog/2026-12-14-04-v31-backup.md) |
 | [2026-12-14-05-task-files](2026-12-14-05-task-files.md) | 按任务取回文件和查看打包进度 | done | [实施与验证](../changelog/2026-12-14-05-task-files.md) |
-| [2026-12-14-06-token-download-skill](2026-12-14-06-token-download-skill.md) | 个人 Token 只读权限与下载助手 | done | [实施与验证](../changelog/2026-12-14-06-token-download-skill.md) |
+| [2026-12-14-06-token-download-skill](2026-12-14-06-token-download-skill.md) | 个人 Token 只读权限与大文件下载加速助手 | done | [实施与验证](../changelog/2026-12-14-06-token-download-skill.md) |

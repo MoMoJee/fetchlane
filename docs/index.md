@@ -6,7 +6,7 @@
 |---|---|---|
 | [需求](requirements.md) | 首版范围与验收条件 | 规划 |
 | [首版验收](acceptance.md) | 现场执行口径、通过标准和证据 | [RC12 已上线，逐项证据](plan/first-release/candidate-acceptance.md) |
-| [荟下载 AI 助手技能](../SKILL.md) | 指导 AI 帮用户首次登录、选择下载方式、跟进与取回 | [本地验证](changelog/2026-12-14-06-token-download-skill.md) |
+| [荟下载 AI 助手技能](../SKILL.md) | 已授权的 AI 在本机下载大文件过慢时主动加速，取回后继续原任务 | [本地验证](changelog/2026-12-14-06-token-download-skill.md) |
 | [默认配置](../config/defaults.json) | 应用默认值 | 已接入 |
 | [架构](architecture.md) | 数据流、适配器和调度设计 | 规划 |
 | [下载器能力表](downloader-capabilities.md) | 首版后端、声明能力与实测证据 | 已登记 RC12 单文件多路实测 |
