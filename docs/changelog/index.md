@@ -25,3 +25,4 @@
 | 2026-12-14 | [个人 Token 只读权限上线与主动下载加速](2026-12-14-06-token-download-skill.md) |
 | 2026-12-14 | [智能选路长期学习需求登记](2026-12-14-08-smart-route-learning.md) |
 | 2026-12-14 | [存储空间清理与下载结果复用调查](2026-12-14-09-storage-pressure-cleanup.md) |
+| 2026-12-14 | [成功下载节省时间需求登记](2026-12-14-10-download-time-savings.md) |
