@@ -5,7 +5,9 @@ import (
 	"encoding/json"
 	"errors"
 	"log/slog"
+	"net/url"
 	"sort"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -591,7 +593,7 @@ func (s Service) process(ctx context.Context, w work) error {
 				return s.recordSubmitError(ctx, w, &downloaders.Unsubmitted{Err: err})
 			}
 		}
-		s.startComparison(ctx, w, source)
+		s.startComparison(ctx, w, source, false)
 		o, err := adapter.Submit(ctx, attempt)
 		if o.JobID != "" && o.Phase == "failed" {
 			return s.observe(ctx, w, o, err)
@@ -705,6 +707,11 @@ func (s Service) process(ctx context.Context, w work) error {
 	}
 	if err != nil && o.Phase != "failed" {
 		return s.recordDiagnostic(ctx, w, err)
+	}
+	if err == nil && w.state == "running" && o.Phase == "running" && o.Bytes > 0 && o.Total > o.Bytes && (w.routingMode == routeSingle || w.routingMode == "") && !strings.Contains(source.URL, "?") {
+		if u, e := url.Parse(source.URL); e == nil && u.Port() != "" {
+			s.startComparison(ctx, w, source, true)
+		}
 	}
 	if resumeErr := resumePaused(ctx, adapter, o); resumeErr != nil {
 		return s.recordDiagnostic(ctx, w, resumeErr)

@@ -2,10 +2,14 @@ package tasks
 
 import (
 	"context"
+	"github.com/MoMoJee/fetchlane/internal/downloaders"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -159,5 +163,86 @@ func TestDeliveryRecord(t *testing.T) {
 	smartOK(t, s.DB.QueryRow("SELECT count(*) FROM route_samples WHERE task_id='record' AND outcome='ready'").Scan(&n))
 	if n != 1 {
 		t.Fatal(n)
+	}
+}
+
+func TestComparisonEligibility(t *testing.T) {
+	for _, tc := range []struct {
+		target, mode    string
+		receiving, want bool
+	}{
+		{"https://cdn.example.com/install.exe", routeUnknown, false, true},
+		{"https://cdn.example.com/install.exe?sig=test", routeUnknown, false, false},
+		{"https://cdn.example.com/once/install.exe", routeUnknown, false, false},
+		{"https://cdn.example.com/install.exe", routeSingle, true, false},
+		{"http://8.8.8.8:8299/file.deb", routeSingle, false, false},
+		{"http://8.8.8.8:8299/file.deb", routeSingle, true, true},
+		{"http://8.8.8.8:8299/file.deb?ticket=test", routeSingle, true, false},
+		{"http://127.0.0.1:8299/file.deb", routeSingle, true, false},
+		{"http://8.8.8.8:25/file.deb", routeSingle, true, false},
+	} {
+		u, tr := comparisonTarget(downloaders.Source{Kind: "url", URL: tc.target}, tc.mode, tc.receiving)
+		if (u != nil && tr != nil) != tc.want {
+			t.Errorf("%+v", tc)
+		}
+		if tc.mode == routeSingle && tc.want {
+			if _, err := tr.DialContext(t.Context(), "tcp", "127.0.0.1:8299"); err == nil {
+				t.Fatal("destination changed")
+			}
+		}
+	}
+}
+
+func TestComparisonSkippedPreflightToTaskAPI(t *testing.T) {
+	for _, tc := range []struct {
+		engine, target, mode string
+		receiving            bool
+	}{
+		{"xunlei", "https://cdn.example.com/install.exe", routeUnknown, false},
+		{"aria2", "http://8.8.8.8:8299/file.deb", routeSingle, true},
+	} {
+		t.Run(tc.engine, func(t *testing.T) {
+			s, _, mux := setup(t)
+			s.SmartHTTP = true
+			u, _, _ := login(t, s, mux, "reader", "user")
+			ctx := t.Context()
+			var calls atomic.Int32
+			s.probes.testTransport = routeTransport(func(r *http.Request) (*http.Response, error) {
+				calls.Add(1)
+				return &http.Response{StatusCode: 200, Header: http.Header{}, ContentLength: 5, Body: io.NopCloser(strings.NewReader("hello"))}, nil
+			})
+			src := downloaders.Source{Kind: "url", URL: tc.target}
+			w := work{id: "test", attempt: "attempt", backend: tc.engine, routingMode: tc.mode, source: []byte(`{"kind":"url","url":"` + tc.target + `"}`)}
+			_, err := s.DB.Exec("INSERT INTO tasks(id,owner_id,source_json,attempt_id,state,created_at,updated_at) VALUES('test',?,?,'attempt','queued',1,1)", u.ID, w.source)
+			smartOK(t, err)
+			_, err = s.DB.Exec("UPDATE tasks SET state='dispatching',backend=?,started_at=unixepoch() WHERE id='test'", w.backend)
+			smartOK(t, err)
+			_, err = s.DB.Exec("UPDATE tasks SET state='running' WHERE id='test'")
+			smartOK(t, err)
+			for range 2 {
+				s.startComparison(ctx, w, src, tc.receiving)
+			}
+			deadline := time.Now().Add(2 * time.Second)
+			for len(s.probes.slots) > 0 && time.Now().Before(deadline) {
+				time.Sleep(time.Millisecond)
+			}
+			if calls.Load() != 1 {
+				t.Fatal(calls.Load())
+			}
+			tx, err := s.DB.BeginTx(ctx, nil)
+			smartOK(t, err)
+			defer tx.Rollback()
+			_, err = tx.Exec("UPDATE tasks SET state='ready',finished_at=unixepoch(),result_bytes=5 WHERE id='test'")
+			smartOK(t, err)
+			smartOK(t, s.settle(ctx, tx, w, 5, false))
+			smartOK(t, tx.Commit())
+			item, err := s.get(ctx, u.ID, w.id)
+			smartOK(t, err)
+			list, _, err := s.list(ctx, u.ID, "", "", "")
+			smartOK(t, err)
+			if item.Comparison == nil || item.Comparison.Method != "direct" || len(list) != 1 || list[0].Comparison == nil {
+				t.Fatalf("missing comparison: %+v", item)
+			}
+		})
 	}
 }

@@ -6,12 +6,18 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net"
 	"net/http"
+	"net/netip"
 	"net/url"
+	"path"
+	"strconv"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
+	"github.com/MoMoJee/fetchlane/internal/downloaders/surge"
 )
 
 // Capture only timings and counts, never response bytes or access URLs.
@@ -73,8 +79,9 @@ type probe struct {
 func (p *probe) snapshot() measurement { p.Lock(); defer p.Unlock(); return p.m }
 
 type probes struct {
-	active sync.Map
-	slots  chan struct{}
+	testTransport http.RoundTripper
+	active        sync.Map
+	slots         chan struct{}
 }
 
 func (s Service) cancelEndedProbes(ctx context.Context) {
@@ -88,21 +95,68 @@ func (s Service) cancelEndedProbes(ctx context.Context) {
 	})
 }
 
-func (s Service) startComparison(ctx context.Context, w work, src downloaders.Source) {
-	if !s.SmartHTTP || !smartHTTP(src) || w.backend == "baidu" || w.routingMode != "" && w.routingMode != routePublic {
-		return
+// Route eligibility and the baseline are independent. For a nonstandard
+// port, only the already transferring public IP and port are eligible.
+func comparisonTarget(src downloaders.Source, mode string, receiving bool) (*url.URL, *http.Transport) {
+	if !smartHTTP(src) {
+		return nil, nil
 	}
 	u, err := url.Parse(src.URL)
-	if err != nil || sensitiveURL(u) || opaqueHTTPEntry(u) || w.routingMode == "" && u.RawQuery != "" {
+	if err != nil || sensitiveURL(u) || opaqueHTTPEntry(u) || strings.Contains(src.URL, ",") {
+		return nil, nil
+	}
+	if mode != routePublic && u.RawQuery != "" {
+		return nil, nil
+	}
+	if surge.AcceptsSource(src) {
+		switch mode {
+		case routePublic, "":
+			return u, comparisonTransport
+		case routeUnknown:
+			if path.Ext(u.Path) != "" {
+				return u, comparisonTransport
+			}
+		}
+		return nil, nil
+	}
+	if !receiving || (mode != routeSingle && mode != "") || path.Ext(u.Path) == "" || u.RawQuery != "" {
+		return nil, nil
+	}
+	ip, err := netip.ParseAddr(u.Hostname())
+	if err != nil || !surge.PublicAddress(ip) {
+		return nil, nil
+	}
+	port, err := strconv.ParseUint(u.Port(), 10, 16)
+	if err != nil || port < 1024 {
+		return nil, nil
+	}
+	pinned := netip.AddrPortFrom(ip, uint16(port)).String()
+	tr := comparisonTransport.Clone()
+	tr.DialContext = func(ctx context.Context, network, address string) (net.Conn, error) {
+		if address != pinned {
+			return nil, errors.New("unexpected comparison destination")
+		}
+		return (&net.Dialer{}).DialContext(ctx, network, pinned)
+	}
+	return u, tr
+}
+
+func (s Service) startComparison(ctx context.Context, w work, src downloaders.Source, receiving bool) {
+	if !s.SmartHTTP || w.backend == "baidu" {
 		return
 	}
+	u, transport := comparisonTarget(src, w.routingMode, receiving)
+	if u == nil {
+		return
+	}
+
 	select {
 	case s.probes.slots <- struct{}{}:
 	default:
 		return
 	}
 	var round int
-	err = s.DB.QueryRowContext(ctx, `UPDATE delivery_runs SET sample='{"Invalid":"interrupted"}' WHERE task_id=? AND round=(SELECT retries FROM tasks WHERE id=? AND attempt_id=?) AND sample IS NULL RETURNING round`, w.id, w.id, w.attempt).Scan(&round)
+	err := s.DB.QueryRowContext(ctx, `UPDATE delivery_runs SET sample='{"Invalid":"interrupted"}' WHERE task_id=? AND round=(SELECT retries FROM tasks WHERE id=? AND attempt_id=? AND state IN ('dispatching','running')) AND sample IS NULL RETURNING round`, w.id, w.id, w.attempt).Scan(&round)
 	if err != nil {
 		<-s.probes.slots
 		return
@@ -112,7 +166,10 @@ func (s Service) startComparison(ctx context.Context, w work, src downloaders.So
 	s.probes.active.Store(w.id, p)
 	go func() {
 		defer func() { cancel(); s.probes.active.CompareAndDelete(w.id, p); <-s.probes.slots }()
-		client := &http.Client{Transport: comparisonTransport, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+		client := &http.Client{Transport: transport, CheckRedirect: func(_ *http.Request, _ []*http.Request) error { return http.ErrUseLastResponse }}
+		if s.probes.testTransport != nil {
+			client.Transport = s.probes.testTransport
+		}
 		p.run(ctx, client, u.String())
 		b, _ := json.Marshal(p.snapshot())
 		_, _ = s.DB.ExecContext(context.Background(), `UPDATE delivery_runs SET sample=? WHERE task_id=? AND round=? AND result IS NULL`, string(b), w.id, round)
@@ -202,6 +259,9 @@ func (s Service) settle(ctx context.Context, tx *sql.Tx, w work, total int64, tr
 	}
 	var m measurement
 	_ = json.Unmarshal([]byte(raw), &m)
+	if raw == "{}" && smartHTTP(src) && w.backend != "baidu" {
+		m.Invalid = "not_started"
+	}
 	if v, ok := s.probes.active.Load(w.id); ok && v.(*probe).round == round {
 		p := v.(*probe)
 		p.cancel()
