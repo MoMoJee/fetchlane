@@ -26,6 +26,6 @@
 | [2026-12-14-05-task-files](2026-12-14-05-task-files.md) | 按任务取回文件和查看打包进度 | done | [实施与验证](../changelog/2026-12-14-05-task-files.md) |
 | [2026-12-14-06-token-download-skill](2026-12-14-06-token-download-skill.md) | 个人 Token 只读权限与大文件下载加速助手 | done | [应用上线与技能收录](../changelog/2026-12-14-06-token-download-skill.md) |
 | 2026-12-14-07-current-docs | 核对 [README](../../README.md)、常用手册与索引，区分已发布功能和待验收项目 | done | 构建、Go 测试、预览和文档链接检查通过 |
-| [2026-12-14-08-smart-route-learning](2026-12-14-08-smart-route-learning.md) | 智能选路长期学习与用户主动停路反馈 | in-progress | [实施与验证](../changelog/2026-12-14-08-smart-route-learning.md) |
-| [2026-12-14-09-storage-pressure-cleanup](2026-12-14-09-storage-pressure-cleanup.md) | 存储空间不足时自动清理，保护在用与未取回成品 | in-progress | [实施与验证](../changelog/2026-12-14-09-storage-pressure-cleanup.md) |
-| [2026-12-14-10-download-time-savings](2026-12-14-10-download-time-savings.md) | 每次成功下载记录预计节省时间，按来源选用固定基准或单连接对照 | in-progress | [实施与验证](../changelog/2026-12-14-10-download-time-savings.md) |
+| [2026-12-14-08-smart-route-learning](2026-12-14-08-smart-route-learning.md) | 智能选路长期学习与用户主动停路反馈 | done | [实施与验证](../changelog/2026-12-14-08-smart-route-learning.md) |
+| [2026-12-14-09-storage-pressure-cleanup](2026-12-14-09-storage-pressure-cleanup.md) | 存储空间不足时自动清理，保护在用与未取回成品 | done | [实施与验证](../changelog/2026-12-14-09-storage-pressure-cleanup.md) |
+| [2026-12-14-10-download-time-savings](2026-12-14-10-download-time-savings.md) | 每次成功下载记录预计节省时间，按来源选用固定基准或单连接对照 | done | [实施与验证](../changelog/2026-12-14-10-download-time-savings.md) |

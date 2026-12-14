@@ -1,11 +1,12 @@
 # 文档索引
 
-> 最近核对 2026-12-14 · 最近一次[正式发布记录](changelog/2026-12-14-06-token-download-skill.md#正式发布)对应 `fdde2a5d`。各专题分别标明代码能力和现场验收范围。
+> 最近核对 2026-12-15 · 最近一次[正式发布记录](changelog/2026-12-14-10-download-time-savings.md#正式发布)对应 `500318ac`。各专题分别标明代码能力和现场验收范围。
 
 从 [README](../README.md) 开始使用。开发接口见 [OpenAPI](../api/openapi.yaml) 和[数据与 API 契约](plan/first-release/backend-contracts.md)，部署从[运行配置与初始化](operations/runtime-contract.md)开始。
 
 | 文档 | 用途 | 状态 |
 |---|---|---|
+| [智能选路学习](plan/2026-12-14-08-smart-route-learning.md)、[空间回收](plan/2026-12-14-09-storage-pressure-cleanup.md)、[下载耗时对照](plan/2026-12-14-10-download-time-savings.md) | 手动停路反馈、容量保护与节省时间 | 已上线 |
 | [需求](requirements.md) | 功能范围与验收条件 | 当前需求 |
 | [首版验收](acceptance.md) | 现场执行口径、通过标准和证据 | [早期候选逐项证据](plan/first-release/candidate-acceptance.md) |
 | [荟下载 AI 助手技能](../SKILL.md) | 已授权的 AI 在本机下载大文件过慢时主动加速，取回后继续原任务 | [配套权限已上线](changelog/2026-12-14-06-token-download-skill.md#正式发布)，[固定站点版已收录](changelog/2026-12-14-06-token-download-skill.md#技能收录) |
