@@ -1,4 +1,6 @@
-# 智能 HTTP 候选部署与验收
+# 智能 HTTP 竞速部署与验收
+
+> 最近核对 2026-12-14 · 应用默认启用，三路现场结果待补
 
 ## 部署
 
@@ -25,7 +27,7 @@ curl -fsS -X POST -H "Authorization: Bearer $CANCEL_TOKEN" \
   "$BASE/api/v1/tasks/$TASK_ID/routes/$ATTEMPT_ID/cancel"
 ```
 
-停路要求任务归属、会话 CSRF 或令牌 `cancel` 权限。停止请求成功返回 `202`，再次调用已记录路线也返回 `202`。只剩最后一路时，以整单取消停止。管理员可查看路线及 `task_route_decision` 审计，用户的路线控制只作用于自己的任务。
+停路要求任务归属、会话 CSRF 或令牌 `cancel` 权限。停止请求成功返回 `202`，再次调用已记录路线也返回 `202`。只剩最后一路时，停路返回 `409 last_active_route`，须调用整单取消。管理员可查看路线及 `task_route_decision` 审计，用户的路线控制只作用于自己的任务。
 
 ## 隔离验收
 

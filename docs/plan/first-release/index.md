@@ -1,12 +1,12 @@
 # FetchLane 首版执行手册
 
-> 任务 `2026-12-12-02-first-release-delivery` · 2026-12-12 · in-progress
+> 最近核对 2026-12-14 · 首版任务 `2026-12-12-02-first-release-delivery`
 
-首版采用 Go + SQLite 后端与 React + TypeScript 前端。同一 Go 服务提供 Web 面板和 API。迅雷与百度网盘是必需后端，aria2 为可选。有真实账号或部署依赖的任务在联调时接入，应用骨架、受控夹具和数据库可立即开工。
+本手册保留首版任务编号和验收方法。当前部署请查[运行配置](../../operations/runtime-contract.md)和[最新发布依据](../../index.md)。早期候选中的版本号、迁移数和百度禁派发例外只适用于相应批次。
 
 | 入口 | 可直接用于 |
 |---|---|
-| [工程基线](engineering-baseline.md) | 选型、版本和依赖锁定、目录、从干净检出开始的第一张任务、配置和构建命令 |
+| [工程基线](engineering-baseline.md) | 选型、版本和依赖锁定、目录、配置和构建命令 |
 | [实施任务清单](implementation.md) | F01–F20 的依赖、负责人角色、步骤、文件落点、交付物、通过条件与外部联调分支 |
 | [数据与 API 契约](backend-contracts.md) | SQLite 迁移、接口、错误、状态、调度事务、文件移交及恢复顺序 |
 | [React 前端方案](web.md) | 路由、页面、交互、权限、异常状态及浏览器验收 |
@@ -14,11 +14,11 @@
 | [候选验收清单](candidate-acceptance.md) | 按候选版本追踪实机证据、自动化与发布待办 |
 | [首版总计划](../2026-12-12-02-first-release-delivery.md) | 阶段、风险、状态、业务与运维分工与已确认输入 |
 
-## 开工和持续维护
+## 从哪里开始
 
-1. 研发负责人从 F01 开始。实现前执行 [依赖与命令检查](engineering-baseline.md)，先交付 Go/React 同源页面、锁文件和本地构建说明。执行顺序及下一张可拉取的任务按 [实施任务清单](implementation.md)。
-2. 并行跟进 F08、F09 的现场预检，分别记录迅雷固定镜像和百度真实授权结果。已有公司 OIDC 配置时并行准备 F05 的真实联调。开发不依赖现场数据的分支照常运行。
-3. 每次合入前按任务对应的 E 编号运行适用验证，更新任务状态、证据和变更说明。在发布候选上复跑全部必测项，保存构建与现场证据。完整实施沿用同一任务 ID。
+1. 本地开发按[工程基线](engineering-baseline.md)安装依赖并先构建网页。代码变更按[开发规范](../../development.md)提交与同步。
+2. 变更请求或响应时核对 [OpenAPI](../../../api/openapi.yaml)、Go 路由和前端类型。新增迁移时验证空库、旧库升级和离线恢复。
+3. 按影响范围运行 E 用例。另查[智能 HTTP 竞速](../../operations/smart-http-racing.md)、[节点操作](../../operations/surge-node-acceptance.md)与[索引成品恢复](../../operations/runtime-contract.md#恢复与验收命令)的专项步骤。
 
 ## 执行记录格式
 

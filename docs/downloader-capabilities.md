@@ -2,13 +2,13 @@
 
 [Surge 接入计划](plan/2026-12-13-05-surge-viewturbo.md) 定义普通 HTTP/HTTPS 文件下载、代理约束和智能选路。已通过普通用户手选、跨域重定向和成品 SHA-256 的正式网页验收。多来源吞吐对照待取样。
 
-> 最近核对 2026-12-13 · 下载器能力与验收证据
+> 最近核对 2026-12-14 · 下载器能力与验收证据
 
 | 后端 | 首版地位 | 输入与能力声明 | 接入和验收证据 |
 |---|---|---|---|
-| 迅雷 | 必需 | 候选 HTTP、HTTPS、FTP、磁力、种子与迅雷链接，逐项实测确定。声明进度、取消、续传、作业关联、产物和清理、会员能力及各参数实际范围。 | E01、E07、E08、E11、E15。记录会员状态、输入到产物的绑定以及尚不可用的参数。按 [最小契约和取证表](xunlei-adapter-contract.md) 回填。 |
-| 百度网盘 | 必需 | 使用百度网盘专用协议，接收获授权网盘路径、文件标识、无提取码或带提取码分享。声明 OAuth 目录及账号权益、转存与状态查询、下载地址、Range、错误透传及临时转存清理。 | E18。由真实账号测准入与能力，记录路径与文件标识下载、两类分享尝试、授权内转存链路和实际错误。 |
-| aria2 | 可选 | 可作为普通 HTTP(S) 后端及基线候选。所支持的其他协议、并发、限速、断点、取消与原始错误按实测登记。 | 启用时按 E08、E09、E17 记录真实结果。原始错误契约始终覆盖 aria2 的消息结构。 |
+| 迅雷 | 必需 | HTTP(S)、FTP、迅雷链接、电驴、磁力，公开种子按下表转换。连接由原版控制。 | 同名隔离、取消、重启与大文件对照见[候选证据](plan/first-release/candidate-acceptance.md)。 |
+| 百度网盘 | 必需 | OAuth 支持授权路径与文件 ID。纯 CLI 支持分享。并行模式用 OAuth 取回，分享另需 CLI。 | [正式分享实测](changelog/2026-12-14-03-baidu-storage-scheduler.md#正式构建验收)覆盖多文件和 Range。自分享须单独配置与验收。 |
+| aria2 | 可选 | HTTP(S)、FTP、SFTP、磁力和种子，依赖实例编译能力。 | 单源并发见下表，按需验证 E08、E09 和 E17。 |
 | Surge v0.13.1 | 可选，默认关闭 | 普通公网 HTTP/HTTPS、原生最终状态、任务续传、精确停止。支持可选 `expected_sha256`。 | 固定版契约测试覆盖晚到提交和回收。启用须验收代理公网出口，正式网页实测见 [发布记录](plan/2026-12-13-05-surge-viewturbo.md#正式发布)。 |
 
 ## 运行时注册表
@@ -26,7 +26,7 @@
 | `max_tries` | `max-tries` | 1–20 次 |
 | `resume` | `continue` | 布尔值 |
 
-两种引擎的协议及 BT 应用入口见下方 RC9 与 RC10 能力表。迅雷和百度不开放用户可编辑的引擎参数，页面按注册表显示。百度私有路径和文件 ID 需启用获授权实例，分享还需配套能力。 [aria2 官方手册](https://aria2.github.io/manual/en/html/aria2c.html)
+多协议和 BT 路由见下表。迅雷和百度不开放用户可编辑的引擎参数，页面按注册表显示。百度私有路径和文件 ID 需启用获授权实例，分享还需配套能力。 [aria2 官方手册](https://aria2.github.io/manual/en/html/aria2c.html)
 
 ## 迅雷当前证据
 
@@ -38,17 +38,17 @@
 - 开放平台 FAQ 将分享接口限定在开放平台创建与获授权的链接，并注明企业开发者限制。百度官方工具文档给出无码分享、内嵌提取码或单独提供提取码、指定转存目录、等待异步转存再下载的流程。FetchLane 尝试处理两类分享，验收按真实账号权限记录每类结果。 [开放平台分享限制](https://help.baidu.com/question?class=0&id=1002133&prod_id=257) · [百度 CLI 下载与转存文档](https://github.com/baidu-netdisk/bdpan-storage/blob/main/skills/baidu-drive/reference/bdpan-commands.md#download---下载文件)
 - 开放平台支持 HTTP Range，客户端负责组装。百度对超过 50 MiB 的下载有 User-Agent 要求，验收使用符合要求的原生客户端标识。百度 FAQ 说明超级会员不受该下载限速策略约束，实际速度仍按账号和链路采样。 [Range 说明](https://help.baidu.com/question?class=0&id=1002150&prod_id=257) · [User-Agent 说明](https://help.baidu.com/question?class=0&id=1002117&prod_id=257) · [会员限速说明](https://help.baidu.com/question?class=0&id=1002116&prod_id=257)
 
-## RC9 多协议接入
+## 多协议接入
 
 | 后端 | 应用声明及传输 |
 |---|---|
 | 原版迅雷 | HTTP、HTTPS、FTP、迅雷链接、电驴和磁力走同一面板资源解析及原生任务提交。按返回的文件数量提交选择范围，保留原生任务状态和 `speed`。原版实机已验证上述资源解析和磁力开传。逐协议正式交付与多文件首次复验继续登记。 |
 | aria2 | HTTP、HTTPS、FTP、SFTP 和磁力调用 `addUri`。上传的 `.torrent` 与 HTTP(S) 种子链接读取为有界元数据，再用 `addTorrent` 提交，磁力以原生父子 GID 关联跟踪。具体部署要求 aria2 编译启用相应协议。 |
-| 百度网盘 | 正式入口继续暂不可用。 |
+| 百度网盘 | [运行模式](operations/runtime-contract.md#百度官方-api-并行下载)决定可用来源。禁用或缺少相应授权时不可派发。 |
 
 链接依据协议、语法、用户授权和已声明的引擎能力选择。旧 `sources.allowed_hosts` 字段仍可读取，派发不使用该字段。Metalink 尚无平台交付与清理契约。迅雷云盘取回与官方 App 推送已移出首版。aria2 参数见 [官方 RPC 手册](https://aria2.github.io/manual/en/html/aria2c.html#rpc-interface)。
 
-## RC10 BT 种子路由
+## BT 种子路由
 
 | 种子 | 智能模式 | 手选迅雷 | 手选 aria2 |
 |---|---|---|---|

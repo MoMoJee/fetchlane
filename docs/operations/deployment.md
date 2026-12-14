@@ -1,6 +1,6 @@
 # 部署说明
 
-> 最近核对 2026-12-14 · `fdde2a5d` 正式运行 · [发布验证](../changelog/2026-12-14-06-token-download-skill.md#正式发布)
+> 最近核对 2026-12-14 · `fdde2a5d` 最近发布版本 · [发布验证](../changelog/2026-12-14-06-token-download-skill.md#正式发布)
 
 ## 私有运维登记
 
@@ -25,22 +25,21 @@ git config --local --get fetchlane.opsWorktree
 
 ## 运行和交付要求
 
-- 配置应能指定访问入口、组织 OIDC、暂存和成品卷、持久总预算与 SSD 水位、任务策略、下载器连接和百度远端临时目录。应用初值来自 [默认配置](../../config/defaults.json)，部署值由环境注入，凭据通过部署环境管理。公司 OIDC 和百度目录 OAuth 分别登记。
+- 配置应能指定访问入口、组织 OIDC、暂存和成品卷、持久总预算与 SSD 水位、任务策略、下载器连接和百度远端临时目录。应用初值来自 [默认配置](../../config/defaults.json)，部署值由[受控 JSON](runtime-contract.md)覆盖，凭据通过部署环境管理。公司 OIDC 和百度目录 OAuth 分别登记。
 - 启动前验证数据卷已挂载并可写。SQLite、文件和归档按业务规则备份和恢复，SSD 暂存受容量控制。重启后对账后端任务与平台记录。
 - 提供 HTTP 就绪与业务入口检查。记录版本及构建标识、备份恢复步骤和回滚边界。验证旧版本能使用恢复后的数据库及文件元数据，再实施需要回退的升级。
 - 按 [首版验收说明](../acceptance.md) 验收并核对 RTO、RPO 与检查点。部署负责人将实测版本、入口、数据位置、负责人和回滚步骤登记到私有运维项目。应用通用约束与接口变更回写本项目，跨仓库配套更新在私有运维记录中关联。
 
-## Surge 与 ViewTurbo 试点交接
+## Surge 与 ViewTurbo
 
-本阶段先验收独立 ViewTurbo 镜像、状态和健康接口。FetchLane 的 Surge 适配与智能竞速按 [接入与验收计划](../plan/2026-12-13-05-surge-viewturbo.md) 实施，前置筛选与加开时机见 [选路专题](../plan/2026-12-13-06-surge-routing-policy.md)。
+[Surge 下载](../plan/2026-12-13-05-surge-viewturbo.md#正式发布)已通过正式网页验收。启用前检查代理和[会话健康](downloader-health.md)。节点写操作另按[节点验收](surge-node-acceptance.md)验证权限、切换与恢复。
 
 - 代理镜像由独立 ViewTurbo 项目交付。两个镜像均使用验收过的摘要，部署方管理会话卷和三类受限入口，分别用于 Surge 控制、HTTP 代理数据和 ViewTurbo 管理。服务间凭据在运行时注入。
 - 在实际部署点验证 Surge 的源站探测、跳转、分片和重试遵守代理边界。就绪判定使用端到端 HTTPS 探测，串联代理掉线、直连路径不可用和探测恢复的验收。ViewTurbo 的 HTTP 接口、镜像摘要及维护流程按私有运维登记交接。
 
-
 ## 智能 HTTP 多引擎竞速
 
-使用 [智能 HTTP 候选验收](smart-http-racing.md) 核对新增迁移、现有槽位预算、专用 API 权限、实际三路进度、停止与回收。
+使用 [智能 HTTP 隔离验收](smart-http-racing.md) 核对新增迁移、现有槽位预算、专用 API 权限、实际三路进度、停止与回收。
 
 ## 百度官方并行下载与索引存储
 
