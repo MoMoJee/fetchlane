@@ -1,12 +1,12 @@
 # 文档索引
 
-> 最近核对 2026-12-15 · 最近一次[正式发布记录](changelog/2026-12-14-10-download-time-savings.md#对照修正发布)对应 `5bc510ef`。各专题分别标明代码能力和现场验收范围。
+> 最近核对 2026-12-15 · 最近一次[正式发布记录](changelog/2026-12-15-06-baidu-review.md#正式发布)对应 `d81656b2`。各专题分别标明代码能力和现场验收范围。
 
 从 [README](../README.md) 开始使用。开发接口见 [OpenAPI](../api/openapi.yaml) 和[数据与 API 契约](plan/first-release/backend-contracts.md)，部署从[运行配置与初始化](operations/runtime-contract.md)开始。
 
 | 文档 | 用途 | 状态 |
 |---|---|---|
-| [百度候选发布复核](changelog/2026-12-15-06-baidu-review.md) | 预算范围、严格 FIPS、验证与回退 | 本地通过，待现场验收 |
+| [百度发布复核](changelog/2026-12-15-06-baidu-review.md) | 预算范围、严格 FIPS、验证与回退 | 已上线，真实百度分享全程吞吐待验 |
 | [智能选路学习](plan/2026-12-14-08-smart-route-learning.md)、[空间回收](plan/2026-12-14-09-storage-pressure-cleanup.md)、[下载耗时对照](plan/2026-12-14-10-download-time-savings.md) | 手动停路反馈、容量保护与节省时间 | 已上线 |
 | [需求](requirements.md) | 功能范围与验收条件 | 当前需求 |
 | [首版验收](acceptance.md) | 现场执行口径、通过标准和证据 | [早期候选逐项证据](plan/first-release/candidate-acceptance.md) |
@@ -16,9 +16,9 @@
 | [下载器能力表](downloader-capabilities.md) | 首版后端、声明能力与实测证据 | 按后端列出协议和实测范围 |
 | [百度并行下载](plan/2026-12-13-04-baidu-parallel-download.md) | 分享转存、官方 API、分片选路和现场验收 | RC17 已发布，后续见 V31/V32 |
 | [百度顺序存储与动态调度](plan/2026-12-14-03-baidu-storage-scheduler.md) | 真实分享下载、连接分配和持久化 | 已发布 `27ebf34` |
-| [百度持久写入优化](plan/2026-12-15-03-idle-throughput.md) | 直接写并发、前台读取保护与重放方法 | 隔离候选 |
-| [百度下载中间处理](plan/2026-12-15-04-baidu-pipeline.md) | 断点、慢分片、源摘要、暂存写入和缓冲复用 | 隔离候选 |
-| [跨平台存储与内存适配](operations/deployment.md#跨平台自测) | 架构范围、低内存行为与隔离自测 | 隔离候选 |
+| [百度持久写入优化](plan/2026-12-15-03-idle-throughput.md) | 直接写并发、前台读取保护与重放方法 | 已上线，争用数据来自隔离测试 |
+| [百度下载中间处理](plan/2026-12-15-04-baidu-pipeline.md) | 断点、慢分片、源摘要、暂存写入和缓冲复用 | 已上线，真实分享待验 |
+| [跨平台存储与内存适配](operations/deployment.md#跨平台自测) | 架构范围、低内存行为与隔离自测 | Linux amd64 已上线，其他平台见自测范围 |
 | [V31 索引成品备份](plan/2026-12-14-04-v31-backup.md) | 离线备份、校验和隔离恢复 | 现场单件恢复通过 |
 | [百度公用账号自分享](plan/2026-12-13-07-baidu-self-share.md) | 自分享原件核验、目录限制及官方分片 | 已实现，默认关闭，待现场复验 |
 | [下载器后台账号](downloader-accounts.md) | 管理员页面、管理 API 和适配器接入 | 已完成本地验证 |

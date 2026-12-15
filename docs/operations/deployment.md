@@ -1,6 +1,6 @@
 # 部署说明
 
-> 最近核对 2026-12-15 · `5bc510ef` 最近发布版本 · [发布验证](../changelog/2026-12-14-10-download-time-savings.md#对照修正发布)
+> 最近核对 2026-12-15 · `d81656b2` 最近发布版本 · [发布验证](../changelog/2026-12-15-06-baidu-review.md#正式发布)
 
 ## 私有运维登记
 
@@ -43,13 +43,13 @@ git config --local --get fetchlane.opsWorktree
 
 ## 百度官方并行下载与索引存储
 
-含[低优先级直写](../changelog/2026-12-15-03-idle-throughput.md)的候选版本可设置 `FETCHLANE_BAIDU_IDLE_WRITES=1`。仅 Linux 支持顺序存储的百度索引成品直接写使用该选项，默认关闭。先验证空闲写速，再用独立读负载验证实际调度效果。持续争用时核对暂存余量和交付进度。若后台写入长时间停顿，移除开关后按常规流程重启应用。
+含[低优先级直写](../changelog/2026-12-15-03-idle-throughput.md)的版本可设置 `FETCHLANE_BAIDU_IDLE_WRITES=1`。仅 Linux 支持顺序存储的百度索引成品直接写使用该选项，默认关闭。先验证空闲写速，再用独立读负载验证实际调度效果。持续争用时核对暂存余量和交付进度。若后台写入长时间停顿，移除开关后按常规流程重启应用。
 
 按 [V31/V32 候选构建、验收与回退](../plan/2026-12-14-03-baidu-storage-scheduler.md#候选构建与现场操作) 分别选择下载调度和新索引成品写入开关。V31 写入关闭后，现有索引成品仍由支持 V31 的版本服务。旧二进制的恢复以一致快照演练为准。
 
 ## 跨平台自测
 
-以下适用于[跨平台候选](../changelog/2026-12-15-05-portable-storage.md)。在仓库根执行，脚本创建临时卷和独立数据库，验证配置、迁移和回环就绪后关闭实例并清理。可传入 `--emulator` 指定用户态模拟器。
+以下适用于[跨平台存储优化](../changelog/2026-12-15-05-portable-storage.md)。在仓库根执行，脚本创建临时卷和独立数据库，验证配置、迁移和回环就绪后关闭实例并清理。可传入 `--emulator` 指定用户态模拟器。
 
 ```sh
 CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o ./fetchlane ./cmd/fetchlane

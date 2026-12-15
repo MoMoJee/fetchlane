@@ -1,6 +1,6 @@
 # 跨平台存储与内存适配
 
-完成[候选计划](../plan/2026-12-15-05-portable-storage.md)，部署自测见[运行说明](../operations/deployment.md#跨平台自测)。不改变配置文件、索引或数据库格式。
+Linux amd64 已随 d81656b2 [正式发布](2026-12-15-06-baidu-review.md#正式发布)。完成[适配计划](../plan/2026-12-15-05-portable-storage.md)，部署自测见[运行说明](../operations/deployment.md#跨平台自测)。不改变配置文件、索引或数据库格式。
 
 ## 改动
 
