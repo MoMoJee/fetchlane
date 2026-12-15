@@ -37,7 +37,11 @@ type sequenceQueue struct {
 }
 
 func newSequenceQueue() *sequenceQueue {
-	return &sequenceQueue{writes: make(chan struct{}, sequentialWriteSlots), placement: make(chan struct{}, 1)}
+	return &sequenceQueue{
+		verify:    writeAdmission{limit: mappingSlots()},
+		writes:    make(chan struct{}, sequentialWriteSlots),
+		placement: make(chan struct{}, 1),
+	}
 }
 
 // Batches share the same verification slots, so a single cache suffices.
@@ -46,7 +50,7 @@ func (q *sequenceQueue) attachBuffers() chan mappedBlock {
 	q.poolMu.Lock()
 	defer q.poolMu.Unlock()
 	if q.batches == 0 {
-		q.buffers = make(chan mappedBlock, verifySlots)
+		q.buffers = make(chan mappedBlock, q.verify.capacity())
 	}
 	q.batches++
 	return q.buffers
@@ -169,7 +173,7 @@ func (b *sequenceBatch) sampleWrites(ctx context.Context) {
 		case <-ctx.Done():
 			return
 		case <-ticker.C:
-			slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_write_progress", "bytes", b.received.Load(), "write_slots", len(b.queue.writes), "verification_slots", b.queue.verify.count())
+			slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_write_progress", "bytes", b.received.Load(), "write_slots", len(b.queue.writes), "verification_slots", b.queue.verify.count(), "verification_capacity", b.queue.verify.capacity())
 		}
 	}
 }

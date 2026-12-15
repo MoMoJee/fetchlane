@@ -171,7 +171,7 @@ curl -fsS -D range.headers -H "Authorization: Bearer $FETCHLANE_TOKEN" \
 | `downloaders.baidu.app_root` | 官方应用允许读取的路径。仅提供分享时可沿用既有专属目录。配置 CLI 时并行模式还接受已授权的 `/apps/bdpan/FetchLane` 或 `/apps/bdpan`。选择满足需求的最窄范围。分享副本目录内的路径和 ID 不接受由用户直接提交。 |
 | `downloaders.baidu.user_agent` | 继续用百度开放平台要求的 `pan.baidu.com` User-Agent。 |
 | `downloaders.baidu.cli_download_fallback` | 缺省关闭。仅在确认分享已转存、并行与常规官方 Range 均无法读取时，允许在受验环境对 Range 兼容性或传输错误使用 CLI 回退。百度明确的鉴权、限流、权益和完整性错误直接返回。正式高速验收保持关闭。 |
-| `downloaders.baidu.sequential_storage` | V31 顺序写入开关，要求开启并行下载。关闭后停止新写入，已有索引成品仍可读取。 |
+| `downloaders.baidu.sequential_storage` | V31 顺序写入开关，要求开启并行下载。关闭后停止新写入，已有索引成品仍可读取。支持架构、文件系统和内存判定见[跨平台自测](deployment.md#跨平台自测)。 |
 | `downloaders.baidu.dynamic_scheduler` | V32 动态调度开关，要求开启并行下载且百度 `slots` 为 1–3。可与顺序存储独立启用。 |
 
 服务通过该授权取得全文件各处的普通分片，从各次签发结果汇总域名，再用该域名 DNS 地址的实测速率和逐段摘要选最多 3 节点。连接仍使用签名域名校验 TLS。Linux 从系统配置的递归 DNS 读取记录 TTL，并按 TTL 更新；无法获得可核验的 TTL、可用地址或摘要时使用常规的官方 `dlink` 分片。专用连接池与普通路径使用同一个 192 条 TCP 上限，空闲也计入。取链在同一授权下按每秒一次节流。

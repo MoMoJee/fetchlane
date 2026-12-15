@@ -1,4 +1,4 @@
-//go:build !linux || !amd64
+//go:build !linux || !(amd64 || arm64 || loong64 || riscv64)
 
 package tasks
 
@@ -7,6 +7,8 @@ import (
 	"io"
 	"os"
 )
+
+func mappingSlots() int { return verifySlots }
 
 func placeSequentialOutput(context.Context, *os.Root, string, int64) (*os.File, string, placementResult, error) {
 	return nil, "", placementResult{}, placementUnavailable

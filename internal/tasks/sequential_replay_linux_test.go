@@ -1,4 +1,4 @@
-//go:build linux && amd64
+//go:build linux && (amd64 || arm64 || loong64 || riscv64)
 
 package tasks
 
@@ -37,16 +37,12 @@ func BenchmarkSequentialBacklog(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer closeDirect()
+	queue := newSequenceQueue()
 	batch := sequenceBatch{
-		queue: newSequenceQueue(), allocated: size, direct: direct,
-		buffers: make(chan mappedBlock, verifySlots),
+		queue: queue, allocated: size, direct: direct,
+		buffers: queue.attachBuffers(),
 	}
-	defer func() {
-		close(batch.buffers)
-		for block := range batch.buffers {
-			block.free()
-		}
-	}()
+	defer queue.detachBuffers()
 	data := make([]byte, piece)
 	for i := range data {
 		data[i] = byte(71 * i)

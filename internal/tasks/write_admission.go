@@ -12,6 +12,7 @@ import (
 type writeAdmission struct {
 	mu      sync.Mutex
 	active  int
+	limit   int
 	last    string
 	bytes   int64
 	pending []*writeRequest
@@ -24,6 +25,13 @@ type writeRequest struct {
 
 const writeQuantum = 512 << 20
 const verifySlots = 16
+
+func (q *writeAdmission) capacity() int {
+	if q.limit > 0 {
+		return q.limit
+	}
+	return verifySlots
+}
 
 func (q *writeAdmission) acquire(ctx context.Context, attempt string, size int64) error {
 	if err := ctx.Err(); err != nil {
@@ -59,7 +67,7 @@ func (q *writeAdmission) release() {
 }
 func (q *writeAdmission) count() int { q.mu.Lock(); defer q.mu.Unlock(); return q.active }
 func (q *writeAdmission) dispatch() {
-	for q.active < verifySlots && len(q.pending) > 0 {
+	for q.active < q.capacity() && len(q.pending) > 0 {
 		i := 0
 		for j, r := range q.pending {
 			same := q.last == r.attempt

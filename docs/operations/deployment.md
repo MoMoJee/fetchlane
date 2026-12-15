@@ -43,9 +43,25 @@ git config --local --get fetchlane.opsWorktree
 
 ## 百度官方并行下载与索引存储
 
-含[低优先级直写](../changelog/2026-12-15-03-idle-throughput.md)的候选版本可设置 `FETCHLANE_BAIDU_IDLE_WRITES=1`。仅 Linux amd64 的百度索引成品直接写使用该选项，默认关闭。先验证空闲写速，再用独立读负载验证实际调度效果。持续争用时核对暂存余量和交付进度。若后台写入长时间停顿，移除开关后按常规流程重启应用。
+含[低优先级直写](../changelog/2026-12-15-03-idle-throughput.md)的候选版本可设置 `FETCHLANE_BAIDU_IDLE_WRITES=1`。仅 Linux 支持顺序存储的百度索引成品直接写使用该选项，默认关闭。先验证空闲写速，再用独立读负载验证实际调度效果。持续争用时核对暂存余量和交付进度。若后台写入长时间停顿，移除开关后按常规流程重启应用。
 
 按 [V31/V32 候选构建、验收与回退](../plan/2026-12-14-03-baidu-storage-scheduler.md#候选构建与现场操作) 分别选择下载调度和新索引成品写入开关。V31 写入关闭后，现有索引成品仍由支持 V31 的版本服务。旧二进制的恢复以一致快照演练为准。
+
+## 跨平台自测
+
+以下适用于[跨平台候选](../changelog/2026-12-15-05-portable-storage.md)。在仓库根执行，脚本创建临时卷和独立数据库，验证配置、迁移和回环就绪后关闭实例并清理。可传入 `--emulator` 指定用户态模拟器。
+
+```sh
+CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -trimpath -o ./fetchlane ./cmd/fetchlane
+python3 scripts/portable_smoke.py ./fetchlane
+go test ./internal/store ./internal/tasks ./internal/rangehash
+```
+
+Linux amd64、arm64、loong64 和 riscv64 可在 ext4 使用预分配和直接写入。目标卷应支持打洞，应用需访问自身文件描述符。首次分配不符合机械盘位置偏好且设备明确报告为非旋转介质时直接复用分配。设备类型未知时保留原选区策略。没有 AVX-512 时走标准摘要实现。
+
+32 位 Linux、非 ext4 卷和 Windows 使用普通发布。旧索引成品的回收依赖打洞，跨设备迁移优先用一致备份还原为普通文件。Windows 空间预算按调用账户实际可用空间查询，启用提前回收前先用预览模式核对。外部下载器、卷挂载和代理另行验收。
+
+服务初始化时读取物理内存与默认挂载点下可见的 cgroup v2 内存硬上限，包含父级。取最小正值，每 128 MiB 给一个校验槽，最少一个、最多 16 个。未知时保留 16 个。512 MiB 容器对应 4 槽，常用 16 MiB 映射最多缓存 64 MiB，末批退出后释放。旧 32 MiB 分片、套接字、文件缓存及其他任务另计。调整容器内存后重新启动实例才重新计算。在 `sequential_write_progress` 日志中对照 `verification_capacity` 和 `verification_slots`。
 
 ## 迁移 0020
 

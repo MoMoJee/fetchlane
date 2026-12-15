@@ -33,3 +33,4 @@
 | [2026-12-15-02-baidu-cpu](2026-12-15-02-baidu-cpu.md) | 保留 192 连接并优化全程吞吐和 CPU | in-progress | [隔离验证](../changelog/2026-12-15-02-baidu-cpu.md) |
 | [2026-12-15-03-idle-throughput](2026-12-15-03-idle-throughput.md) | 百度空闲写入吞吐与前台读取延迟 | in-progress | [写队列与退让](../changelog/2026-12-15-03-idle-throughput.md) |
 | [2026-12-15-04-baidu-pipeline](2026-12-15-04-baidu-pipeline.md) | 百度中间处理与尾段性能 | in-progress | [实测与取舍](../changelog/2026-12-15-04-baidu-pipeline.md) |
+| [2026-12-15-05-portable-storage](2026-12-15-05-portable-storage.md) | 跨平台存储与小内存适配 | done | [验证记录](../changelog/2026-12-15-05-portable-storage.md) |

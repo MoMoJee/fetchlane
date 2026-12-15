@@ -1,4 +1,4 @@
-//go:build !linux && !windows
+//go:build !linux && !windows && !darwin
 
 package store
 
@@ -8,5 +8,5 @@ import (
 )
 
 func LockDatabase(string) (*os.File, error) {
-	return nil, errors.New("exclusive writer locking supports Linux and Windows")
+	return nil, errors.New("exclusive writer locking unsupported on this platform")
 }

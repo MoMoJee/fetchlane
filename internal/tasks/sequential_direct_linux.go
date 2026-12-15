@@ -1,4 +1,4 @@
-//go:build linux && amd64
+//go:build linux && (amd64 || arm64 || loong64 || riscv64)
 
 package tasks
 
@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strconv"
+	"strings"
 	"time"
 	"unsafe"
 
@@ -17,7 +19,8 @@ import (
 )
 
 const (
-	ioctlFiemap             = 0xc020660b // FS_IOC_FIEMAP on Linux amd64
+	// Linux asm-generic ioctl layout, 32-byte fiemap header.
+	ioctlFiemap             = 0xc020660b
 	maxPlacementAllocations = 32
 	placementTimeBudget     = 5 * time.Second
 )
@@ -97,6 +100,35 @@ func placementError(err error) error {
 	return err
 }
 
+// FIEMAP offsets are relative to the volume. statfs excludes filesystem
+// overhead and can put a valid extent beyond 100% on an almost full volume.
+func placementDevice(f *os.File, fallback float64) (string, float64) {
+	var st unix.Stat_t
+	if unix.Fstat(int(f.Fd()), &st) != nil {
+		return "", fallback
+	}
+	device := fmt.Sprintf("/sys/dev/block/%d:%d", unix.Major(st.Dev), unix.Minor(st.Dev))
+	if raw, err := os.ReadFile(filepath.Join(device, "size")); err == nil {
+		if sectors, err := strconv.ParseUint(strings.TrimSpace(string(raw)), 10, 64); err == nil && sectors > 0 {
+			return device, float64(sectors) * 512
+		}
+	}
+	return device, fallback
+}
+
+// A low physical address is only a placement hint for rotating storage.
+func nonRotatingDevice(device string) bool {
+	if device == "" {
+		return false
+	}
+	if _, err := os.Stat(filepath.Join(device, "partition")); err == nil {
+		// Preserve the sysfs symlink traversal before looking up the parent.
+		device += "/.."
+	}
+	raw, err := os.ReadFile(device + "/queue/rotational")
+	return err == nil && strings.TrimSpace(string(raw)) == "0"
+}
+
 func placeSequentialOutput(ctx context.Context, root *os.Root, scratch string, size int64) (file *os.File, name string, report placementResult, err error) {
 	if err := root.RemoveAll(scratch); err != nil {
 		return nil, "", report, err
@@ -123,7 +155,7 @@ func placeSequentialOutput(ctx context.Context, root *os.Root, scratch string, s
 	if fs.Type != unix.EXT4_SUPER_MAGIC || fs.Bsize <= 0 || fs.Blocks == 0 {
 		return nil, "", report, placementUnavailable
 	}
-	capacity := float64(fs.Blocks) * float64(fs.Bsize)
+	device, capacity := placementDevice(f, float64(fs.Blocks)*float64(fs.Bsize))
 	needed := uint64((size + fs.Bsize - 1) / fs.Bsize)
 	if fs.Bavail < needed {
 		return nil, "", report, placementUnavailable
@@ -162,6 +194,9 @@ func placeSequentialOutput(ctx context.Context, root *os.Root, scratch string, s
 			report.best = stats
 		}
 		outcome := choosePlacementOutcome(stats, previous, size, i+1 == maxPlacementAllocations || !time.Now().Before(deadline))
+		if i == 0 && (outcome == "advance_cursor" || outcome == "rotate_inode") && nonRotatingDevice(device) {
+			outcome = "non_rotating"
+		}
 		if outcome == "advance_cursor" || outcome == "rotate_inode" {
 			if err := unix.Fstatfs(int(f.Fd()), &fs); err != nil {
 				return nil, "", report, err

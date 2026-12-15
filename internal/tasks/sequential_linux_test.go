@@ -1,4 +1,4 @@
-//go:build linux && amd64
+//go:build linux && (amd64 || arm64 || loong64 || riscv64)
 
 package tasks
 
@@ -166,6 +166,7 @@ func TestFullAllocationRejectsFastProbeWithSlowTail(t *testing.T) {
 
 func TestSequentialWritesKeepSlotsBusyAcrossTasks(t *testing.T) {
 	queue := newSequenceQueue()
+	queue.verify.limit = 2
 	const chunk = 3 * sequentialBlock
 	data := make([]byte, chunk)
 	digest := sha256.Sum256(data)
@@ -216,7 +217,7 @@ type testSequenceWriter func([]byte, int64) (int, error)
 func TestSequentialMappingsSharedUntilLastBatch(t *testing.T) {
 	q := newSequenceQueue()
 	a, b := q.attachBuffers(), q.attachBuffers()
-	if a != b || cap(a) != verifySlots {
+	if a != b || cap(a) != q.verify.capacity() {
 		t.Fatal("expected one shared pool")
 	}
 	freed := 0
