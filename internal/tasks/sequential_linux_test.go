@@ -213,6 +213,42 @@ func TestSequentialWritesKeepSlotsBusyAcrossTasks(t *testing.T) {
 
 type testSequenceWriter func([]byte, int64) (int, error)
 
+func TestSequentialMappingsSharedUntilLastBatch(t *testing.T) {
+	q := newSequenceQueue()
+	a, b := q.attachBuffers(), q.attachBuffers()
+	if a != b || cap(a) != verifySlots {
+		t.Fatal("expected one shared pool")
+	}
+	freed := 0
+	a <- mappedBlock{free: func() { freed++ }}
+	q.detachBuffers()
+	if freed != 0 || len(b) != 1 {
+		t.Fatal("released mapping still in use")
+	}
+	q.detachBuffers()
+	if freed != 1 || q.buffers != nil {
+		t.Fatal("last batch retained memory")
+	}
+	if q.attachBuffers() == a {
+		t.Fatal("reused closed pool")
+	}
+	q.detachBuffers()
+}
+
+type shortSource struct{}
+
+func (shortSource) ReadAt(p []byte, _ int64) (int, error) { return len(p) - 1, nil }
+
+func TestSequentialRejectsPartialOverwrite(t *testing.T) {
+	q := newSequenceQueue()
+	b := sequenceBatch{queue: q, buffers: q.attachBuffers(), allocated: 16 << 20}
+	defer q.detachBuffers()
+	_, err := b.appendRange(t.Context(), shortSource{}, downloaders.RangeChunk{Length: b.allocated}, b.allocated)
+	if !errors.Is(err, io.ErrUnexpectedEOF) || b.next != 0 {
+		t.Fatal("partial shared buffer accepted", err)
+	}
+}
+
 func (f testSequenceWriter) WriteAt(p []byte, off int64) (int, error) { return f(p, off) }
 
 func TestIdleWriteRestoresThreadOnError(t *testing.T) {

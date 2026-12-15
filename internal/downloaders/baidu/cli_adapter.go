@@ -363,7 +363,7 @@ func (a *CLIAdapter) downloadShare(ctx context.Context, attempt downloaders.Atte
 	}
 	if a.official != nil {
 		metrics := map[string]any{"report": m.Report, "used_cli": m.UsedCLI, "range_received_bytes": j.activity.body.Load(),
-			"retry_received_bytes": j.activity.retry.Load(), "probe_received_bytes": j.activity.probe.Load(), "resumed_prefix_bytes": j.activity.resumed.Load()}
+			"retry_received_bytes": j.activity.retry.Load(), "probe_received_bytes": j.activity.probe.Load(), "resumed_prefix_bytes": j.activity.resumed.Load(), "tail_handoffs": j.activity.handoffs.Load()}
 		if !m.Report.First.IsZero() && m.Report.Last.After(m.Report.First) {
 			duration := m.Report.Last.Sub(m.Report.First)
 			metrics["body_ms"] = duration.Milliseconds()

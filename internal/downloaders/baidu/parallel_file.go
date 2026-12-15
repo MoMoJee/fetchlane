@@ -10,6 +10,7 @@ import (
 	"hash"
 	"hash/crc32"
 	"io"
+	"maps"
 	"net/http/httptrace"
 	"net/netip"
 	"net/url"
@@ -34,16 +35,20 @@ type rangeManifest struct {
 }
 
 type rangeFile struct {
-	mu        sync.Mutex
-	folder    *os.Root
-	data      *os.File
-	manifest  string
-	state     rangeManifest
-	dirty     int
-	flushed   time.Time
-	progress  func(int64)
-	completed []downloaders.RangeChunk
-	notify    chan struct{}
+	mu          sync.Mutex
+	writeMu     sync.Mutex
+	folder      *os.Root
+	data        *os.File
+	manifest    string
+	state       rangeManifest
+	dirty       int
+	pending     chan error
+	checkErr    error
+	flushed     time.Time
+	progress    func(int64)
+	completed   []downloaders.RangeChunk
+	notify      chan struct{}
+	digestReady chan struct{}
 }
 
 func openRangeFile(ctx context.Context, folder *os.Root, meta file, chunk int64, progress func(int64)) (*rangeFile, error) {
@@ -124,7 +129,23 @@ func (r *rangeFile) commit(i int, hash string) error {
 func (r *rangeFile) commitChecked(i int, hash string, check *uint32) error {
 	r.mu.Lock()
 	defer r.mu.Unlock()
+	if r.pending != nil {
+		select {
+		case r.checkErr = <-r.pending:
+			r.pending = nil
+		default:
+		}
+	}
+	if r.checkErr != nil {
+		return r.checkErr
+	}
 	r.state.Parts[i] = hash
+	if r.digestReady != nil {
+		select {
+		case r.digestReady <- struct{}{}:
+		default:
+		}
+	}
 	if r.notify != nil {
 		span := r.span(i)
 		r.completed = append(r.completed, downloaders.RangeChunk{Offset: span.start, Length: span.length(), SHA256: hash, StagingCRC: check})
@@ -136,16 +157,40 @@ func (r *rangeFile) commitChecked(i int, hash string, check *uint32) error {
 	r.state.Last = time.Now().UTC()
 	r.progress(r.span(i).length())
 	r.dirty++
-	if r.dirty >= 64 || time.Since(r.flushed) >= 2*time.Second {
-		return r.flushLocked()
+	if r.pending == nil && (r.dirty >= 64 || time.Since(r.flushed) >= 2*time.Second) {
+		// Only completed, immutable ranges enter this snapshot. Data must be
+		// durable before its receipt. Coalesce later commits behind one writer.
+		snapshot := r.state
+		snapshot.Parts = maps.Clone(snapshot.Parts)
+		done := make(chan error, 1)
+		r.pending = done
+		r.dirty = 0
+		r.flushed = time.Now()
+		go func() { done <- r.persist(snapshot) }()
 	}
 	return nil
 }
-func (r *rangeFile) flushLocked() error {
+
+func (r *rangeFile) persist(snapshot rangeManifest) error {
 	if err := r.data.Sync(); err != nil {
 		return err
 	}
-	if err := saveAtomicJSON(r.folder, r.manifest, r.state); err != nil {
+	return saveAtomicJSON(r.folder, r.manifest, snapshot)
+}
+
+// Called after all range writers have joined, before closing or renaming data.
+func (r *rangeFile) flushLocked() error {
+	if r.pending != nil {
+		r.checkErr = <-r.pending
+		r.pending = nil
+		if r.checkErr == nil && r.dirty == 0 {
+			return nil
+		}
+	}
+	if r.checkErr != nil {
+		return r.checkErr
+	}
+	if err := r.persist(r.state); err != nil {
 		return err
 	}
 	r.dirty = 0
@@ -252,6 +297,8 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 		return report, err
 	}
 	defer f.data.Close()
+	waitDigest, stopDigest := f.startDigest(ctx, meta)
+	defer stopDigest()
 	var final chan downloaders.RangeCompletion
 	var staged <-chan error
 	var stageErr error
@@ -283,7 +330,7 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 		}()
 	}
 	defer func() {
-		if err != nil && f.dirty > 0 {
+		if err != nil && (f.dirty > 0 || f.pending != nil) {
 			err = errors.Join(err, f.flushLocked())
 		}
 	}()
@@ -547,7 +594,7 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 		return report, err
 	}
 	activity.setPhase(fileVerifying)
-	if err := verifyRangeFile(ctx, f.data, meta); err != nil {
+	if err := waitDigest(); err != nil {
 		return report, err
 	}
 	if staged != nil {
@@ -605,7 +652,7 @@ func (p *parallelEngine) runCDNWithLanes(ctx context.Context, f *rangeFile, meta
 	defer cancel(nil)
 	var wg sync.WaitGroup
 	var next, failures atomic.Int64
-	refresh := time.Now().Add(60 * time.Second)
+	refresh := waveDeadline(time.Now(), nodes, p.requests != nil)
 	task, _ := ctx.Value(requestTaskKey{}).(string)
 	plan := allocateCDNLanes(lanes, nodes, history)
 	var live *liveCDN
@@ -631,7 +678,7 @@ func (p *parallelEngine) runCDNWithLanes(ctx context.Context, f *rangeFile, meta
 		consecutive, previous := 0, -1
 		for run.Err() == nil && time.Now().Before(refresh) && next.Load() < int64(len(todo)) {
 			if p.requests != nil && task != "" && worker > 0 {
-				wait, done := context.WithDeadline(run, refresh)
+				wait, done := context.WithDeadline(run, minTime(refresh, time.Now().Add(time.Minute)))
 				err := p.requests.waitWorker(wait, task, worker, workers)
 				done()
 				if err != nil {
@@ -667,7 +714,7 @@ func (p *parallelEngine) runCDNWithLanes(ctx context.Context, f *rangeFile, meta
 			started := time.Now()
 			until := node.expires
 			if p.requests != nil {
-				until = minTime(refresh, until)
+				until = minTime(started.Add(time.Minute), until)
 			}
 			var connected atomic.Bool
 			trial, stop, reset, idled := p.cdnRangeContext(run, until, func() {
@@ -675,11 +722,27 @@ func (p *parallelEngine) runCDNWithLanes(ctx context.Context, f *rangeFile, meta
 					live.startBody(assigned, time.Now())
 				}
 			})
-			var received atomic.Int64
 			writer := io.NewOffsetWriter(f.data, span.start)
-			var watched io.Writer = countingRangeWriter{writer, &received}
+			counter := &countingRangeWriter{dst: writer, writeMu: &f.writeMu}
+			var watched io.Writer = counter
+			var alternate *cdnNode
 			if live != nil {
 				watched = observedWriter{Writer: watched, onWrite: func(n int) { live.nodes[assigned].received.Add(int64(n)) }}
+				if !retry && span.length() >= 4<<20 {
+					counter.move = func(saved int64, elapsed time.Duration) bool {
+						if next.Load() < int64(len(todo)) || elapsed < 2*time.Second || span.length()-saved < 1<<20 {
+							return false
+						}
+						_, active, waiting := p.requests.occupancy(task)
+						if active > max(1, lanes/4) || waiting != 0 {
+							return false
+						}
+						reportMu.Lock()
+						alternate = fasterTailNode(nodes, history, node, saved, span.length()-saved, elapsed)
+						reportMu.Unlock()
+						return alternate != nil
+					}
+				}
 			}
 			var dst io.Writer = watched
 			// Keep SHA-256 for the checkpoint and publication index. Reuse that digest
@@ -692,10 +755,11 @@ func (p *parallelEngine) runCDNWithLanes(ctx context.Context, f *rangeFile, meta
 			hash, redirect, err := p.readRange(trial, pool, node.url, span, f.state.Size, activity.observe(dst, f.initial, reset, retry))
 			stop()
 			failed := err != nil || redirect != nil
+			moving := errors.Is(err, errMoveTail)
 			if live != nil {
-				live.finish(assigned, connected.Load(), failed, time.Now())
+				live.finish(assigned, connected.Load(), failed && !moving, time.Now())
 			}
-			saved := received.Load()
+			saved := counter.bytes
 			reportMu.Lock()
 			key := nodeKey(node)
 			measure := history[key]
@@ -703,7 +767,7 @@ func (p *parallelEngine) runCDNWithLanes(ctx context.Context, f *rangeFile, meta
 			measure.SampledAt = time.Now().UTC()
 			measure.Requests++
 			measure.DurationMS += time.Since(started).Milliseconds()
-			if failed {
+			if failed && !moving {
 				measure.Failures++
 				if detail := diagnosticForLog(err); detail != nil {
 					measure.LastIssue = detail
@@ -716,14 +780,20 @@ func (p *parallelEngine) runCDNWithLanes(ctx context.Context, f *rangeFile, meta
 				history[key] = measure
 			}
 			reportMu.Unlock()
-			if failed && idled.Load() && p.requests != nil && run.Err() == nil && saved > 0 && saved < span.length() {
+			if failed && (moving || idled.Load()) && p.requests != nil && run.Err() == nil && saved > 0 && saved < span.length() {
 				for _, alt := range nodes {
+					if moving && nodeKey(alt) != nodeKey(*alternate) {
+						continue
+					}
 					if nodeKey(alt) == key || time.Until(alt.expires) < time.Second {
 						continue
 					}
 					hash, redirect, err = p.finishRangeTail(run, f, span, saved, alt, priority, activity)
 					if err == nil && redirect == nil {
 						activity.activity.resumed.Add(saved)
+						if moving {
+							activity.activity.handoffs.Add(1)
+						}
 					}
 					break
 				}
@@ -771,9 +841,25 @@ func (p *parallelEngine) runCDNWithLanes(ctx context.Context, f *rangeFile, meta
 	return failures.Load(), context.Cause(run)
 }
 
+// Dynamic scheduling can keep feeding healthy peers while an older range
+// finishes. Each assignment still checks its own node expiry; only the wave
+// uses the latest expiry. The legacy scheduler retains its sampling interval.
+func waveDeadline(now time.Time, nodes []cdnNode, dynamic bool) time.Time {
+	if !dynamic {
+		return now.Add(time.Minute)
+	}
+	last := now
+	for _, node := range nodes {
+		if node.expires.After(last) {
+			last = node.expires
+		}
+	}
+	return last
+}
+
 // A signed link has a deadline for starting a request. Once a connection is
-// admitted, V32 lets a responsive body finish. Only an idle timer then stops
-// a stalled response, and the caller can preserve a verified partial prefix.
+// admitted, expiry does not cancel a responsive body. An idle timeout or a
+// deliberate tail handoff can preserve the prefix already written.
 func (p *parallelEngine) cdnRangeContext(ctx context.Context, admitUntil time.Time, admitted func()) (context.Context, func(), func(), *atomic.Bool) {
 	var trial context.Context
 	var cancel context.CancelFunc
@@ -805,14 +891,51 @@ func (p *parallelEngine) cdnRangeContext(ctx context.Context, admitUntil time.Ti
 	return trial, stop, reset, idled
 }
 
-type countingRangeWriter struct {
-	dst   io.Writer
-	bytes *atomic.Int64
+var errMoveTail = errors.New("resume slow suffix on a faster node")
+
+// Require recent completed transfers, not just a fast initial probe. A handoff
+// closes the original request before reserving a new slot for the exact suffix.
+func fasterTailNode(nodes []cdnNode, history map[string]cdnMeasurement, current cdnNode, saved, left int64, elapsed time.Duration) *cdnNode {
+	rate := float64(saved) / elapsed.Seconds()
+	if float64(left) < 2.5*rate {
+		return nil
+	}
+	best := 4 * rate
+	var candidate *cdnNode
+	for i, n := range nodes {
+		m := history[nodeKey(n)]
+		if nodeKey(n) == nodeKey(current) || time.Until(n.expires) < 5*time.Second || m.Requests < 2 || m.Failures != 0 || m.DurationMS <= 0 || time.Since(m.SampledAt) > 15*time.Second {
+			continue
+		}
+		if speed := cdnRate(n, history); speed > best {
+			candidate, best = &nodes[i], speed
+		}
+	}
+	return candidate
 }
 
-func (w countingRangeWriter) Write(data []byte) (int, error) {
+type countingRangeWriter struct {
+	dst     io.Writer
+	writeMu *sync.Mutex
+	bytes   int64
+	first   time.Time
+	move    func(int64, time.Duration) bool
+}
+
+func (w *countingRangeWriter) Write(data []byte) (int, error) {
+	// Serialize only the per-inode staging syscall. Keep TLS, hashing and
+	// callbacks parallel and never hold the metadata lock during a write.
+	w.writeMu.Lock()
 	n, err := w.dst.Write(data)
-	w.bytes.Add(int64(n))
+	w.writeMu.Unlock()
+	w.bytes += int64(n)
+	if w.move != nil && err == nil && n == len(data) {
+		if w.first.IsZero() {
+			w.first = time.Now()
+		} else if w.bytes%(512<<10) == 0 && w.move(w.bytes, time.Since(w.first)) {
+			return n, errMoveTail
+		}
+	}
 	return n, err
 }
 
@@ -861,7 +984,40 @@ func (p *parallelEngine) backoff(ctx context.Context, err error, n int) error {
 	return waitUntil(ctx, time.Now().Add(delay))
 }
 
-func verifyRangeFile(ctx context.Context, data *os.File, meta file) error {
+// Hash immutable contiguous prefixes while later ranges are still downloading.
+// Only the commit map is inspected under mu. Never read across a sparse gap.
+func (r *rangeFile) startDigest(ctx context.Context, meta file) (wait func() error, stop func()) {
+	var done chan struct{}
+	var cancel context.CancelFunc
+	var result error
+	if isMD5(meta.MD5) {
+		var run context.Context
+		run, cancel = context.WithCancel(ctx)
+		r.digestReady = make(chan struct{}, 1)
+		done = make(chan struct{})
+		go func() {
+			defer close(done)
+			result = r.hashCommitted(run, meta)
+		}()
+	}
+	return func() error {
+			if done != nil {
+				close(r.digestReady)
+				<-done
+				if result != nil {
+					return result
+				}
+			}
+			return verifyRangeSize(ctx, r.data, meta)
+		}, func() {
+			if done != nil {
+				cancel()
+				<-done
+			}
+		}
+}
+
+func verifyRangeSize(ctx context.Context, data *os.File, meta file) error {
 	info, err := data.Stat()
 	if err != nil {
 		return err
@@ -869,24 +1025,46 @@ func verifyRangeFile(ctx context.Context, data *os.File, meta file) error {
 	if info.Size() != meta.Size {
 		return rangeProblem("baidu_integrity", "Baidu download size did not match")
 	}
-	if !isMD5(meta.MD5) {
-		return ctx.Err()
-	}
+	return ctx.Err()
+}
+
+func (r *rangeFile) hashCommitted(ctx context.Context, meta file) error {
 	md5Hash := md5.New()
 	buf := make([]byte, 1<<20)
-	reader := io.NewSectionReader(data, 0, meta.Size)
-	for ctx.Err() == nil {
-		n, err := reader.Read(buf)
-		_, _ = md5Hash.Write(buf[:n])
-		if errors.Is(err, io.EOF) {
-			if !strings.EqualFold(hex.EncodeToString(md5Hash.Sum(nil)), meta.MD5) {
-				return rangeProblem("baidu_integrity", "Baidu download MD5 did not match")
+	var offset int64
+	finished := false
+	for i := 0; i < r.count(); {
+		r.mu.Lock()
+		_, ready := r.state.Parts[i]
+		r.mu.Unlock()
+		if !ready {
+			if finished {
+				return io.ErrUnexpectedEOF
 			}
-			return nil
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case _, ok := <-r.digestReady:
+				finished = !ok
+			}
+			continue
 		}
-		if err != nil {
-			return err
+		end := r.span(i).end + 1
+		for offset < end {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			n, err := r.data.ReadAt(buf[:min(int64(len(buf)), end-offset)], offset)
+			if err != nil {
+				return err
+			}
+			_, _ = md5Hash.Write(buf[:n])
+			offset += int64(n)
 		}
+		i++
+	}
+	if !strings.EqualFold(hex.EncodeToString(md5Hash.Sum(nil)), meta.MD5) {
+		return rangeProblem("baidu_integrity", "Baidu download MD5 did not match")
 	}
 	return ctx.Err()
 }

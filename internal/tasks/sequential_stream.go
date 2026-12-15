@@ -31,10 +31,41 @@ type sequenceQueue struct {
 	verify            writeAdmission
 	writes, placement chan struct{}
 	appendMu          sync.Mutex
+	poolMu            sync.Mutex
+	buffers           chan mappedBlock
+	batches           int
 }
 
 func newSequenceQueue() *sequenceQueue {
 	return &sequenceQueue{writes: make(chan struct{}, sequentialWriteSlots), placement: make(chan struct{}, 1)}
+}
+
+// Batches share the same verification slots, so a single cache suffices.
+// Only the last exiting batch releases mappings. No timer or idle retention.
+func (q *sequenceQueue) attachBuffers() chan mappedBlock {
+	q.poolMu.Lock()
+	defer q.poolMu.Unlock()
+	if q.batches == 0 {
+		q.buffers = make(chan mappedBlock, verifySlots)
+	}
+	q.batches++
+	return q.buffers
+}
+
+func (q *sequenceQueue) detachBuffers() {
+	q.poolMu.Lock()
+	q.batches--
+	if q.batches != 0 {
+		q.poolMu.Unlock()
+		return
+	}
+	pool := q.buffers
+	q.buffers = nil
+	q.poolMu.Unlock()
+	close(pool)
+	for block := range pool {
+		block.free()
+	}
 }
 
 type sequenceBatch struct {
@@ -83,15 +114,12 @@ func (s Service) openSequentialBatch(ctx context.Context, w work, outputs []down
 		return nil, nil, err
 	}
 	run, stop := s.monitorPublish(ctx, w)
-	b := &sequenceBatch{work: w, queue: s.sequentialPublish, root: root, directory: filepath.Join(w.attempt, ".fetchlane-v31"), ready: make(chan struct{}), allocated: total, buffers: make(chan mappedBlock, 16)}
+	b := &sequenceBatch{work: w, queue: s.sequentialPublish, root: root, directory: filepath.Join(w.attempt, ".fetchlane-v31"), ready: make(chan struct{}), allocated: total, buffers: s.sequentialPublish.attachBuffers()}
 	go b.allocate(run)
 	sampled := make(chan struct{})
 	go func() { defer close(sampled); b.sampleWrites(run) }()
 	closeBatch := func() error {
-		for len(b.buffers) > 0 {
-			block := <-b.buffers
-			block.free()
-		}
+		b.queue.detachBuffers()
 		stop()
 		<-sampled
 		<-b.ready
@@ -302,8 +330,7 @@ func (b *sequenceBatch) stage(ctx context.Context, stream downloaders.RangeStrea
 	return nil
 }
 
-// Full-size buffers belong to this batch only. The release callback is kept
-// with the mapping so cancellation and short writes follow the same cleanup.
+// Shared mappings are fully overwritten and padding cleared before each use.
 type mappedBlock struct {
 	data []byte
 	free func()
@@ -358,8 +385,10 @@ func (b *sequenceBatch) appendRange(ctx context.Context, source io.ReaderAt, chu
 	}
 	defer free()
 	clear(buf[chunk.Length:])
-	if _, err := source.ReadAt(buf[:chunk.Length], chunk.Offset); err != nil {
+	if n, err := source.ReadAt(buf[:chunk.Length], chunk.Offset); err != nil {
 		return sequentialExtent{}, err
+	} else if int64(n) != chunk.Length {
+		return sequentialExtent{}, io.ErrUnexpectedEOF
 	}
 	if !validStagedRange(chunk, buf[:chunk.Length]) {
 		return sequentialExtent{}, downloaders.ErrInvalidOutput

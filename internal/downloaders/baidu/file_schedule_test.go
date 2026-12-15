@@ -247,6 +247,11 @@ func TestCDNTimeoutRequeuesTailAfterWriterStops(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer f.data.Close()
+	defer func() {
+		if err := f.flushLocked(); err != nil {
+			t.Error(err)
+		}
+	}()
 	ip := netip.MustParseAddr("192.0.2.1")
 	nodes := []cdnNode{
 		{url: &url.URL{Scheme: "https", Host: "fast.baidupcs.com"}, ip: ip, speed: 1000, expires: time.Now().Add(time.Minute)},

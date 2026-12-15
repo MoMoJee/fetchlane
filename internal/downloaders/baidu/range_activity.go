@@ -20,11 +20,12 @@ const (
 var filePhaseNames = [...]string{"downloading", "probing", "fetching_link", "verifying"}
 
 type rangeActivity struct {
-	phases  [fileIdle]atomic.Int32
-	body    atomic.Int64
-	retry   atomic.Int64
-	probe   atomic.Int64
-	resumed atomic.Int64
+	phases   [fileIdle]atomic.Int32
+	body     atomic.Int64
+	retry    atomic.Int64
+	probe    atomic.Int64
+	resumed  atomic.Int64
+	handoffs atomic.Int64
 }
 
 func (a *rangeActivity) phase() string {

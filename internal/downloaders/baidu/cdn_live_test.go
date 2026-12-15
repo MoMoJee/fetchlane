@@ -143,6 +143,11 @@ func checkLiveFixture(t *testing.T, p *parallelEngine, ctx context.Context, node
 		t.Fatal(err)
 	}
 	defer f.data.Close()
+	defer func() {
+		if err := f.flushLocked(); err != nil {
+			t.Error(err)
+		}
+	}()
 	activity := &fileTransfer{activity: &rangeActivity{}, phase: fileIdle}
 	failures, err := p.runCDNWithLanes(ctx, f, meta, nodes, 0, make(map[string]cdnMeasurement), make(map[int]bool), activity, lanes)
 	if err != nil || failures != 0 || len(f.state.Parts) != f.count() {
