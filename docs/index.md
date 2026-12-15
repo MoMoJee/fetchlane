@@ -1,13 +1,13 @@
 # 文档索引
 
-> 最近核对 2026-12-16 · 最近一次[正式发布记录](changelog/2026-12-15-08-adaptive-rollout.md#正式发布)对应 `eac16993`。各专题分别标明代码能力和现场验收范围。
+> 最近核对 2026-12-16 · 最近一次[正式发布](changelog/2026-12-16-02-baidu-write-tail.md#正式发布)为 `0.1.0-index.c908e707`，部署源码为 `c908e707`。
 
 从 [README](../README.md) 开始使用。开发接口见 [OpenAPI](../api/openapi.yaml) 和[数据与 API 契约](plan/first-release/backend-contracts.md)，部署从[运行配置与初始化](operations/runtime-contract.md)开始。
 
 | 文档 | 用途 | 状态 |
 |---|---|---|
-| [百度写入积压与收尾](plan/2026-12-16-02-baidu-write-tail.md) | [同源对照与固定文件回放](changelog/2026-12-16-02-baidu-write-tail.md)、[取消与恢复复审](changelog/2026-12-16-02-baidu-write-tail.md#合并前复审结果) | 隔离验证，未发布 |
-| [百度写入档位](plan/2026-12-16-01-baidu-resource-modes.md) | [选择与回退](operations/deployment.md#百度写入档位)及[隔离实测](changelog/2026-12-16-01-baidu-resource-modes.md) | 候选版本，未发布 |
+| [百度写入积压与收尾](plan/2026-12-16-02-baidu-write-tail.md) | [正式包验证与线上验收](changelog/2026-12-16-02-baidu-write-tail.md#正式发布)、[取消与恢复复审](changelog/2026-12-16-02-baidu-write-tail.md#合并前复审结果) | 已发布，本次未启动 24 小时试点 |
+| [百度写入档位](plan/2026-12-16-01-baidu-resource-modes.md) | [选择与回退](operations/deployment.md#百度写入档位)及[档位对照](changelog/2026-12-16-01-baidu-resource-modes.md) | 已发布，线上使用均衡档 |
 | [资源自适应升级计划](plan/2026-12-15-08-adaptive-rollout.md) | [四组回放、接收缓冲与回退](changelog/2026-12-15-08-adaptive-rollout.md) | 已发布，默认关闭，24 小时试点已中止，长稳未验收 |
 | [2 个逻辑核心、4 GiB 整机验收](plan/2026-12-15-09-small-host-acceptance.md) | 全部下载器、代理链及用户交付共享整机预算 | P2 待办，已有[部分隔离测量](changelog/2026-12-15-09-small-host-acceptance.md) |
 | [百度资源自适应](changelog/2026-12-15-07-adaptive-resources.md) | 可选校验并发、内存回收、接收缓冲和磁盘退让 | 已随任务 08 发布，默认关闭 |

@@ -38,8 +38,8 @@
 | [2026-12-15-07-adaptive-resources](2026-12-15-07-adaptive-resources.md) | 百度资源自适应与争用回放 | done | [实测与取舍](../changelog/2026-12-15-07-adaptive-resources.md) |
 | [2026-12-15-08-adaptive-rollout](2026-12-15-08-adaptive-rollout.md) | 已发布，24 小时试点已中止，长稳未验收，单盘读取与单任务吞吐未达标 | in-progress | [验收记录](../changelog/2026-12-15-08-adaptive-rollout.md) |
 | [2026-12-15-09-small-host-acceptance](2026-12-15-09-small-host-acceptance.md) | P2 · 2 个逻辑核心、4 GiB 整机优化和正式验收 | ready | [隔离测量与待验范围](../changelog/2026-12-15-09-small-host-acceptance.md) |
-| [2026-12-16-01-baidu-resource-modes](2026-12-16-01-baidu-resource-modes.md) | 百度写入档位与资源开销对照，未发布 | done | [实测与回退](../changelog/2026-12-16-01-baidu-resource-modes.md) |
-| [2026-12-16-02-baidu-write-tail](2026-12-16-02-baidu-write-tail.md) | 减少直写期间的索引同步争用，候选未发布 | done | [写入与收尾](../changelog/2026-12-16-02-baidu-write-tail.md) |
+| [2026-12-16-01-baidu-resource-modes](2026-12-16-01-baidu-resource-modes.md) | 百度写入档位已发布，线上使用均衡档 | done | [发布与档位对照](../changelog/2026-12-16-01-baidu-resource-modes.md#正式发布) |
+| [2026-12-16-02-baidu-write-tail](2026-12-16-02-baidu-write-tail.md) | 顺序索引分组提交已发布，线上功能验收通过 | done | [正式发布与验收](../changelog/2026-12-16-02-baidu-write-tail.md#正式发布) |
 
 ## 待办
 
