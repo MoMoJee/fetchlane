@@ -222,6 +222,7 @@ func saveAtomicJSON(folder *os.Root, name string, value any) error {
 }
 
 type transferReport struct {
+	staged       bool             // this live batch owns the prepared output; never persisted
 	Bytes        int64            `json:"bytes"`
 	First        time.Time        `json:"body_started_at"`
 	Last         time.Time        `json:"body_finished_at"`
@@ -622,7 +623,7 @@ func (p *parallelEngine) downloadFile(ctx context.Context, folder *os.Root, name
 	for _, value := range history {
 		measurements = append(measurements, value)
 	}
-	return transferReport{Bytes: meta.Size, First: f.state.First, Last: f.state.Last, Verified: time.Now().UTC(), Ranges: f.count(), Retries: control.retries, Nodes: nodes, Measurements: measurements}, nil
+	return transferReport{staged: final != nil && stageErr == nil, Bytes: meta.Size, First: f.state.First, Last: f.state.Last, Verified: time.Now().UTC(), Ranges: f.count(), Retries: control.retries, Nodes: nodes, Measurements: measurements}, nil
 }
 
 func containsNode(list []netip.Addr, ip netip.Addr) bool {

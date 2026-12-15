@@ -101,7 +101,22 @@ func (q *sequenceQueue) detachBuffers() {
 	}
 }
 
+// Bound retained metadata and the JSON encoding burst on small hosts.
+const (
+	maxDeferredIndexes = 128
+	maxDeferredExtents = 8192
+	indexWriters       = 4
+)
+
+type pendingIndex struct {
+	index    sequentialIndex
+	modified time.Time
+}
+
 type sequenceBatch struct {
+	indexMu         sync.Mutex
+	pending         []pendingIndex
+	pendingRanges   int
 	work            work
 	queue           *sequenceQueue
 	root            *os.Root
@@ -164,8 +179,12 @@ func (s Service) openSequentialBatch(ctx context.Context, w work, outputs []down
 			if b.indexed.Load() > 0 {
 				started := time.Now()
 				finishErr = errors.Join(b.file.Truncate(b.next), b.file.Sync())
+				dataSync := time.Since(started)
 				if finishErr == nil {
-					slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_batch_synced", "bytes", b.received.Load(), "files", b.indexed.Load(), "sync_ms", time.Since(started).Milliseconds())
+					finishErr = b.flushIndexes()
+				}
+				if finishErr == nil {
+					slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_batch_synced", "bytes", b.received.Load(), "files", b.indexed.Load(), "sync_ms", dataSync.Milliseconds(), "index_flush_ms", (time.Since(started) - dataSync).Milliseconds())
 				}
 			}
 			finishErr = errors.Join(finishErr, b.file.Close())
@@ -340,6 +359,50 @@ func (b *sequenceBatch) stage(ctx context.Context, stream downloaders.RangeStrea
 	if _, err := index.validate(b.work.id, b.work.owner, rel, index.Size, index.Digest, b.allocated); err != nil {
 		return err
 	}
+	// Avoid competing with direct writes for journal commits on a shared spindle.
+	// Bound retained metadata even for unusually large batches. Overflow uses
+	// the original synchronous path, with the same fallback on failure.
+	item := pendingIndex{index, finished.SourceModified}
+	b.indexMu.Lock()
+	deferWrite := len(b.pending) < maxDeferredIndexes && b.pendingRanges+cap(index.Extents) <= maxDeferredExtents
+	if deferWrite {
+		b.pending = append(b.pending, item)
+		b.pendingRanges += cap(index.Extents)
+	}
+	b.indexMu.Unlock()
+	if !deferWrite {
+		if err := b.persistIndex(item); err != nil {
+			return err
+		}
+	}
+	keep = true
+	b.indexed.Add(1)
+	return nil
+}
+
+// Called once, after every stage has returned and the shared data file is durable.
+func (b *sequenceBatch) flushIndexes() error {
+	// Give the filesystem a chance to share journal commits, without
+	// removing the file or directory syncs. Drain all writers before close.
+	for group := range slices.Chunk(b.pending, indexWriters) {
+		var wg sync.WaitGroup
+		var faults [indexWriters]error
+		for i, item := range group {
+			wg.Go(func() { faults[i] = b.persistIndex(item) })
+		}
+		wg.Wait()
+		if err := errors.Join(faults[:]...); err != nil {
+			return err
+		}
+	}
+	b.pending = nil
+	b.pendingRanges = 0
+	return nil
+}
+
+func (b *sequenceBatch) persistIndex(item pendingIndex) error {
+	index := item.index
+	rel := filepath.FromSlash(index.Relative)
 	started := time.Now()
 	name := sequentialIndexPath(rel)
 	if err := writeStoredJSON(b.root, name, index); err != nil {
@@ -352,14 +415,12 @@ func (b *sequenceBatch) stage(ctx context.Context, stream downloaders.RangeStrea
 	if err := b.root.MkdirAll(filepath.Dir(rel), 0700); err != nil {
 		return err
 	}
-	receipt := preparedOutput{Indexed: true, Bytes: index.Size, SourceModified: finished.SourceModified.UnixNano(), TargetModified: stat.ModTime().UnixNano()}
+	receipt := preparedOutput{Indexed: true, Bytes: index.Size, SourceModified: item.modified.UnixNano(), TargetModified: stat.ModTime().UnixNano()}
 	if err := savePreparedOutput(b.root, rel, receipt); err != nil {
 		_ = b.root.Remove(name)
 		return err
 	}
-	keep = true
-	b.indexed.Add(1)
-	slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_index_prepared", "bytes", index.Size, "ranges", seen, "index_ms", time.Since(started).Milliseconds())
+	slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_index_prepared", "bytes", index.Size, "ranges", len(index.Extents), "index_ms", time.Since(started).Milliseconds())
 	return nil
 }
 

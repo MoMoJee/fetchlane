@@ -311,7 +311,7 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 		}
 		if firstErr == nil {
 			fill()
-			if stageQueue != nil && result.err == nil {
+			if stageQueue != nil && result.err == nil && !result.report.staged {
 				select {
 				case stageQueue <- downloaders.Output{RelativePath: attempt.Folder + "/" + filepath.ToSlash(files[result.index].local), Size: files[result.index].Size}:
 				default:

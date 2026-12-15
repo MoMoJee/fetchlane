@@ -465,12 +465,23 @@ func TestLargeBodiesRefillFiveSlotsWhilePersistenceWaits(t *testing.T) {
 			}
 			select {
 			case <-release:
+				if stream.Output.RelativePath == attemptID+"/1" {
+					return fmt.Errorf("sequential placement unavailable")
+				}
 				return nil
 			case <-ctx.Done():
 				return ctx.Err()
 			}
 		}, func() error { return nil }, nil
 	}}
+	var fallback atomic.Int32
+	attempt.StageOutput = func(_ context.Context, output downloaders.Output) error {
+		if output.RelativePath != attemptID+"/1" {
+			t.Error("duplicate copy scheduled for a successfully staged range file")
+		}
+		fallback.Add(1)
+		return nil
+	}
 	m := cliManifest{}
 	done := make(chan error, 1)
 	go func() { done <- a.downloadOfficialFiles(ctx, attempt, &cliJob{}, folder, files, &m, true) }()
@@ -505,7 +516,7 @@ func TestLargeBodiesRefillFiveSlotsWhilePersistenceWaits(t *testing.T) {
 		}
 	}
 	close(release)
-	if err := <-done; err != nil || len(m.VerifiedFiles) != fileCount || len(seen) != fileCount {
+	if err := <-done; err != nil || len(m.VerifiedFiles) != fileCount || len(seen) != fileCount || fallback.Load() != 1 {
 		t.Fatalf("batch failed after release: %v, verified=%d", err, len(m.VerifiedFiles))
 	}
 }
