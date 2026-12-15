@@ -6,6 +6,7 @@
 
 | 文档 | 用途 | 状态 |
 |---|---|---|
+| [百度资源自适应](changelog/2026-12-15-07-adaptive-resources.md) | 可选校验并发、内存回收、接收缓冲和磁盘退让 | 隔离验证，默认关闭 |
 | [百度发布复核](changelog/2026-12-15-06-baidu-review.md) | 预算范围、严格 FIPS、验证与回退 | 已上线，真实百度分享全程吞吐待验 |
 | [智能选路学习](plan/2026-12-14-08-smart-route-learning.md)、[空间回收](plan/2026-12-14-09-storage-pressure-cleanup.md)、[下载耗时对照](plan/2026-12-14-10-download-time-savings.md) | 手动停路反馈、容量保护与节省时间 | 已上线 |
 | [需求](requirements.md) | 功能范围与验收条件 | 当前需求 |

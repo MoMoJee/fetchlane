@@ -35,3 +35,4 @@
 | [2026-12-15-04-baidu-pipeline](2026-12-15-04-baidu-pipeline.md) | 百度中间处理与尾段性能 | in-progress | [实测与取舍](../changelog/2026-12-15-04-baidu-pipeline.md) |
 | [2026-12-15-05-portable-storage](2026-12-15-05-portable-storage.md) | 跨平台存储与小内存适配 | done | [验证记录](../changelog/2026-12-15-05-portable-storage.md) |
 | [2026-12-15-06-baidu-review](2026-12-15-06-baidu-review.md) | 百度候选业务复核与严格 FIPS 校验 | done | [复核结果](../changelog/2026-12-15-06-baidu-review.md) |
+| [2026-12-15-07-adaptive-resources](2026-12-15-07-adaptive-resources.md) | 百度资源自适应与争用回放 | done | [实测与取舍](../changelog/2026-12-15-07-adaptive-resources.md) |

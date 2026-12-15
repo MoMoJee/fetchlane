@@ -283,7 +283,13 @@ func openSequentialDirect(out *os.File) (io.WriterAt, func(), error) {
 	if err != nil {
 		return nil, nil, placementError(err)
 	}
-	return directOutput{direct, os.Getenv("FETCHLANE_BAIDU_IDLE_WRITES") == "1"}, func() { direct.Close() }, nil
+	mode := os.Getenv("FETCHLANE_BAIDU_IDLE_WRITES")
+	output := directOutput{direct, mode == "1"}
+	closeFile := func() { direct.Close() }
+	if mode == "auto" {
+		return newPressureWriter(out, output), closeFile, nil
+	}
+	return output, closeFile, nil
 }
 
 func sequentialBuffer(size int) ([]byte, func(), error) {

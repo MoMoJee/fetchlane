@@ -33,7 +33,7 @@ func TestInitialCDNLanesRequiresLargeFileAndTwoVerifiedNodes(t *testing.T) {
 }
 
 func TestLargeFileUsesHealthyCDNConcurrencyInFirstWave(t *testing.T) {
-	const size = 4_280_000_000
+	const size int64 = 4_280_000_000
 	const ranges = (size + rangeBytes - 1) / rangeBytes
 	const initialSamples = 3 + ranges/32
 	const want = 18 // The file scheduler already assigned the other lanes elsewhere.

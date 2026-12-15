@@ -96,6 +96,7 @@ func TestRotationalQueue(t *testing.T) {
 }
 
 func TestMappingSmallQueue(t *testing.T) {
+	t.Setenv("FETCHLANE_ADAPTIVE_RESOURCES", "")
 	q := newSequenceQueue()
 	q.verify.limit = slotsForRAM(256 << 20)
 	buffers := q.attachBuffers()

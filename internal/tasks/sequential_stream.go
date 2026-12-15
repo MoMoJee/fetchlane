@@ -29,7 +29,9 @@ func alignedOutput(n int64) int64 {
 
 type sequenceQueue struct {
 	verify            writeAdmission
+	resources         *adaptiveResources
 	writes, placement chan struct{}
+	writeDone         chan struct{}
 	appendMu          sync.Mutex
 	poolMu            sync.Mutex
 	buffers           chan mappedBlock
@@ -37,20 +39,30 @@ type sequenceQueue struct {
 }
 
 func newSequenceQueue() *sequenceQueue {
-	return &sequenceQueue{
-		verify:    writeAdmission{limit: mappingSlots()},
+	q := &sequenceQueue{
+		resources: newAdaptiveResources(),
 		writes:    make(chan struct{}, sequentialWriteSlots),
+		writeDone: make(chan struct{}, 1),
 		placement: make(chan struct{}, 1),
 	}
+	if q.resources == nil {
+		q.verify.limit = mappingSlots()
+	}
+	return q
 }
 
 // Batches share the same verification slots, so a single cache suffices.
-// Only the last exiting batch releases mappings. No timer or idle retention.
+// The last batch releases all remaining mappings and stops any sampler.
 func (q *sequenceQueue) attachBuffers() chan mappedBlock {
 	q.poolMu.Lock()
 	defer q.poolMu.Unlock()
 	if q.batches == 0 {
-		q.buffers = make(chan mappedBlock, q.verify.capacity())
+		if q.resources != nil {
+			q.startSampling()
+		}
+		if q.buffers == nil {
+			q.buffers = make(chan mappedBlock, q.verify.capacity())
+		}
 	}
 	q.batches++
 	return q.buffers
@@ -65,6 +77,11 @@ func (q *sequenceQueue) detachBuffers() {
 	}
 	pool := q.buffers
 	q.buffers = nil
+	if r := q.resources; r != nil {
+		close(r.stop)
+		r.stop = nil
+		r.stale = 0
+	}
 	q.poolMu.Unlock()
 	close(pool)
 	for block := range pool {
@@ -341,7 +358,10 @@ type mappedBlock struct {
 }
 
 func (b *sequenceBatch) borrow(n int) ([]byte, func(), error) {
-	if b.buffers == nil || n != 16<<20 {
+	if b.buffers != nil && b.queue.resources != nil {
+		return b.queue.borrowMapping(n)
+	}
+	if b.buffers == nil || n != pooledMappingSize {
 		return sequentialBuffer(n)
 	}
 	var block mappedBlock
@@ -413,8 +433,28 @@ func (b *sequenceBatch) appendRange(ctx context.Context, source io.ReaderAt, chu
 	// order while worker slots issue I/O independently of checksum work.
 	var wg sync.WaitGroup
 	faults := make([]error, (len(buf)-1)/sequentialBlock+1)
+	planner, adaptive := b.direct.(interface{ writePlan() (io.WriterAt, int) })
 enqueue:
 	for start := 0; start < len(buf); start += sequentialBlock {
+		writer := b.direct
+		if adaptive {
+			next, depth := planner.writePlan()
+			writer = next
+			// appendMu serializes admission. Only completions can reduce occupancy
+			// while we wait. Already issued requests retain their original priority.
+			for depth < cap(b.queue.writes) && len(b.queue.writes) >= depth {
+				select {
+				case <-b.queue.writeDone:
+				case <-ctx.Done():
+					faults[start/sequentialBlock] = ctx.Err()
+					break enqueue
+				}
+			}
+			if err := ctx.Err(); err != nil {
+				faults[start/sequentialBlock] = err
+				break enqueue
+			}
+		}
 		select {
 		case b.queue.writes <- struct{}{}:
 		case <-ctx.Done():
@@ -423,9 +463,15 @@ enqueue:
 			break enqueue
 		}
 		wg.Go(func() {
-			defer func() { <-b.queue.writes }()
+			defer func() {
+				<-b.queue.writes
+				select {
+				case b.queue.writeDone <- struct{}{}:
+				default:
+				}
+			}()
 			data := buf[start:min(len(buf), start+sequentialBlock)]
-			n, err := b.direct.WriteAt(data, offset+int64(start))
+			n, err := writer.WriteAt(data, offset+int64(start))
 			if err == nil && n != len(data) {
 				err = io.ErrShortWrite
 			}

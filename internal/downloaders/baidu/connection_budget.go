@@ -175,6 +175,13 @@ func newDataPool(b *connectionBudget, priority, connections int, host string, ip
 			b.releaseTask(task)
 			return nil, err
 		}
+		// This is a request to the kernel, not a hard memory ceiling.
+		// If unsupported, keep the socket defaults.
+		if tcp, ok := conn.(*net.TCPConn); ok {
+			if size := dataReceiveSize(); size > 0 {
+				_ = tcp.SetReadBuffer(size)
+			}
+		}
 		return &budgetConn{Conn: conn, budget: b, task: task}, nil
 	}
 	return &dataPool{Client: http.Client{Transport: t, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}, transport: t}
