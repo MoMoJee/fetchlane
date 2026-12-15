@@ -36,3 +36,5 @@
 /web/test-results/
 
 *.fetchlane.lock
+/.jbeval/
+/.idea/
