@@ -7,7 +7,7 @@
 | 文档 | 用途 | 状态 |
 |---|---|---|
 | [资源自适应升级计划](plan/2026-12-15-08-adaptive-rollout.md) | 分项对照、适用环境、试点门槛与回退 | 待实施 |
-| [2 个逻辑核心、4 GiB 整机验收](plan/2026-12-15-09-small-host-acceptance.md) | 全部下载器、代理链及用户交付共享整机预算 | P1 待办，已有[部分隔离测量](changelog/2026-12-15-09-small-host-acceptance.md) |
+| [2 个逻辑核心、4 GiB 整机验收](plan/2026-12-15-09-small-host-acceptance.md) | 全部下载器、代理链及用户交付共享整机预算 | P2 待办，已有[部分隔离测量](changelog/2026-12-15-09-small-host-acceptance.md) |
 | [百度资源自适应](changelog/2026-12-15-07-adaptive-resources.md) | 可选校验并发、内存回收、接收缓冲和磁盘退让 | 隔离验证，默认关闭 |
 | [百度发布复核](changelog/2026-12-15-06-baidu-review.md) | 预算范围、严格 FIPS、验证与回退 | 已上线，真实百度分享全程吞吐待验 |
 | [智能选路学习](plan/2026-12-14-08-smart-route-learning.md)、[空间回收](plan/2026-12-14-09-storage-pressure-cleanup.md)、[下载耗时对照](plan/2026-12-14-10-download-time-savings.md) | 手动停路反馈、容量保护与节省时间 | 已上线 |
