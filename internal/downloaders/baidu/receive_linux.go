@@ -34,7 +34,9 @@ func (p *receivePolicy) bufferSize(now time.Time, memory func() uint64) int {
 }
 
 func dataReceiveSize() int {
-	if os.Getenv("FETCHLANE_ADAPTIVE_RESOURCES") != "1" {
+	// Preserve the original low-memory safeguard unless explicitly overridden.
+	mode := os.Getenv("FETCHLANE_BAIDU_SMALL_RCVBUF")
+	if mode == "0" || (mode != "1" && os.Getenv("FETCHLANE_ADAPTIVE_RESOURCES") != "1") {
 		return 0
 	}
 	return dataReceivePolicy.bufferSize(time.Now(), hostlimits.CurrentMemory)

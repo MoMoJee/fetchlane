@@ -36,7 +36,7 @@
 | [2026-12-15-05-portable-storage](2026-12-15-05-portable-storage.md) | 跨平台存储与小内存适配 | done | [验证记录](../changelog/2026-12-15-05-portable-storage.md) |
 | [2026-12-15-06-baidu-review](2026-12-15-06-baidu-review.md) | 百度候选业务复核与严格 FIPS 校验 | done | [复核结果](../changelog/2026-12-15-06-baidu-review.md) |
 | [2026-12-15-07-adaptive-resources](2026-12-15-07-adaptive-resources.md) | 百度资源自适应与争用回放 | done | [实测与取舍](../changelog/2026-12-15-07-adaptive-resources.md) |
-| [2026-12-15-08-adaptive-rollout](2026-12-15-08-adaptive-rollout.md) | 分阶段验证存储退让、校验并发与低内存缓冲，试点及回退 | ready | [升级安排](../changelog/2026-12-15-08-adaptive-rollout.md) |
+| [2026-12-15-08-adaptive-rollout](2026-12-15-08-adaptive-rollout.md) | 分组回放和本地回退完成，待真实来源、介质复测及试点 | in-progress | [验收记录](../changelog/2026-12-15-08-adaptive-rollout.md) |
 | [2026-12-15-09-small-host-acceptance](2026-12-15-09-small-host-acceptance.md) | P2 · 2 个逻辑核心、4 GiB 整机优化和正式验收 | ready | [隔离测量与待验范围](../changelog/2026-12-15-09-small-host-acceptance.md) |
 
 ## 待办
