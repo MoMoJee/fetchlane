@@ -11,6 +11,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -213,3 +214,91 @@ func TestSequentialWritesKeepSlotsBusyAcrossTasks(t *testing.T) {
 type testSequenceWriter func([]byte, int64) (int, error)
 
 func (f testSequenceWriter) WriteAt(p []byte, off int64) (int, error) { return f(p, off) }
+
+func TestIdleWriteRestoresThreadOnError(t *testing.T) {
+	runtime.LockOSThread()
+	defer runtime.UnlockOSThread()
+	get := func() uintptr {
+		p, _, errno := unix.Syscall(unix.SYS_IOPRIO_GET, ioPrioProcess, 0, 0)
+		if errno != 0 {
+			t.Skipf("thread I/O priority unavailable: %v", errno)
+		}
+		return p
+	}
+	before := get()
+	if before == ioPrioIdle {
+		t.Skip("test thread already idle")
+	}
+	if err := setThreadIO(ioPrioIdle); err != nil {
+		t.Skipf("cannot set thread I/O priority: %v", err)
+	}
+	if err := setThreadIO(before); err != nil {
+		t.Fatal(err)
+	}
+	var during uintptr
+	w := directOutput{testSequenceWriter(func([]byte, int64) (int, error) {
+		during = get()
+		return 0, io.ErrShortWrite
+	}), true}
+	if _, err := w.WriteAt(nil, 0); err == nil || during != ioPrioIdle || get() != before {
+		t.Fatalf("priority before=%d during=%d after=%d, err=%v", before, during, get(), err)
+	}
+}
+
+func TestSequentialCancelWhileBlockedDrainsIssuedWrites(t *testing.T) {
+	const size = 16 << 20
+	q := newSequenceQueue()
+	if cap(q.writes)*sequentialBlock != 6<<20 {
+		t.Fatal("unexpected in-flight write budget")
+	}
+	started := make(chan struct{}, size/sequentialBlock)
+	drain := make(chan struct{})
+	var once sync.Once
+	release := func() { once.Do(func() { close(drain) }) }
+	defer release()
+	b := sequenceBatch{queue: q, allocated: size, direct: testSequenceWriter(func(p []byte, _ int64) (int, error) {
+		started <- struct{}{}
+		<-drain
+		return len(p), nil
+	})}
+	data := make([]byte, size)
+	digest := sha256.Sum256(data)
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		_, err := b.appendRange(ctx, bytes.NewReader(data), downloaders.RangeChunk{Length: size, SHA256: hex.EncodeToString(digest[:])}, size)
+		done <- err
+	}()
+	deadline := time.After(5 * time.Second)
+	for range cap(q.writes) {
+		select {
+		case <-started:
+		case <-deadline:
+			t.Fatal("write queue did not fill")
+		}
+	}
+	cancel()
+	// Reservation lock must be released without waiting for device completion.
+	unlocked := make(chan struct{})
+	go func() { q.appendMu.Lock(); q.appendMu.Unlock(); close(unlocked) }()
+	select {
+	case <-unlocked:
+	case <-deadline:
+		t.Fatal("enqueue did not stop on cancellation")
+	}
+	select {
+	case <-done:
+		t.Fatal("returned mapping before in-flight writes finished")
+	default:
+	}
+	release()
+	select {
+	case err := <-done:
+		if !errors.Is(err, context.Canceled) || len(started) != 0 || len(q.writes) != 0 || q.verify.count() != 0 || b.received.Load() != 0 {
+			t.Fatalf("cancel left work or credited incomplete range: %v", err)
+		}
+	case <-deadline:
+		t.Fatal("issued writes did not drain")
+	}
+}

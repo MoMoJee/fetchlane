@@ -16,7 +16,9 @@ import (
 	"github.com/MoMoJee/fetchlane/internal/downloaders"
 )
 
-const sequentialBlock = 4 << 20
+// Keep a full stripe per write without building a long queue ahead of readers.
+const sequentialBlock = 1 << 20
+const sequentialWriteSlots = 6
 const sequentialAlignment = 4096
 const maxSequentialIndex = 16 << 20
 const minSequentialSize = 16 << 20

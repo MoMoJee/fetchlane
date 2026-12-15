@@ -31,3 +31,4 @@
 | [2026-12-14-10-download-time-savings](2026-12-14-10-download-time-savings.md) | 每次成功下载记录预计节省时间，按来源选用固定基准或单连接对照 | done | [实施与验证](../changelog/2026-12-14-10-download-time-savings.md) |
 | [2026-12-15-01-baidu-bandwidth](2026-12-15-01-baidu-bandwidth.md) | 百度下载跨任务共享速率 | done | [验证](../changelog/2026-12-15-01-baidu-bandwidth.md) |
 | [2026-12-15-02-baidu-cpu](2026-12-15-02-baidu-cpu.md) | 保留 192 连接并优化全程吞吐和 CPU | in-progress | [隔离验证](../changelog/2026-12-15-02-baidu-cpu.md) |
+| [2026-12-15-03-idle-throughput](2026-12-15-03-idle-throughput.md) | 百度空闲写入吞吐与前台读取延迟 | in-progress | [写队列与退让](../changelog/2026-12-15-03-idle-throughput.md) |

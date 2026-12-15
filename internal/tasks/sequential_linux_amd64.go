@@ -200,9 +200,45 @@ func placeSequentialOutput(ctx context.Context, root *os.Root, scratch string, s
 	return nil, "", report, placementUnavailable
 }
 
-type directOutput struct{ io.WriterAt }
+type directOutput struct {
+	io.WriterAt
+	idle bool
+}
+
+const (
+	ioPrioProcess = 1
+	ioPrioIdle    = 3 << 13 // IOPRIO_PRIO_VALUE(IOPRIO_CLASS_IDLE, 0)
+)
+
+func setThreadIO(priority uintptr) error {
+	_, _, errno := unix.Syscall(unix.SYS_IOPRIO_SET, ioPrioProcess, 0, priority)
+	if errno != 0 {
+		return errno
+	}
+	return nil
+}
+
+// Only the short-lived direct write goroutine changes its own priority. The
+// runtime must never reuse a thread with a changed priority for API or DB work.
+func idleDirectWrite() func() {
+	runtime.LockOSThread()
+	old, _, errno := unix.Syscall(unix.SYS_IOPRIO_GET, ioPrioProcess, 0, 0)
+	if errno != 0 || old == ioPrioIdle || setThreadIO(ioPrioIdle) != nil {
+		runtime.UnlockOSThread()
+		return func() {}
+	}
+	return func() {
+		if setThreadIO(old) == nil {
+			runtime.UnlockOSThread()
+		}
+		// On restore failure the goroutine exits locked, retiring this thread.
+	}
+}
 
 func (d directOutput) WriteAt(p []byte, offset int64) (int, error) {
+	if d.idle {
+		defer idleDirectWrite()()
+	}
 	n, err := d.WriterAt.WriteAt(p, offset)
 	return n, placementError(err)
 }
@@ -212,7 +248,7 @@ func openSequentialDirect(out *os.File) (io.WriterAt, func(), error) {
 	if err != nil {
 		return nil, nil, placementError(err)
 	}
-	return directOutput{direct}, func() { direct.Close() }, nil
+	return directOutput{direct, os.Getenv("FETCHLANE_BAIDU_IDLE_WRITES") == "1"}, func() { direct.Close() }, nil
 }
 
 func sequentialBuffer(size int) ([]byte, func(), error) {

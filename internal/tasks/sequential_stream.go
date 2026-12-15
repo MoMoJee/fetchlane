@@ -34,7 +34,7 @@ type sequenceQueue struct {
 }
 
 func newSequenceQueue() *sequenceQueue {
-	return &sequenceQueue{writes: make(chan struct{}, 12), placement: make(chan struct{}, 1)}
+	return &sequenceQueue{writes: make(chan struct{}, sequentialWriteSlots), placement: make(chan struct{}, 1)}
 }
 
 type sequenceBatch struct {
@@ -380,8 +380,15 @@ func (b *sequenceBatch) appendRange(ctx context.Context, source io.ReaderAt, chu
 	// order while worker slots issue I/O independently of checksum work.
 	var wg sync.WaitGroup
 	faults := make([]error, (len(buf)-1)/sequentialBlock+1)
+enqueue:
 	for start := 0; start < len(buf); start += sequentialBlock {
-		b.queue.writes <- struct{}{}
+		select {
+		case b.queue.writes <- struct{}{}:
+		case <-ctx.Done():
+			// Wait for issued writes before returning the shared mapping.
+			faults[start/sequentialBlock] = ctx.Err()
+			break enqueue
+		}
 		wg.Go(func() {
 			defer func() { <-b.queue.writes }()
 			data := buf[start:min(len(buf), start+sequentialBlock)]
