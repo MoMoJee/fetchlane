@@ -168,33 +168,18 @@ func (s Service) openSequentialBatch(ctx context.Context, w work, outputs []down
 	go func() { defer close(sampled); b.sampleWrites(run) }()
 	closeBatch := func() error {
 		b.queue.detachBuffers()
-		stop()
-		<-sampled
+		defer func() { <-sampled }()
+		if b.indexed.Load() == 0 {
+			// No range file used the reservation. Stop any pending placement.
+			stop()
+		} else {
+			defer stop()
+		}
 		<-b.ready
 		if b.closeDirect != nil {
 			b.closeDirect()
 		}
-		var finishErr error
-		if b.file != nil {
-			if b.indexed.Load() > 0 {
-				started := time.Now()
-				finishErr = errors.Join(b.file.Truncate(b.next), b.file.Sync())
-				dataSync := time.Since(started)
-				if finishErr == nil {
-					finishErr = b.flushIndexes()
-				}
-				if finishErr == nil {
-					slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_batch_synced", "bytes", b.received.Load(), "files", b.indexed.Load(), "sync_ms", dataSync.Milliseconds(), "index_flush_ms", (time.Since(started) - dataSync).Milliseconds())
-				}
-			}
-			finishErr = errors.Join(finishErr, b.file.Close())
-		}
-		// Canceled attempts and failed preparation have no published rows.
-		// Existing staging_cleanup reaps any interrupted attempt directory.
-		if b.indexed.Load() == 0 {
-			finishErr = errors.Join(finishErr, root.RemoveAll(b.directory))
-		}
-		return errors.Join(finishErr, root.Close())
+		return errors.Join(b.finish(run), root.Close())
 	}
 	stage := func(ctx context.Context, stream downloaders.RangeStream) error {
 		if allowed[stream.Output.RelativePath] != stream.Output.Size {
@@ -211,6 +196,34 @@ func (s Service) openSequentialBatch(ctx context.Context, w work, outputs []down
 		return b.stage(ctx, stream)
 	}
 	return stage, closeBatch, nil
+}
+
+// The directory belongs to this unpublished batch. If a group fails, remove
+// even its successful siblings so no partial index set can be reused. Ordinary
+// copies live outside this directory and remain valid for recovery.
+func (b *sequenceBatch) finish(ctx context.Context) error {
+	var err error
+	if b.indexed.Load() > 0 {
+		err = ctx.Err()
+		if err == nil {
+			started := time.Now()
+			err = errors.Join(b.file.Truncate(b.next), b.file.Sync())
+			dataSync := time.Since(started)
+			if err == nil {
+				err = b.flushIndexes(ctx)
+			}
+			if err == nil {
+				slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_batch_synced", "bytes", b.received.Load(), "files", b.indexed.Load(), "sync_ms", dataSync.Milliseconds(), "index_flush_ms", (time.Since(started) - dataSync).Milliseconds())
+			}
+		}
+	}
+	if b.file != nil {
+		err = errors.Join(err, b.file.Close())
+	}
+	if b.indexed.Load() == 0 || err != nil {
+		err = errors.Join(err, b.root.RemoveAll(b.directory))
+	}
+	return err
 }
 
 func (b *sequenceBatch) sampleWrites(ctx context.Context) {
@@ -381,10 +394,13 @@ func (b *sequenceBatch) stage(ctx context.Context, stream downloaders.RangeStrea
 }
 
 // Called once, after every stage has returned and the shared data file is durable.
-func (b *sequenceBatch) flushIndexes() error {
+func (b *sequenceBatch) flushIndexes(ctx context.Context) error {
 	// Give the filesystem a chance to share journal commits, without
 	// removing the file or directory syncs. Drain all writers before close.
 	for group := range slices.Chunk(b.pending, indexWriters) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		var wg sync.WaitGroup
 		var faults [indexWriters]error
 		for i, item := range group {
@@ -397,14 +413,24 @@ func (b *sequenceBatch) flushIndexes() error {
 	}
 	b.pending = nil
 	b.pendingRanges = 0
-	return nil
+	return ctx.Err()
 }
 
-func (b *sequenceBatch) persistIndex(item pendingIndex) error {
+func (b *sequenceBatch) persistIndex(item pendingIndex) (err error) {
 	index := item.index
 	rel := filepath.FromSlash(index.Relative)
 	started := time.Now()
 	name := sequentialIndexPath(rel)
+	// A rename can succeed before a later stat, mkdir or sync fails. An
+	// inline overflow then falls back to ordinary copying, whose cleanup
+	// must never see this as the last index and unlink the shared data.
+	defer func() {
+		if err != nil {
+			if cleanup := b.root.Remove(name); cleanup != nil && !errors.Is(cleanup, os.ErrNotExist) {
+				err = errors.Join(err, cleanup, downloaders.ErrInvalidOutput)
+			}
+		}
+	}()
 	if err := writeStoredJSON(b.root, name, index); err != nil {
 		return err
 	}
@@ -417,7 +443,6 @@ func (b *sequenceBatch) persistIndex(item pendingIndex) error {
 	}
 	receipt := preparedOutput{Indexed: true, Bytes: index.Size, SourceModified: item.modified.UnixNano(), TargetModified: stat.ModTime().UnixNano()}
 	if err := savePreparedOutput(b.root, rel, receipt); err != nil {
-		_ = b.root.Remove(name)
 		return err
 	}
 	slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_index_prepared", "bytes", index.Size, "ranges", len(index.Extents), "index_ms", time.Since(started).Milliseconds())

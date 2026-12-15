@@ -112,7 +112,7 @@ func TestSequentialStageWritesBeforeFinalAndReclaimsOneFile(t *testing.T) {
 	if err := b.file.Sync(); err != nil {
 		t.Fatal(err)
 	}
-	if err := b.flushIndexes(); err != nil {
+	if err := b.flushIndexes(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	if len(b.pending) != 0 || b.pendingRanges != 0 {

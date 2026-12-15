@@ -455,7 +455,7 @@ func TestLargeBodiesRefillFiveSlotsWhilePersistenceWaits(t *testing.T) {
 	defer cancel()
 	final := make(chan string, fileCount)
 	release := make(chan struct{})
-	attempt := downloaders.Attempt{ID: attemptID, Folder: attemptID, OpenRangeBatch: func(context.Context, []downloaders.Output) (func(context.Context, downloaders.RangeStream) error, func() error, error) {
+	attempt := downloaders.Attempt{ID: attemptID, Folder: attemptID, OpenRangeBatch: func(batch context.Context, _ []downloaders.Output) (func(context.Context, downloaders.RangeStream) error, func() error, error) {
 		return func(ctx context.Context, stream downloaders.RangeStream) error {
 			select {
 			case <-stream.Final:
@@ -472,7 +472,7 @@ func TestLargeBodiesRefillFiveSlotsWhilePersistenceWaits(t *testing.T) {
 			case <-ctx.Done():
 				return ctx.Err()
 			}
-		}, func() error { return nil }, nil
+		}, batch.Err, nil
 	}}
 	var fallback atomic.Int32
 	attempt.StageOutput = func(_ context.Context, output downloaders.Output) error {

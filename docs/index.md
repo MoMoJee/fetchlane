@@ -6,7 +6,7 @@
 
 | 文档 | 用途 | 状态 |
 |---|---|---|
-| [百度写入积压与收尾](plan/2026-12-16-02-baidu-write-tail.md) | [同源对照与固定文件回放](changelog/2026-12-16-02-baidu-write-tail.md) | 隔离验证，未发布 |
+| [百度写入积压与收尾](plan/2026-12-16-02-baidu-write-tail.md) | [同源对照与固定文件回放](changelog/2026-12-16-02-baidu-write-tail.md)、[取消与恢复复审](changelog/2026-12-16-02-baidu-write-tail.md#合并前复审结果) | 隔离验证，未发布 |
 | [百度写入档位](plan/2026-12-16-01-baidu-resource-modes.md) | [选择与回退](operations/deployment.md#百度写入档位)及[隔离实测](changelog/2026-12-16-01-baidu-resource-modes.md) | 候选版本，未发布 |
 | [资源自适应升级计划](plan/2026-12-15-08-adaptive-rollout.md) | [四组回放、接收缓冲与回退](changelog/2026-12-15-08-adaptive-rollout.md) | 已发布，默认关闭，24 小时试点已中止，长稳未验收 |
 | [2 个逻辑核心、4 GiB 整机验收](plan/2026-12-15-09-small-host-acceptance.md) | 全部下载器、代理链及用户交付共享整机预算 | P2 待办，已有[部分隔离测量](changelog/2026-12-15-09-small-host-acceptance.md) |

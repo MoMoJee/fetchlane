@@ -31,10 +31,10 @@ func TestWriteProfileLimits(t *testing.T) {
 				}
 				continue
 			}
-			for _, n := range []int{16, 2, 1, 8, 16} {
-				q.applyLimits(resourceLimits{cpu: n, memory: 16})
-				if q.verify.capacity() != min(tc.limit, n) || cap(q.buffers) != q.verify.capacity() {
-					t.Fatalf("%s: %d slots for %d CPUs", tc.mode, q.verify.capacity(), n)
+			for _, limits := range []resourceLimits{{16, 16}, {2, 16}, {8, 1}, {8, 3}, {16, 16}} {
+				q.applyLimits(limits)
+				if q.verify.capacity() != min(tc.limit, limits.cpu, limits.memory) || cap(q.buffers) != q.verify.capacity() {
+					t.Fatalf("%s: %d slots for %+v", tc.mode, q.verify.capacity(), limits)
 				}
 			}
 		}
