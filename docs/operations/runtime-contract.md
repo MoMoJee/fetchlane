@@ -170,6 +170,7 @@ curl -fsS -D range.headers -H "Authorization: Bearer $FETCHLANE_TOKEN" \
 | 环境变量 | 默认与作用 |
 |---|---|
 | `FETCHLANE_BAIDU_BYTES_PER_SECOND` | 未设置或 0 时不限速。正整数为进程内普通下载与并行分片共享的正文 B/s。负数和解析失败会阻止服务启动。 |
+| `FETCHLANE_BAIDU_WRITE_PROFILE` | 候选版本。覆盖 JSON 的 `downloaders.baidu.write_profile`。默认 `balanced`，可选 `memory` 或 `throughput`。空值采用默认档，其他值在配置检查和启动时拒绝。只影响[百度顺序写入](deployment.md#百度写入档位)。 |
 | `FETCHLANE_BAIDU_IDLE_WRITES` | 默认关闭。`1` 让百度顺序直写线程始终采用空闲优先级，`auto` 按目标设备读压力短时退让。只影响支持顺序存储的 Linux 直写路径。 |
 | `FETCHLANE_ADAPTIVE_RESOURCES` | 默认关闭。值为 `1` 时按可见 CPU 与内存预算调整校验和映射池。平台、阈值及验证方法见[资源自适应](deployment.md#资源自适应)。 |
 | `FETCHLANE_BAIDU_SMALL_RCVBUF` | 默认跟随资源适配。值为 `0` 时沿用系统缓冲，`1` 时独立启用小内存策略，其他值跟随资源适配。仅在已知内存上限不超过 384 MiB 时向内核申请 64 KiB，只影响新数据连接。 |

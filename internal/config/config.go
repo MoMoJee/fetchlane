@@ -106,6 +106,7 @@ type Xunlei struct {
 }
 
 type Baidu struct {
+	WriteProfile        string `json:"write_profile"`
 	SequentialStorage   bool   `json:"sequential_storage"`
 	DynamicScheduler    bool   `json:"dynamic_scheduler"`
 	ParallelDownload    bool   `json:"parallel_download"`
@@ -169,7 +170,8 @@ func Load(file string) (Settings, error) {
 	for env, setting := range map[string]*string{
 		"FETCHLANE_LISTEN": &s.Server.Listen, "FETCHLANE_ORIGIN": &s.Server.Origin,
 		"FETCHLANE_DB_PATH": &s.Database.Path, "FETCHLANE_SSD_PATH": &s.Storage.SSD.Path,
-		"FETCHLANE_PERSISTENT_PATH": &s.Storage.Persistent.Path,
+		"FETCHLANE_BAIDU_WRITE_PROFILE": &s.Downloaders.Baidu.WriteProfile,
+		"FETCHLANE_PERSISTENT_PATH":     &s.Storage.Persistent.Path,
 	} {
 		if value, ok := os.LookupEnv(env); ok {
 			*setting = value
@@ -247,6 +249,11 @@ func (s Settings) validate() error {
 		return fmt.Errorf("enabled Xunlei requires panel, remote root, slots and both credential references")
 	}
 	b := s.Downloaders.Baidu
+	switch b.WriteProfile {
+	case "", "balanced", "memory", "throughput":
+	default:
+		return fmt.Errorf("invalid Baidu write_profile (FETCHLANE_BAIDU_WRITE_PROFILE): expected balanced, memory or throughput")
+	}
 	if b.SequentialStorage && !b.ParallelDownload {
 		return fmt.Errorf("Baidu sequential storage requires parallel download")
 	}

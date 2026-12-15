@@ -47,6 +47,7 @@ type Service struct {
 	Identity                                         identity.Service
 	Engines                                          []Engine
 	SurgeRouting                                     *SurgeRouting
+	BaiduWriteProfile                                string
 	BaiduSequentialStorage                           bool
 	sequentialPublish                                *sequenceQueue
 	SmartHTTP                                        bool
@@ -80,7 +81,7 @@ func New(s Service) Service {
 	s.pressure = new(atomic.Pointer[pressureReport])
 	s.publishMu = new(sync.Mutex)
 	s.earlyPublish = make(chan struct{}, 1)
-	s.sequentialPublish = newSequenceQueue()
+	s.sequentialPublish = sequenceQueueForProfile(s.BaiduWriteProfile)
 	s.fileMu = new(sync.RWMutex)
 	s.archiveMeter = new(atomic.Pointer[archiveMeter])
 	s.watermark = new(atomic.Bool)

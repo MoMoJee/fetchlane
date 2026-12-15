@@ -248,7 +248,7 @@ func serve(settings config.Settings) error {
 			sourceSize = tasks.HTTPSourceSize()
 			storageMountCheck = settings.CheckStorageMounts
 		}
-		worker := tasks.New(tasks.Service{DB: db, Identity: service, Engines: engines, DownloaderHealth: accountHealth, SurgeRouting: routing, SmartHTTP: true, CleanupMode: os.Getenv("FETCHLANE_CLEANUP_MODE"), MaxRunning: settings.Scheduler.MaxRunning, UserMaxRunning: settings.Scheduler.UserMaxRunning, SSD: settings.Storage.SSD.Path, RAID: settings.Storage.RAID.Path, RAIDBytes: settings.Storage.RAID.Budget, SourceSize: sourceSize, StorageMountCheck: storageMountCheck, Persistent: settings.Storage.Persistent.Path, BaiduSequentialStorage: settings.Downloaders.Baidu.SequentialStorage, SSDBytes: settings.Storage.SSD.Budget, PersistentBytes: settings.Storage.Persistent.Budget, QuotaBytes: settings.Storage.QuotaBytes, FileTTL: settings.Storage.FileTTL, ZIPTTL: settings.Storage.ZIPTTL, MetricInterface: settings.Metrics.Interface, MetricDisks: settings.Metrics.Disks, MetricRAIDLowBytes: settings.Metrics.RAIDLowBytes, MetricInterval: time.Duration(settings.Metrics.IntervalSeconds) * time.Second, MetricCgroups: settings.Metrics.Cgroups, StorageCheck: settings.CheckStorage, StopAt: settings.Storage.SSD.StopAt, ResumeAt: settings.Storage.SSD.ResumeAt})
+		worker := tasks.New(tasks.Service{DB: db, Identity: service, Engines: engines, DownloaderHealth: accountHealth, SurgeRouting: routing, SmartHTTP: true, CleanupMode: os.Getenv("FETCHLANE_CLEANUP_MODE"), MaxRunning: settings.Scheduler.MaxRunning, UserMaxRunning: settings.Scheduler.UserMaxRunning, SSD: settings.Storage.SSD.Path, RAID: settings.Storage.RAID.Path, RAIDBytes: settings.Storage.RAID.Budget, SourceSize: sourceSize, StorageMountCheck: storageMountCheck, Persistent: settings.Storage.Persistent.Path, BaiduSequentialStorage: settings.Downloaders.Baidu.SequentialStorage, BaiduWriteProfile: settings.Downloaders.Baidu.WriteProfile, SSDBytes: settings.Storage.SSD.Budget, PersistentBytes: settings.Storage.Persistent.Budget, QuotaBytes: settings.Storage.QuotaBytes, FileTTL: settings.Storage.FileTTL, ZIPTTL: settings.Storage.ZIPTTL, MetricInterface: settings.Metrics.Interface, MetricDisks: settings.Metrics.Disks, MetricRAIDLowBytes: settings.Metrics.RAIDLowBytes, MetricInterval: time.Duration(settings.Metrics.IntervalSeconds) * time.Second, MetricCgroups: settings.Metrics.Cgroups, StorageCheck: settings.CheckStorage, StopAt: settings.Storage.SSD.StopAt, ResumeAt: settings.Storage.SSD.ResumeAt})
 		if err := enableTestFixture(settings, &worker); err != nil {
 			return err
 		}
@@ -322,7 +322,11 @@ func maintenance(args []string) error {
 		if args[1] != "check" {
 			return fmt.Errorf("unknown config action")
 		}
-		return json.NewEncoder(os.Stdout).Encode(map[string]any{"status": "valid", "scheduler": settings.Scheduler, "user_quota_bytes": settings.Storage.QuotaBytes, "oidc_configured": settings.Identity.OIDC.Issuer != ""})
+		profile := settings.Downloaders.Baidu.WriteProfile
+		if profile == "" {
+			profile = "balanced"
+		}
+		return json.NewEncoder(os.Stdout).Encode(map[string]any{"status": "valid", "baidu_write_profile": profile, "scheduler": settings.Scheduler, "user_quota_bytes": settings.Storage.QuotaBytes, "oidc_configured": settings.Identity.OIDC.Issuer != ""})
 	}
 	if args[0] == "migrate" && args[1] == "apply" {
 		lock, err := store.LockDatabase(settings.Database.Path)

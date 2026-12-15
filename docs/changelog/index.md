@@ -2,6 +2,7 @@
 
 | 日期 | 变更 |
 |---|---|
+| 2026-12-16 | [百度写入档位与开销对照](2026-12-16-01-baidu-resource-modes.md) |
 | 2026-12-16 | [百度资源自适应正式发布与试点进度](2026-12-15-08-adaptive-rollout.md#正式发布) |
 | 2026-12-12 | [初始化 FetchLane 仓库](2026-12-12-01-initialize-repository.md) |
 | 2026-12-12 | [FetchLane 首版计划、实施与候选验收记录](2026-12-12-02-first-release-delivery.md) |

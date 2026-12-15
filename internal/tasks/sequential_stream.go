@@ -28,25 +28,37 @@ func alignedOutput(n int64) int64 {
 }
 
 type sequenceQueue struct {
-	verify            writeAdmission
-	resources         *adaptiveResources
-	writes, placement chan struct{}
-	writeDone         chan struct{}
-	appendMu          sync.Mutex
-	poolMu            sync.Mutex
-	buffers           chan mappedBlock
-	batches           int
+	blockSize, maxVerify int
+	verify               writeAdmission
+	resources            *adaptiveResources
+	writes, placement    chan struct{}
+	writeDone            chan struct{}
+	appendMu             sync.Mutex
+	poolMu               sync.Mutex
+	buffers              chan mappedBlock
+	batches              int
 }
 
 func newSequenceQueue() *sequenceQueue {
+	return sequenceQueueForProfile("balanced")
+}
+
+func sequenceQueueForProfile(profile string) *sequenceQueue {
 	q := &sequenceQueue{
+		blockSize: sequentialBlock, maxVerify: verifySlots,
 		resources: newAdaptiveResources(),
 		writes:    make(chan struct{}, sequentialWriteSlots),
 		writeDone: make(chan struct{}, 1),
 		placement: make(chan struct{}, 1),
 	}
+	switch profile {
+	case "memory":
+		q.maxVerify = 4
+	case "throughput":
+		q.blockSize = 4 << 20
+	}
 	if q.resources == nil {
-		q.verify.limit = mappingSlots()
+		q.verify.limit = min(mappingSlots(), q.maxVerify)
 	}
 	return q
 }
@@ -435,11 +447,17 @@ func (b *sequenceBatch) appendRange(ctx context.Context, source io.ReaderAt, chu
 	faults := make([]error, (len(buf)-1)/sequentialBlock+1)
 	planner, adaptive := b.direct.(interface{ writePlan() (io.WriterAt, int) })
 enqueue:
-	for start := 0; start < len(buf); start += sequentialBlock {
+	for pos := 0; pos < len(buf); {
+		start, block := pos, b.queue.blockSize
 		writer := b.direct
 		if adaptive {
 			next, depth := planner.writePlan()
 			writer = next
+			// Bound new writes to 3 MiB under pressure even in throughput mode.
+			// Already issued writes drain with their original size and priority.
+			if depth < cap(b.queue.writes) {
+				block = sequentialBlock
+			}
 			// appendMu serializes admission. Only completions can reduce occupancy
 			// while we wait. Already issued requests retain their original priority.
 			for depth < cap(b.queue.writes) && len(b.queue.writes) >= depth {
@@ -462,6 +480,7 @@ enqueue:
 			faults[start/sequentialBlock] = ctx.Err()
 			break enqueue
 		}
+		pos += block
 		wg.Go(func() {
 			defer func() {
 				<-b.queue.writes
@@ -470,7 +489,7 @@ enqueue:
 				default:
 				}
 			}()
-			data := buf[start:min(len(buf), start+sequentialBlock)]
+			data := buf[start:min(len(buf), start+block)]
 			n, err := writer.WriteAt(data, offset+int64(start))
 			if err == nil && n != len(data) {
 				err = io.ErrShortWrite

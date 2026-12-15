@@ -6,7 +6,8 @@
 
 | 文档 | 用途 | 状态 |
 |---|---|---|
-| [资源自适应升级计划](plan/2026-12-15-08-adaptive-rollout.md) | [四组回放、接收缓冲与回退](changelog/2026-12-15-08-adaptive-rollout.md) | 已发布，默认关闭，24 小时试点进行中 |
+| [百度写入档位](plan/2026-12-16-01-baidu-resource-modes.md) | [选择与回退](operations/deployment.md#百度写入档位)及[隔离实测](changelog/2026-12-16-01-baidu-resource-modes.md) | 候选版本，未发布 |
+| [资源自适应升级计划](plan/2026-12-15-08-adaptive-rollout.md) | [四组回放、接收缓冲与回退](changelog/2026-12-15-08-adaptive-rollout.md) | 已发布，默认关闭，24 小时试点已中止，长稳未验收 |
 | [2 个逻辑核心、4 GiB 整机验收](plan/2026-12-15-09-small-host-acceptance.md) | 全部下载器、代理链及用户交付共享整机预算 | P2 待办，已有[部分隔离测量](changelog/2026-12-15-09-small-host-acceptance.md) |
 | [百度资源自适应](changelog/2026-12-15-07-adaptive-resources.md) | 可选校验并发、内存回收、接收缓冲和磁盘退让 | 已随任务 08 发布，默认关闭 |
 | [百度发布复核](changelog/2026-12-15-06-baidu-review.md) | 预算范围、严格 FIPS、验证与回退 | 已上线，真实百度分享全程吞吐待验 |

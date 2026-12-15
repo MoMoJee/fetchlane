@@ -70,7 +70,11 @@ type pressureTestWriter struct{ io.WriterAt }
 func (w pressureTestWriter) writePlan() (io.WriterAt, int) { return w.WriterAt, 3 }
 
 func TestPressureCancelDrainsWrites(t *testing.T) {
-	q := newSequenceQueue()
+	for _, mode := range []string{"balanced", "throughput", "memory"} {
+		t.Run(mode, func(t *testing.T) { checkPressureCancel(t, sequenceQueueForProfile(mode)) })
+	}
+}
+func checkPressureCancel(t *testing.T, q *sequenceQueue) {
 	ctx, cancel := context.WithCancel(t.Context())
 	defer cancel()
 	const size = 5 * sequentialBlock

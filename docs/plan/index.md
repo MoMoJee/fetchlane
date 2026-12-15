@@ -36,8 +36,9 @@
 | [2026-12-15-05-portable-storage](2026-12-15-05-portable-storage.md) | 跨平台存储与小内存适配 | done | [验证记录](../changelog/2026-12-15-05-portable-storage.md) |
 | [2026-12-15-06-baidu-review](2026-12-15-06-baidu-review.md) | 百度候选业务复核与严格 FIPS 校验 | done | [复核结果](../changelog/2026-12-15-06-baidu-review.md) |
 | [2026-12-15-07-adaptive-resources](2026-12-15-07-adaptive-resources.md) | 百度资源自适应与争用回放 | done | [实测与取舍](../changelog/2026-12-15-07-adaptive-resources.md) |
-| [2026-12-15-08-adaptive-rollout](2026-12-15-08-adaptive-rollout.md) | 已发布，24 小时试点进行中，单盘读取与单任务吞吐未达标 | in-progress | [验收记录](../changelog/2026-12-15-08-adaptive-rollout.md) |
+| [2026-12-15-08-adaptive-rollout](2026-12-15-08-adaptive-rollout.md) | 已发布，24 小时试点已中止，长稳未验收，单盘读取与单任务吞吐未达标 | in-progress | [验收记录](../changelog/2026-12-15-08-adaptive-rollout.md) |
 | [2026-12-15-09-small-host-acceptance](2026-12-15-09-small-host-acceptance.md) | P2 · 2 个逻辑核心、4 GiB 整机优化和正式验收 | ready | [隔离测量与待验范围](../changelog/2026-12-15-09-small-host-acceptance.md) |
+| [2026-12-16-01-baidu-resource-modes](2026-12-16-01-baidu-resource-modes.md) | 百度写入档位与资源开销对照，未发布 | done | [实测与回退](../changelog/2026-12-16-01-baidu-resource-modes.md) |
 
 ## 待办
 
