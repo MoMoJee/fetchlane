@@ -1,14 +1,14 @@
 # 文档索引
 
-> 最近核对 2026-12-15 · 最近一次[正式发布记录](changelog/2026-12-15-06-baidu-review.md#正式发布)对应 `d81656b2`。各专题分别标明代码能力和现场验收范围。
+> 最近核对 2026-12-16 · 最近一次[正式发布记录](changelog/2026-12-15-08-adaptive-rollout.md#正式发布)对应 `eac16993`。各专题分别标明代码能力和现场验收范围。
 
 从 [README](../README.md) 开始使用。开发接口见 [OpenAPI](../api/openapi.yaml) 和[数据与 API 契约](plan/first-release/backend-contracts.md)，部署从[运行配置与初始化](operations/runtime-contract.md)开始。
 
 | 文档 | 用途 | 状态 |
 |---|---|---|
-| [资源自适应升级计划](plan/2026-12-15-08-adaptive-rollout.md) | [四组回放、接收缓冲与回退](changelog/2026-12-15-08-adaptive-rollout.md) | 候选已验证部分场景，默认关闭，待实单与试点 |
+| [资源自适应升级计划](plan/2026-12-15-08-adaptive-rollout.md) | [四组回放、接收缓冲与回退](changelog/2026-12-15-08-adaptive-rollout.md) | 已发布，默认关闭，24 小时试点进行中 |
 | [2 个逻辑核心、4 GiB 整机验收](plan/2026-12-15-09-small-host-acceptance.md) | 全部下载器、代理链及用户交付共享整机预算 | P2 待办，已有[部分隔离测量](changelog/2026-12-15-09-small-host-acceptance.md) |
-| [百度资源自适应](changelog/2026-12-15-07-adaptive-resources.md) | 可选校验并发、内存回收、接收缓冲和磁盘退让 | 隔离验证，默认关闭 |
+| [百度资源自适应](changelog/2026-12-15-07-adaptive-resources.md) | 可选校验并发、内存回收、接收缓冲和磁盘退让 | 已随任务 08 发布，默认关闭 |
 | [百度发布复核](changelog/2026-12-15-06-baidu-review.md) | 预算范围、严格 FIPS、验证与回退 | 已上线，真实百度分享全程吞吐待验 |
 | [智能选路学习](plan/2026-12-14-08-smart-route-learning.md)、[空间回收](plan/2026-12-14-09-storage-pressure-cleanup.md)、[下载耗时对照](plan/2026-12-14-10-download-time-savings.md) | 手动停路反馈、容量保护与节省时间 | 已上线 |
 | [需求](requirements.md) | 功能范围与验收条件 | 当前需求 |
