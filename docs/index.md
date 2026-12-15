@@ -6,6 +6,7 @@
 
 | 文档 | 用途 | 状态 |
 |---|---|---|
+| [百度候选发布复核](changelog/2026-12-15-06-baidu-review.md) | 预算范围、严格 FIPS、验证与回退 | 本地通过，待现场验收 |
 | [智能选路学习](plan/2026-12-14-08-smart-route-learning.md)、[空间回收](plan/2026-12-14-09-storage-pressure-cleanup.md)、[下载耗时对照](plan/2026-12-14-10-download-time-savings.md) | 手动停路反馈、容量保护与节省时间 | 已上线 |
 | [需求](requirements.md) | 功能范围与验收条件 | 当前需求 |
 | [首版验收](acceptance.md) | 现场执行口径、通过标准和证据 | [早期候选逐项证据](plan/first-release/candidate-acceptance.md) |

@@ -1028,8 +1028,21 @@ func verifyRangeSize(ctx context.Context, data *os.File, meta file) error {
 	return ctx.Err()
 }
 
+// In FIPS-only mode Write returns an error but Sum panics. Probe even for
+// empty files, where there may be no content writes before Sum.
+func newSourceMD5() (hash.Hash, error) {
+	h := md5.New()
+	if _, err := h.Write(nil); err != nil {
+		return nil, err
+	}
+	return h, nil
+}
+
 func (r *rangeFile) hashCommitted(ctx context.Context, meta file) error {
-	md5Hash := md5.New()
+	md5Hash, err := newSourceMD5()
+	if err != nil {
+		return err
+	}
 	buf := make([]byte, 1<<20)
 	var offset int64
 	finished := false
@@ -1058,7 +1071,9 @@ func (r *rangeFile) hashCommitted(ctx context.Context, meta file) error {
 			if err != nil {
 				return err
 			}
-			_, _ = md5Hash.Write(buf[:n])
+			if _, err := md5Hash.Write(buf[:n]); err != nil {
+				return err
+			}
 			offset += int64(n)
 		}
 		i++

@@ -163,6 +163,16 @@ curl -fsS -D range.headers -H "Authorization: Bearer $FETCHLANE_TOKEN" \
 
 ## 百度官方 API 并行下载
 
+启动时读取以下环境变量，变更后重启。受控 JSON 中的 `dynamic_scheduler` 和 `sequential_storage` 默认均关闭，发布时保留原配置。开启动态调度时，进程内的百度并行任务共享 192 个在途 Range 请求名额和独立的 192 条数据 TCP 连接额度。探测、重试和尾段交接走同一套预算，空闲连接只占连接额度。外部 CLI 与控制 API 不在这两项统计内。
+
+| 环境变量 | 默认与作用 |
+|---|---|
+| `FETCHLANE_BAIDU_BYTES_PER_SECOND` | 未设置或 0 时不限速。正整数为进程内普通下载与并行分片共享的正文 B/s。负数和解析失败会阻止服务启动。 |
+| `FETCHLANE_BAIDU_IDLE_WRITES` | 默认关闭，值为 `1` 时对支持顺序存储的 Linux 直接写线程使用空闲优先级。 |
+| `FETCHLANE_RANGE_SHA256` | 默认自动选择。值为 `standard` 时强制使用标准库。FIPS 模式和缺少所需指令集的机器自动使用标准库。 |
+
+严格 FIPS 模式（`GODEBUG=fips140=only`）禁止计算 MD5。需要验证源 MD5 的任务会失败，不能通过切换 SHA-256 实现解决。
+
 | 应用字段 | 部署值 |
 |---|---|
 | `downloaders.baidu.parallel_download` | 设为 `true` 启用。旧配置省略时使用原方式。 |

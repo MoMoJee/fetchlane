@@ -9,6 +9,30 @@ import (
 	"testing"
 )
 
+func TestRestrictedMD5(t *testing.T) {
+	if _, err := md5.New().Write(nil); err == nil {
+		t.Skip("requires GODEBUG=fips140=only")
+	}
+	root, err := os.OpenRoot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer root.Close()
+	const digest = "d41d8cd98f00b204e9800998ecf8427e"
+	f, err := root.Create("empty")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer f.Close()
+	r := rangeFile{data: f}
+	if err := r.hashCommitted(t.Context(), file{MD5: digest}); err == nil {
+		t.Fatal("accepted unverifiable prefix")
+	}
+	if matchesCLIFile(t.Context(), root, "empty", cliFile{MD5: digest}) {
+		t.Fatal("accepted unverifiable CLI file")
+	}
+}
+
 func TestPrefixDigest(t *testing.T) {
 	for _, mode := range []string{"ordered", "gap", "wrong", "cancel", "size", "resume", "no-digest"} {
 		t.Run(mode, func(t *testing.T) {

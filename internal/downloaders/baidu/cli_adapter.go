@@ -587,11 +587,16 @@ func matchesCLIFile(ctx context.Context, folder *os.Root, name string, f cliFile
 		return false
 	}
 	defer file.Close()
-	h := md5.New()
+	h, err := newSourceMD5()
+	if err != nil {
+		return false
+	}
 	buf := make([]byte, 1<<20)
 	for ctx.Err() == nil {
 		n, err := file.Read(buf)
-		_, _ = h.Write(buf[:n])
+		if _, writeErr := h.Write(buf[:n]); writeErr != nil {
+			return false
+		}
 		if errors.Is(err, io.EOF) {
 			return strings.EqualFold(hex.EncodeToString(h.Sum(nil)), f.MD5)
 		}

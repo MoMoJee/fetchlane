@@ -2,7 +2,6 @@ package baidu
 
 import (
 	"context"
-	"crypto/md5"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -225,7 +224,10 @@ func (a *Adapter) download(ctx context.Context, attempt downloaders.Attempt, j *
 		if _, err := out.Seek(0, io.SeekStart); err != nil {
 			return "", err
 		}
-		h := md5.New()
+		h, err := newSourceMD5()
+		if err != nil {
+			return "", err
+		}
 		if _, err := io.Copy(h, out); err != nil {
 			return "", err
 		}
