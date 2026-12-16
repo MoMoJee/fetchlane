@@ -110,3 +110,8 @@ type AttemptResumer interface {
 type AttemptCleaner interface {
 	CleanupAttempt(context.Context, string) error
 }
+
+// JobCleaner also checks the persisted native ID when it can differ from the attempt.
+type JobCleaner interface {
+	CleanupJob(ctx context.Context, attemptID, jobID string) error
+}

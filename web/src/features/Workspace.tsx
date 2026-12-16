@@ -1264,19 +1264,43 @@ type Overview = Pick<
   storage: Record<string, string>;
   host: Record<string, unknown>;
   process: Record<string, unknown>;
-  downloaders: {
-    id: string;
-    available: boolean;
-    slots: number;
-    configured_slots: number;
-    running: number;
-    queued: number;
-    failed: number;
-    ready: number;
-    telemetry_status: string;
-    telemetry?: Record<string, unknown>;
-  }[];
+  downloaders: components['schemas']['AdminDownloader'][];
 };
+
+const slotStates: Record<string, string> = {
+  ...stateNames,
+  complete: '等待交付',
+  standby: '等待主路交付',
+  stopping: '取消中',
+  stopped: '停止后清理中',
+  failed: '失败后清理中',
+};
+
+function DownloaderSlots({ item }: { item: components['schemas']['AdminDownloader'] }) {
+  return (
+    <>
+      <Gauge label="已占槽位 / 上限" value={item.running} max={item.slots} />
+      {item.running > 0 && (
+        <table className="slot-occupants" aria-label={`${engineNames[item.id] ?? item.id} 槽位明细`}>
+          <thead>
+            <tr><th>提交人</th><th>路线</th><th>状态</th><th>任务编号</th></tr>
+          </thead>
+          <tbody>
+            {item.slot_occupants.map((slot) => (
+              <tr key={`${slot.task_id}-${slot.race}`}>
+                <td><Link to={`/admin/users/${slot.owner_id}`}>{slot.owner_name || slot.owner_id}</Link></td>
+                <td>{slot.race ? '竞速' : '主路'}</td>
+                <td>{slotStates[slot.state] ?? slot.state}</td>
+                <td><Link to={`/admin/tasks/${slot.task_id}`}>{slot.task_id}</Link></td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </>
+  );
+}
+
 function DashboardFields({ fields }: { fields: Record<string, unknown> }) {
   const status = fields.field_status as Record<string, string> | undefined;
   return (
@@ -1474,7 +1498,7 @@ function Admin({ session }: { session: Session }) {
                   {item.available ? '已启用' : '暂不可用'} · 排队 {item.queued} · 已完成 {item.ready} · 失败{' '}
                   {item.failed}
                 </p>
-                {item.available && <Gauge label="运行任务 / 槽位" value={item.running} max={item.slots} />}
+                <DownloaderSlots item={item} />
                 {item.id === 'surge' ? <SurgeDownloaderHealth session={session} /> : <DownloaderAccount id={item.id} session={session} />}
                 {(item.id === 'baidu' || item.id === 'xunlei') && <DownloaderSessionHealth id={item.id} />}
                 {item.telemetry && <DashboardFields fields={item.telemetry} />}

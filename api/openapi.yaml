@@ -893,6 +893,9 @@ paths:
                 additionalProperties: true
                 properties:
                   activity: {$ref: '#/components/schemas/DownloadActivity'}
+                  downloaders:
+                    type: array
+                    items: {$ref: '#/components/schemas/AdminDownloader'}
                   downloader_activity:
                     type: object
                     additionalProperties: {$ref: '#/components/schemas/DownloadActivity'}
@@ -924,7 +927,11 @@ paths:
             application/json:
               schema:
                 type: object
-                additionalProperties: true
+                required: [items]
+                properties:
+                  items:
+                    type: array
+                    items: {$ref: '#/components/schemas/AdminDownloader'}
         default:
           description: Error
           content:
@@ -1521,6 +1528,32 @@ components:
         actions:
           type: array
           items: {$ref: '#/components/schemas/DownloaderAccountAction'}
+    AdminDownloader:
+      type: object
+      description: 管理员会话可见。每条仍占槽的主任务或竞速路线各计一项。
+      required: [id, available, slots, configured_slots, running, queued, failed, ready, telemetry_status, slot_occupants]
+      properties:
+        id: {type: string}
+        available: {type: boolean}
+        slots: {type: integer}
+        configured_slots: {type: integer}
+        running: {type: integer}
+        queued: {type: integer}
+        failed: {type: integer}
+        ready: {type: integer}
+        telemetry_status: {type: string}
+        telemetry: {type: object, additionalProperties: true}
+        slot_occupants:
+          type: array
+          items:
+            type: object
+            required: [task_id, owner_id, owner_name, state, race]
+            properties:
+              task_id: {type: string}
+              owner_id: {type: string}
+              owner_name: {type: string}
+              state: {type: string, description: 主任务状态或该竞速路线的阶段}
+              race: {type: boolean}
     Downloader:
       type: object
       required: [id, source_kinds, protocols, available, parameters, parameter_mode]

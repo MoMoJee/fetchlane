@@ -17,7 +17,7 @@
 | `metrics.interface`、`interval_seconds`、`downloader_cgroups` | 由运维指定主机采样接口及间隔（应用缺省 5 秒）。`downloader_cgroups` 按下载器 ID 对应宿主 cgroup v2 目录，采集 CPU、内存和线程。整机 `host_threads` 取 Linux `/proc/loadavg` 第四列的分母（内核调度实体总数），应用 `process_threads` 单列取 `/proc/self/status` 的 `Threads`。主机网卡速率只用于整机。使用 host 网络且无独立流量采集的下载器，其上下行保持缺失。各字段区分有效、缺失与过期。 |
 | `downloaders.xunlei` | `enabled`、`panel_base`、`username_env`、`password_env`、`remote_root`、`local_root`、`slots`。`panel_base` 是固定原版面板的后端入口，自带管理路径；凭据只供适配器，从原版面板取得短期会话。`remote_root` 是原版面板能列出的专属下载子目录。`local_root` 是同一目录在 FetchLane 进程视角的绝对路径，省略时使用 `storage.ssd.path`。配置前预建该子目录。适配器遍历后端目录 ID 到严格路径，随后由 FetchLane 服务身份在本地受管根下预建任务目录，再通过面板查询精确路径绑定目录 ID。验收先核对引擎能写入、FetchLane 能读取和移除产物。已有迅雷任务保留在原目录。 |
 | `downloaders.baidu` | 启用时至少设置一个槽位。普通 OAuth 模式可按路径和文件 ID 取回，分享需 `share_broker` 与 `share_broker_token_env`。纯 CLI 模式只支持分享。并行模式使用 OAuth，分享另需 CLI。详见[并行配置](#百度官方-api-并行下载)。 |
-| `downloaders.surge` | 默认关闭，2 个槽位、4 个 worker。启用时配置 `endpoint`、`token_env`、`readiness_url`、`local_root`、`remote_root` 并确认 `public_egress_enforced`。要求 `slots` 至少为 1，`workers` 为 1–64。可另配 `raid_staging` 和 [ViewTurbo 管理](surge-node-acceptance.md)。 |
+| `downloaders.surge` | 默认关闭，2 个槽位、4 个 worker。启用时配置 `endpoint`、`token_env`、`readiness_url`、`local_root`、`remote_root` 并确认 `public_egress_enforced`。要求 `slots` 至少为 1，`workers` 为 1–64。有效槽位取配置上限和已保存管理策略的较小值，另受平台、用户和原生后端容量限制。管理通道须支持读取 `/list` 和带版本头的 `/download/result`，用于[提交恢复](../architecture.md#surge-提交恢复)。可另配 `raid_staging` 和 [ViewTurbo 管理](surge-node-acceptance.md)。 |
 | `downloaders.aria2` | 可选后端，字段包括 `enabled`、`endpoint`、`secret_env`、`local_root`、`remote_root`、`slots`。RPC 在服务侧配置，管理接口仅限受控入口。 |
 
 ## aria2 新装单文件连接建议

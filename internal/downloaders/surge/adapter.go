@@ -18,6 +18,7 @@ import (
 )
 
 var attemptID = regexp.MustCompile(`^[0-9a-f]{32}$`)
+var preflightID = regexp.MustCompile(`^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$`)
 var nativeCode = regexp.MustCompile(`^[A-Za-z0-9_-]{1,80}$`)
 
 func Capability() downloaders.Capability {
@@ -57,7 +58,7 @@ func filename(source downloaders.Source) string {
 	u, _ := url.Parse(source.URL)
 	name := path.Base(u.Path)
 	if name == "." || !filepath.IsLocal(name) || strings.HasSuffix(name, ".") || strings.HasSuffix(name, " ") ||
-		strings.ContainsAny(name, "/\\:*?\"<>|\r\n\t\x00") || len(name) > 180 || strings.HasSuffix(name, ".fetchlane-part") {
+		strings.ContainsAny(name, "/\\:*?\"<>|\r\n\t\x00") || strings.Contains(name, "..") || len(name) > 180 || strings.HasSuffix(name, ".fetchlane-part") {
 		return "download"
 	}
 	return name
@@ -116,18 +117,21 @@ func (a Adapter) endpoint(route, id string) string {
 
 func (a Adapter) snapshot(ctx context.Context, id string) (result, error) {
 	var snapshot result
-	if !attemptID.MatchString(id) {
+	if !attemptID.MatchString(id) && !preflightID.MatchString(id) {
 		return snapshot, errors.New("invalid Surge job ID")
 	}
 	err := a.Client.do(ctx, http.MethodGet, a.endpoint("/download/result", id), true, nil, &snapshot, true)
 	if err == statusError(http.StatusNotFound) {
 		return snapshot, downloaders.ErrJobMissing
 	}
-	if err == statusError(http.StatusConflict) {
+	if err == statusError(http.StatusConflict) && attemptID.MatchString(id) {
 		return result{ID: id, Status: "error", Code: "artifact_unavailable"}, nil
 	}
 	if err == nil && snapshot.ID != id {
 		return result{}, errors.New("Surge result ID mismatch")
+	}
+	if err == nil && preflightID.MatchString(id) && (snapshot.Status != "error" || snapshot.Bytes != 0 || snapshot.Total != 0) {
+		return result{}, errors.New("unexpected Surge preflight status")
 	}
 	return snapshot, err
 }
@@ -137,7 +141,11 @@ func (a Adapter) Query(ctx context.Context, id string) (downloaders.Observation,
 	if err != nil {
 		return downloaders.Observation{}, err
 	}
-	o := downloaders.Observation{JobID: id, NativeState: r.Status, Bytes: max(0, r.Bytes), Total: max(0, r.Total), Progress: min(100, max(0, r.Progress))}
+	return observation(r)
+}
+
+func observation(r result) (downloaders.Observation, error) {
+	o := downloaders.Observation{JobID: r.ID, NativeState: r.Status, Bytes: max(0, r.Bytes), Total: max(0, r.Total), Progress: min(100, max(0, r.Progress))}
 	switch r.Status {
 	case "queued", "downloading", "pausing", "verifying", "finalizing", "paused":
 		o.Phase = "running"
@@ -150,6 +158,9 @@ func (a Adapter) Query(ctx context.Context, id string) (downloaders.Observation,
 	case "error":
 		o.Phase = "failed"
 		code := "surge_failed"
+		if preflightID.MatchString(r.ID) {
+			code = "surge_preflight_failed"
+		}
 		if nativeCode.MatchString(r.Code) {
 			code = "surge_" + r.Code
 		}
@@ -161,7 +172,59 @@ func (a Adapter) Query(ctx context.Context, id string) (downloaders.Observation,
 }
 
 func (a Adapter) Reconcile(ctx context.Context, attempt downloaders.Attempt) (downloaders.Observation, error) {
-	return a.Query(ctx, attempt.ID)
+	if !attemptID.MatchString(attempt.ID) || attempt.Folder != attempt.ID {
+		return downloaders.Observation{}, errors.New("invalid Surge attempt")
+	}
+	o, err := a.Query(ctx, attempt.ID)
+	if !errors.Is(err, downloaders.ErrJobMissing) {
+		return o, err
+	}
+	// v0.13.1 recordPreflightDownloadError generates its own UUID. The list
+	// locates candidates only. Never adopt an active job or trust a list alone.
+	var history []struct {
+		ID, Status, Filename, URL string
+		DestPath                  string `json:"dest_path"`
+		Bytes                     int64  `json:"downloaded"`
+		Total                     int64  `json:"total_size"`
+	}
+	if err := a.Client.do(ctx, http.MethodGet, a.Client.endpoint+"/list", true, nil, &history, false); err != nil {
+		return o, err
+	}
+	dir := path.Join(a.RemoteRoot, attempt.ID)
+	var id, dest string
+	for _, row := range history {
+		if row.ID == attempt.ID {
+			return a.Query(ctx, attempt.ID)
+		}
+		if row.DestPath != dir && !strings.HasPrefix(row.DestPath, dir+"/") {
+			continue
+		}
+		if id != "" || !preflightID.MatchString(row.ID) || row.Status != "error" || row.Bytes != 0 || row.Total != 0 ||
+			row.URL != attempt.Source.URL || row.URL == "" || !preflightPath(dir, row.DestPath, row.Filename) {
+			return o, errors.New("unconfirmed Surge preflight identity")
+		}
+		id, dest = row.ID, row.DestPath
+	}
+	if id == "" {
+		return o, downloaders.ErrJobMissing
+	}
+	r, err := a.snapshot(ctx, id)
+	if err != nil {
+		return o, err
+	}
+	if r.DestPath != dest || !preflightPath(dir, r.DestPath, r.Filename) {
+		return o, errors.New("Surge preflight result mismatch")
+	}
+	// An enqueue may have completed while the history was being read.
+	if current, err := a.Query(ctx, attempt.ID); !errors.Is(err, downloaders.ErrJobMissing) {
+		return current, err
+	}
+	return observation(r)
+}
+
+// Surge derives this filename from the URL, independently of the submitted name.
+func preflightPath(dir, dest, name string) bool {
+	return name != "" && name != "." && name != ".." && !strings.ContainsAny(name, "/\\\x00") && dest == dir+"/"+name
 }
 
 func (a Adapter) Cancel(ctx context.Context, id string) error {
@@ -185,6 +248,38 @@ func (a Adapter) CleanupAttempt(ctx context.Context, id string) error {
 	if err := a.Cancel(ctx, id); err != nil {
 		return err
 	}
+	return a.confirmRemoval(ctx, id)
+}
+
+// CleanupJob runs only after the association has been committed. A crash
+// after /delete can then be recovered by checking the same UUID again.
+func (a Adapter) CleanupJob(ctx context.Context, attempt, id string) error {
+	if id == "" || id == attempt {
+		return a.CleanupAttempt(ctx, attempt)
+	}
+	if !attemptID.MatchString(attempt) || !preflightID.MatchString(id) {
+		return errors.New("invalid Surge preflight identity")
+	}
+	if _, err := a.snapshot(ctx, attempt); !errors.Is(err, downloaders.ErrJobMissing) {
+		return errors.New("Surge submission may still be active")
+	}
+	r, err := a.snapshot(ctx, id)
+	if errors.Is(err, downloaders.ErrJobMissing) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !preflightPath(path.Join(a.RemoteRoot, attempt), r.DestPath, r.Filename) {
+		return errors.New("Surge preflight directory mismatch")
+	}
+	if err := a.Client.do(ctx, http.MethodPost, a.endpoint("/delete", id), true, nil, nil, false); err != nil {
+		return err
+	}
+	return a.confirmRemoval(ctx, id)
+}
+
+func (a Adapter) confirmRemoval(ctx context.Context, id string) error {
 	_, err := a.snapshot(ctx, id)
 	if errors.Is(err, downloaders.ErrJobMissing) {
 		return nil

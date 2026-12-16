@@ -40,10 +40,12 @@ func TestV0131ContractLateSubmitAndFinalizedArtifact(t *testing.T) {
 		if r.Header.Get("Authorization") != "Bearer fixture" {
 			t.Error("missing Surge bearer token")
 		}
-		if r.URL.Path != "/capabilities" && r.URL.Query().Get("id") != id {
+		if r.URL.Path != "/capabilities" && r.URL.Path != "/list" && r.URL.Query().Get("id") != id {
 			t.Error("missing attempt identity")
 		}
 		switch r.URL.Path {
+		case "/list":
+			fmt.Fprint(w, "null")
 		case "/capabilities":
 			fmt.Fprint(w, `{"schema_version":1,"features":{"finalized_results":true,"artifact_sha256":true,"destination_policy":true}}`)
 		case "/download":

@@ -57,8 +57,8 @@ func TestSurgeRequiresPublicEgressAndDedicatedMappings(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if settings.Downloaders.Surge.Enabled {
-		t.Fatal("Surge enabled by default")
+	if settings.Downloaders.Surge.Enabled || settings.Downloaders.Surge.Slots != 2 {
+		t.Fatal("unexpected Surge defaults")
 	}
 	settings.Storage.SSD = Volume{Path: t.TempDir(), Budget: 1024}
 	settings.Storage.RAID = Volume{Path: t.TempDir(), Budget: 2048}
@@ -77,6 +77,7 @@ func TestSurgeRequiresPublicEgressAndDedicatedMappings(t *testing.T) {
 		t.Fatalf("unverified egress accepted: %v", err)
 	}
 	settings.Downloaders.Surge.PublicEgressEnforced = true
+	settings.Downloaders.Surge.Slots = 10
 	if err := settings.validate(); err != nil {
 		t.Fatal(err)
 	}

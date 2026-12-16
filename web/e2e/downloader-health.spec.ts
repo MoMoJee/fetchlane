@@ -8,10 +8,17 @@ test('administrator reads Surge health and follows a queued node switch', async 
   const now = new Date().toISOString();
   let requestID: string | undefined;
   let verified = false;
+  const task = 'a'.repeat(32);
+  const race = 'b'.repeat(32);
   await page.route('**/api/v1/admin/overview', async (route) => {
     const response = await route.fetch();
     const body = await response.json();
-    body.downloaders.push({ id: 'surge', available: true, running: 0, slots: 2, configured_slots: 0, queued: 1, ready: 0, failed: 0 });
+    const occupants = verified ? [] : [
+      { owner_id: 'owner-a', owner_name: '主路用户', task_id: task, state: 'cancel_requested', race: false },
+      { owner_id: 'owner-b', owner_name: '竞速用户', task_id: race, state: 'stopping', race: true },
+    ];
+    body.downloaders.push({ id: 'surge', available: true, running: occupants.length, slots: 10, configured_slots: 10,
+      queued: 1, ready: 0, failed: 0, slot_occupants: occupants });
     await route.fulfill({ response, json: body });
   });
   await page.route('**/api/v1/admin/downloaders/surge/health', async (route) => {
@@ -46,6 +53,14 @@ test('administrator reads Surge health and follows a queued node switch', async 
   await page.getByRole('button', { name: '使用本地账号登录' }).click();
   await page.getByRole('link', { name: '管理', exact: true }).click();
   await page.getByRole('link', { name: '下载器', exact: true }).click();
+  const slots = page.getByRole('table', { name: 'Surge 槽位明细' });
+  await expect(slots.getByRole('row', { name: /主路用户.*主路.*取消中/ })).toBeVisible();
+  await expect(slots.getByRole('row', { name: /竞速用户.*竞速.*取消中/ })).toBeVisible();
+  await expect(slots.getByRole('link', { name: race })).toHaveAttribute('href', `/admin/tasks/${race}`);
+  await page.setViewportSize({ width: 375, height: 812 });
+  await expect(slots.getByRole('link', { name: task })).toBeVisible();
+  expect(await slots.evaluate((table) => table.getBoundingClientRect().right)).toBeLessThanOrEqual(375);
+  await page.setViewportSize({ width: 1280, height: 800 });
   const control = page.getByRole('region', { name: 'ViewTurbo 节点与会话' });
   await expect(control).toContainText('起始节点 · HK');
   await expect(control).toContainText('会话有效');
@@ -56,4 +71,5 @@ test('administrator reads Surge health and follows a queued node switch', async 
   verified = true;
   await expect(control.getByRole('status')).toContainText('实际节点 备选节点', { timeout: 10_000 });
   await expect(control).toContainText('备选节点 · SG');
+  await expect(slots).toHaveCount(0, { timeout: 10_000 });
 });

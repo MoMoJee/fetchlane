@@ -6,6 +6,7 @@
 
 | 文档 | 用途 | 状态 |
 |---|---|---|
+| [Surge 提交恢复与槽位明细](plan/2026-12-16-04-surge-slot-recovery.md) | [恢复契约](architecture.md#surge-提交恢复)与[验证记录](changelog/2026-12-16-04-surge-slot-recovery.md) | 本地验证通过，待现场验收 |
 | [百度写入积压与收尾](plan/2026-12-16-02-baidu-write-tail.md) | [正式包验证与线上验收](changelog/2026-12-16-02-baidu-write-tail.md#正式发布)、[取消与恢复复审](changelog/2026-12-16-02-baidu-write-tail.md#合并前复审结果) | 已发布，本次未启动 24 小时试点 |
 | [百度写入档位](plan/2026-12-16-01-baidu-resource-modes.md) | [选择与回退](operations/deployment.md#百度写入档位)及[档位对照](changelog/2026-12-16-01-baidu-resource-modes.md) | 已发布，线上使用均衡档 |
 | [资源自适应升级计划](plan/2026-12-15-08-adaptive-rollout.md) | [四组回放、接收缓冲与回退](changelog/2026-12-15-08-adaptive-rollout.md) | 已发布，默认关闭，24 小时试点已中止，长稳未验收 |

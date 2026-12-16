@@ -562,7 +562,7 @@ func (s Service) cleanupStaleAttempts(ctx context.Context) error {
 			}
 		}
 	}
-	if err := s.cleanupProviderAttempt(ctx, backend, attempt, volume); err != nil {
+	if err := s.cleanupProviderAttempt(ctx, work{backend: backend, attempt: attempt, volume: volume}); err != nil {
 		_, _ = s.DB.ExecContext(ctx, `UPDATE staging_cleanup SET cleanup_after=? WHERE attempt_id=?`, time.Now().Add(time.Minute).Unix(), attempt)
 		return err
 	}
@@ -584,19 +584,16 @@ func (s Service) cleanupStaleAttempts(ctx context.Context) error {
 	return tx.Commit()
 }
 
-func (s Service) cleanupProviderAttempt(ctx context.Context, backend, id, volume string) error {
-	for _, e := range s.Engines {
-		if e.ID != backend {
-			continue
-		}
-		adapter := e.Adapter
-		if volume == raidVolume {
-			adapter = e.RAIDAdapter
-		}
-		if cleaner, ok := adapter.(downloaders.AttemptCleaner); ok {
-			return cleaner.CleanupAttempt(ctx, id)
-		}
-		break
+func (s Service) cleanupProviderAttempt(ctx context.Context, w work) error {
+	adapter := s.attemptAdapter(w)
+	if cleaner, ok := adapter.(downloaders.JobCleaner); ok {
+		return cleaner.CleanupJob(ctx, w.attempt, w.job)
+	}
+	if w.backend == "surge" && w.job != "" && w.job != w.attempt {
+		return errors.New("Surge job cleanup unavailable")
+	}
+	if cleaner, ok := adapter.(downloaders.AttemptCleaner); ok {
+		return cleaner.CleanupAttempt(ctx, w.attempt)
 	}
 	return nil
 }

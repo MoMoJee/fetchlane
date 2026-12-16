@@ -72,7 +72,10 @@ func (s Service) finishStoppedAttempt(ctx context.Context, w work, nativeDiagnos
 		return s.recordDiagnostic(ctx, w, err)
 	}
 	if w.reason != surgeStopReason || w.submitStarted || w.job != "" {
-		if err := s.cleanupProviderAttempt(ctx, w.backend, w.attempt, w.volume); err != nil {
+		if err := s.cleanupProviderAttempt(ctx, w); err != nil {
+			if w.backend == "surge" && w.job != "" && w.job != w.attempt {
+				return err // Preserve the native failure across asynchronous removal.
+			}
 			return s.recordDiagnostic(ctx, w, err)
 		}
 	}
@@ -135,7 +138,7 @@ func (s Service) finishStoppedAttempt(ctx context.Context, w work, nativeDiagnos
 		return tx.Commit()
 	}
 	state := "cancelled"
-	if budgetStop(reason) || reason == "invalid_output" || reason == "one_shot_interrupted" {
+	if budgetStop(reason) || reason == "invalid_output" || reason == "one_shot_interrupted" || reason == surgePreflightFailed {
 		state = "failed"
 	}
 	if _, err := tx.ExecContext(ctx, `UPDATE tasks SET state=?,reserved_bytes=0,error_json=COALESCE(?,error_json),updated_at=?,revision=revision+1 WHERE id=? AND attempt_id=?`, state, nativeDiagnostic, now, w.id, w.attempt); err != nil {

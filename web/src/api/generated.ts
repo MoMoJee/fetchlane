@@ -940,6 +940,29 @@ export interface components {
             checked_at?: string;
             actions: components["schemas"]["DownloaderAccountAction"][];
         };
+        /** @description 管理员会话可见。每条仍占槽的主任务或竞速路线各计一项。 */
+        AdminDownloader: {
+            id: string;
+            available: boolean;
+            slots: number;
+            configured_slots: number;
+            running: number;
+            queued: number;
+            failed: number;
+            ready: number;
+            telemetry_status: string;
+            telemetry?: {
+                [key: string]: unknown;
+            };
+            slot_occupants: {
+                task_id: string;
+                owner_id: string;
+                owner_name: string;
+                /** @description 主任务状态或该竞速路线的阶段 */
+                state: string;
+                race: boolean;
+            }[];
+        };
         Downloader: {
             id: string;
             source_kinds: string[];
@@ -2325,6 +2348,7 @@ export interface operations {
                 content: {
                     "application/json": {
                         activity?: components["schemas"]["DownloadActivity"];
+                        downloaders?: components["schemas"]["AdminDownloader"][];
                         downloader_activity?: {
                             [key: string]: components["schemas"]["DownloadActivity"];
                         };
@@ -2366,7 +2390,7 @@ export interface operations {
                 };
                 content: {
                     "application/json": {
-                        [key: string]: unknown;
+                        items: components["schemas"]["AdminDownloader"][];
                     };
                 };
             };

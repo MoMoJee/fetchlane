@@ -101,11 +101,19 @@ func (s Service) registerAdmin(mux *http.ServeMux) {
 		process["pid"] = os.Getpid()
 		process["go_goroutines"] = runtime.NumGoroutine()
 		process["go_heap_bytes"] = strconv.FormatUint(mem.HeapAlloc, 10)
-		httpapi.WriteJSON(w, 200, map[string]any{"sampled_at": now, "activity": activity, "downloader_activity": byDownloader, "top_users": topUsers, "queue": map[string]int{"queued": queued, "running": running, "failed": failures}, "storage": storage, "process": process, "host": host, "disks": disks, "traffic": traffic, "alerts": s.currentAlerts(now, disks, engines, storage), "downloaders": s.engineSummary(r)})
+		summary, err := s.engineSummary(r)
+		if err != nil {
+			return err
+		}
+		httpapi.WriteJSON(w, 200, map[string]any{"sampled_at": now, "activity": activity, "downloader_activity": byDownloader, "top_users": topUsers, "queue": map[string]int{"queued": queued, "running": running, "failed": failures}, "storage": storage, "process": process, "host": host, "disks": disks, "traffic": traffic, "alerts": s.currentAlerts(now, disks, engines, storage), "downloaders": summary})
 		return nil
 	}))
 	mux.HandleFunc("GET /api/v1/admin/downloaders", s.admin(func(w http.ResponseWriter, r *http.Request, _ identity.Principal) error {
-		httpapi.WriteJSON(w, 200, map[string]any{"items": s.engineSummary(r)})
+		summary, err := s.engineSummary(r)
+		if err != nil {
+			return err
+		}
+		httpapi.WriteJSON(w, 200, map[string]any{"items": summary})
 		return nil
 	}))
 	mux.HandleFunc("GET /api/v1/admin/queue", s.admin(func(w http.ResponseWriter, r *http.Request, _ identity.Principal) error {
@@ -204,13 +212,47 @@ func (s Service) registerAdmin(mux *http.ServeMux) {
 	mux.HandleFunc("DELETE /api/v1/admin/users/{id}/tokens/{tokenId}", s.admin(s.revokeToken))
 }
 
-func (s Service) engineSummary(r *http.Request) []map[string]any {
+type slotOccupant struct {
+	TaskID    string `json:"task_id"`
+	OwnerID   string `json:"owner_id"`
+	OwnerName string `json:"owner_name"`
+	State     string `json:"state"`
+	Race      bool   `json:"race"`
+}
+
+func (s Service) engineSummary(r *http.Request) ([]map[string]any, error) {
+	// Use one snapshot for both the count and its breakdown. A race can
+	// still hold a reservation after its parent has finished.
+	rows, err := s.DB.QueryContext(r.Context(), `SELECT a.backend,a.task_id,a.owner_id,u.display_name,a.state,a.race
+		FROM (`+activeAttempts+`) a JOIN users u ON a.owner_id=u.id ORDER BY a.owner_id,a.task_id,a.race`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	occupants := make(map[string][]slotOccupant)
+	for rows.Next() {
+		var backend string
+		var item slotOccupant
+		if err := rows.Scan(&backend, &item.TaskID, &item.OwnerID, &item.OwnerName, &item.State, &item.Race); err != nil {
+			return nil, err
+		}
+		occupants[backend] = append(occupants[backend], item)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
 	results := make([]map[string]any, 0, len(s.Engines))
 	_, _, _, metrics := s.readMetrics()
 	for _, e := range s.Engines {
-		var slots, limit, queued, failed, ready int
+		slots := occupants[e.ID]
+		if slots == nil {
+			slots = []slotOccupant{}
+		}
+		var limit, queued, failed, ready int
 		var wait sql.NullFloat64
-		_ = s.DB.QueryRowContext(r.Context(), `SELECT (SELECT count(*) FROM (`+activeAttempts+`) WHERE backend=?),min(?,COALESCE((SELECT slots FROM backend_policies WHERE backend=?),?)),COALESCE(sum(requested_backend=? AND state='queued'),0),COALESCE(sum(backend=? AND state='failed'),0),COALESCE(sum(backend=? AND state='ready'),0),avg(CASE WHEN backend=? AND started_at IS NOT NULL THEN max(0,started_at-created_at) END) FROM tasks`, e.ID, e.Slots, e.ID, e.Slots, e.ID, e.ID, e.ID, e.ID).Scan(&slots, &limit, &queued, &failed, &ready, &wait)
+		if err := s.DB.QueryRowContext(r.Context(), `SELECT min(?,COALESCE((SELECT slots FROM backend_policies WHERE backend=?),?)),COALESCE(sum(requested_backend=? AND state='queued'),0),COALESCE(sum(backend=? AND state='failed'),0),COALESCE(sum(backend=? AND state='ready'),0),avg(CASE WHEN backend=? AND started_at IS NOT NULL THEN max(0,started_at-created_at) END) FROM tasks`, e.Slots, e.ID, e.Slots, e.ID, e.ID, e.ID, e.ID).Scan(&limit, &queued, &failed, &ready, &wait); err != nil {
+			return nil, err
+		}
 		var issue []byte
 		_ = s.DB.QueryRowContext(r.Context(), `SELECT error_json FROM tasks WHERE backend=? AND error_json IS NOT NULL ORDER BY updated_at DESC LIMIT 1`, e.ID).Scan(&issue)
 		var waitSeconds any
@@ -221,9 +263,9 @@ func (s Service) engineSummary(r *http.Request) []map[string]any {
 		if telemetry == nil {
 			telemetry = map[string]any{"status": "missing"}
 		}
-		results = append(results, map[string]any{"id": e.ID, "available": e.Adapter != nil && e.ready(), "slots": limit, "configured_slots": e.Slots, "queued": queued, "failed": failed, "ready": ready, "mean_wait_seconds": waitSeconds, "last_error": json.RawMessage(issue), "running": slots, "telemetry_status": telemetry["status"], "telemetry": telemetry})
+		results = append(results, map[string]any{"id": e.ID, "available": e.Adapter != nil && e.ready(), "slots": limit, "configured_slots": e.Slots, "queued": queued, "failed": failed, "ready": ready, "mean_wait_seconds": waitSeconds, "last_error": json.RawMessage(issue), "running": len(slots), "slot_occupants": slots, "telemetry_status": telemetry["status"], "telemetry": telemetry})
 	}
-	return results
+	return results, nil
 }
 
 func (s Service) changePolicy(w http.ResponseWriter, r *http.Request, actor identity.Principal) error {

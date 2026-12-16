@@ -80,7 +80,7 @@ func (s Service) finishSmartPrimary(ctx context.Context, w work, reason string) 
 		return err
 	}
 	if w.submitStarted || w.job != "" {
-		if err := s.cleanupProviderAttempt(ctx, w.backend, w.attempt, w.volume); err != nil {
+		if err := s.cleanupProviderAttempt(ctx, w); err != nil {
 			return err
 		}
 	}

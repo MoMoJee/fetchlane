@@ -18,8 +18,12 @@ import (
 	"github.com/MoMoJee/fetchlane/internal/httpapi"
 )
 
-const activeAttempts = `SELECT owner_id,backend FROM tasks WHERE state IN ('dispatching','running','reconciling','finalizing','cancel_requested')
-	UNION ALL SELECT t.owner_id,r.backend FROM task_races r JOIN tasks t ON t.id=r.task_id WHERE r.reserved_bytes>0`
+const activeAttempts = `SELECT owner_id,backend,id AS task_id,state,0 AS race FROM tasks WHERE state IN ('dispatching','running','reconciling','finalizing','cancel_requested')
+	UNION ALL SELECT t.owner_id,r.backend,r.task_id,
+	CASE WHEN r.phase IN ('failed','stopped') THEN r.phase
+	     WHEN t.state IN ('ready','failed','cancelled') OR
+	          (t.state='cancel_requested' AND (t.routing_mode='' OR t.reason NOT IN ('smart_route_rotate','smart_route_user_stop','surge_fault_stopping'))) THEN 'stopping'
+	     ELSE r.phase END,1 FROM task_races r JOIN tasks t ON t.id=r.task_id WHERE r.reserved_bytes>0`
 const activeAttemptsCount = `SELECT count(*),COALESCE(sum(owner_id=?),0) FROM (` + activeAttempts + `)`
 
 func backendSlots(ctx context.Context, tx *sql.Tx, engine Engine) (count, limit int, err error) {
@@ -419,7 +423,7 @@ func (s Service) stopRace(ctx context.Context, r raceWork, attempt downloaders.A
 		}
 	}
 	o, err := adapter.Query(ctx, r.job)
-	if (r.ack && errors.Is(err, downloaders.ErrJobMissing)) || o.Phase == "failed" || o.Phase == "complete" || o.Phase == "cancelled" {
+	if ((r.ack || r.backend == "surge") && errors.Is(err, downloaders.ErrJobMissing)) || o.Phase == "failed" || o.Phase == "complete" || o.Phase == "cancelled" {
 		return s.finishRace(ctx, r, "stopped", nil)
 	}
 	if err != nil && !errors.Is(err, downloaders.ErrJobMissing) {
@@ -438,7 +442,7 @@ func (s Service) finishRace(ctx context.Context, r raceWork, phase string, issue
 		return err
 	}
 	if r.submitStarted || r.job != "" {
-		if err := s.cleanupProviderAttempt(ctx, r.backend, r.attempt, r.volume); err != nil {
+		if err := s.cleanupProviderAttempt(ctx, r.work); err != nil {
 			return err
 		}
 	}
@@ -553,7 +557,7 @@ func (s Service) processWithRace(ctx context.Context, w work) error {
 	if r.reserved > 0 {
 		return nil
 	}
-	if err := s.cleanupProviderAttempt(ctx, w.backend, w.attempt, w.volume); err != nil {
+	if err := s.cleanupProviderAttempt(ctx, w); err != nil {
 		return err
 	}
 	if err := s.cleanAttempt(w.backend, w.attempt, w.volume, w.mapping); err != nil {

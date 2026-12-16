@@ -41,6 +41,7 @@
 | [2026-12-16-01-baidu-resource-modes](2026-12-16-01-baidu-resource-modes.md) | 百度写入档位已发布，线上使用均衡档 | done | [发布与档位对照](../changelog/2026-12-16-01-baidu-resource-modes.md#正式发布) |
 | [2026-12-16-02-baidu-write-tail](2026-12-16-02-baidu-write-tail.md) | 顺序索引分组提交已发布，线上功能验收通过 | done | [正式发布与验收](../changelog/2026-12-16-02-baidu-write-tail.md#正式发布) |
 | [2026-12-16-03-readme-overview](2026-12-16-03-readme-overview.md) | 重写项目介绍，列出实测表现和部署条件 | done | [文档调整与核对](../changelog/2026-12-16-03-readme-overview.md) |
+| [2026-12-16-04-surge-slot-recovery](2026-12-16-04-surge-slot-recovery.md) | Surge 提交恢复与槽位明细，本地开发和验证 | done | [恢复与回归](../changelog/2026-12-16-04-surge-slot-recovery.md) |
 
 ## 待办
 

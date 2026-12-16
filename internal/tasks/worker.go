@@ -16,6 +16,8 @@ import (
 	"github.com/MoMoJee/fetchlane/internal/httpapi"
 )
 
+const surgePreflightFailed = "surge_preflight_failed"
+
 type work struct {
 	id, owner, attempt, requested, backend, job, state string
 	source, options                                    []byte
@@ -610,7 +612,11 @@ func (s Service) process(ctx context.Context, w work) error {
 		if (err != nil && o.Phase != "failed") || o.JobID == "" {
 			return s.recordDiagnostic(ctx, w, err)
 		}
-		_, err = s.DB.ExecContext(ctx, `UPDATE tasks SET job_id=? WHERE id=? AND attempt_id=? AND state='cancel_requested'`, o.JobID, w.id, w.attempt)
+		var diagnostic []byte
+		if o.Phase == "failed" {
+			diagnostic = attemptDiagnostic(err, w)
+		}
+		_, err = s.DB.ExecContext(ctx, `UPDATE tasks SET job_id=?,error_json=COALESCE(?,error_json) WHERE id=? AND attempt_id=? AND state='cancel_requested'`, o.JobID, diagnostic, w.id, w.attempt)
 		return err
 	}
 	if w.job == "" {
@@ -819,6 +825,15 @@ func (s Service) observe(ctx context.Context, w work, o downloaders.Observation,
 			// Keep the logical task eligible after the old attempt is reclaimed.
 			if _, err := tx.ExecContext(ctx, `UPDATE tasks SET state='cancel_requested',job_id=?,cancel_ack=1,reason=?,error_json=?,updated_at=?,revision=revision+1
                 WHERE id=? AND attempt_id=? AND state IN ('dispatching','running','reconciling')`, o.JobID, surgeStopReason, diagnostic, now.Unix(), w.id, w.attempt); err != nil {
+				return err
+			}
+			return tx.Commit()
+		}
+		// Delayed staging cleanup only carries an attempt ID. Persist the
+		// preflight UUID and reclaim it before allowing a manual retry.
+		if w.backend == "surge" && o.JobID != w.attempt {
+			if _, err := tx.ExecContext(ctx, `UPDATE tasks SET state='cancel_requested',job_id=?,reason=?,error_json=?,updated_at=?,revision=revision+1
+				WHERE id=? AND attempt_id=? AND state IN ('dispatching','running','reconciling')`, o.JobID, surgePreflightFailed, diagnostic, now.Unix(), w.id, w.attempt); err != nil {
 				return err
 			}
 			return tx.Commit()

@@ -935,6 +935,40 @@ dialog .actions {
 .rate strong {
   font-size: 0.95rem;
 }
+.slot-occupants {
+  width: 100%;
+  border-collapse: collapse;
+  text-align: left;
+  font-size: 0.92rem;
+}
+.slot-occupants th,
+.slot-occupants td {
+  padding: 8px;
+  border-bottom: 1px solid var(--line);
+}
+.slot-occupants th {
+  background: var(--quiet);
+  color: var(--muted);
+}
+.slot-occupants td:last-child {
+  font-family: ui-monospace, monospace;
+}
+@media (max-width: 640px) {
+  .slot-occupants tr {
+    display: grid;
+    grid-template-columns: 1fr 3.5em 7em;
+  }
+  .slot-occupants tr > :last-child {
+    grid-column: 1 / -1;
+  }
+  .slot-occupants thead th:last-child {
+    display: none;
+  }
+  .slot-occupants td:last-child::before {
+    content: '任务编号 ';
+    color: var(--muted);
+  }
+}
 .donut {
   display: flex;
   align-items: center;

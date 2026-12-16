@@ -89,8 +89,14 @@ func (c *Client) do(ctx context.Context, method, endpoint string, authenticated 
 	if response == nil {
 		return nil
 	}
-	decoder := json.NewDecoder(io.LimitReader(res.Body, 64<<10))
-	if err := decoder.Decode(response); err != nil || decoder.Decode(new(any)) != io.EOF {
+	limit := int64(64 << 10)
+	if endpoint == c.endpoint+"/list" {
+		// The unpaginated history can be much larger than an individual result.
+		limit = 16 << 20
+	}
+	reader := &io.LimitedReader{R: res.Body, N: limit + 1}
+	decoder := json.NewDecoder(reader)
+	if err := decoder.Decode(response); err != nil || decoder.Decode(new(any)) != io.EOF || reader.N == 0 {
 		return errors.New("invalid Surge control response")
 	}
 	return nil
