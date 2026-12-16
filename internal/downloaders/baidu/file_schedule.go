@@ -311,7 +311,7 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 		}
 		if firstErr == nil {
 			fill()
-			if stageQueue != nil && result.err == nil {
+			if stageQueue != nil && result.err == nil && !result.report.staged {
 				select {
 				case stageQueue <- downloaders.Output{RelativePath: attempt.Folder + "/" + filepath.ToSlash(files[result.index].local), Size: files[result.index].Size}:
 				default:
@@ -326,16 +326,18 @@ func (a *CLIAdapter) downloadOfficialFiles(ctx context.Context, attempt download
 		close(stageQueue)
 		<-staged
 	}
-	cancel()
-	if prefetch != nil {
-		<-prefetch
-	}
+	// Keep a successful batch live through its final sync and index writes.
+	// Failed downloads already canceled run, and the caller can still cancel.
 	if finishBatch != nil {
 		err := finishBatch()
 		finishBatch = nil
 		if firstErr == nil {
 			firstErr = err
 		}
+	}
+	cancel()
+	if prefetch != nil {
+		<-prefetch
 	}
 	if firstErr != nil {
 		return firstErr

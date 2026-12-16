@@ -28,25 +28,37 @@ func alignedOutput(n int64) int64 {
 }
 
 type sequenceQueue struct {
-	verify            writeAdmission
-	resources         *adaptiveResources
-	writes, placement chan struct{}
-	writeDone         chan struct{}
-	appendMu          sync.Mutex
-	poolMu            sync.Mutex
-	buffers           chan mappedBlock
-	batches           int
+	blockSize, maxVerify int
+	verify               writeAdmission
+	resources            *adaptiveResources
+	writes, placement    chan struct{}
+	writeDone            chan struct{}
+	appendMu             sync.Mutex
+	poolMu               sync.Mutex
+	buffers              chan mappedBlock
+	batches              int
 }
 
 func newSequenceQueue() *sequenceQueue {
+	return sequenceQueueForProfile("balanced")
+}
+
+func sequenceQueueForProfile(profile string) *sequenceQueue {
 	q := &sequenceQueue{
+		blockSize: sequentialBlock, maxVerify: verifySlots,
 		resources: newAdaptiveResources(),
 		writes:    make(chan struct{}, sequentialWriteSlots),
 		writeDone: make(chan struct{}, 1),
 		placement: make(chan struct{}, 1),
 	}
+	switch profile {
+	case "memory":
+		q.maxVerify = 4
+	case "throughput":
+		q.blockSize = 4 << 20
+	}
 	if q.resources == nil {
-		q.verify.limit = mappingSlots()
+		q.verify.limit = min(mappingSlots(), q.maxVerify)
 	}
 	return q
 }
@@ -89,7 +101,22 @@ func (q *sequenceQueue) detachBuffers() {
 	}
 }
 
+// Bound retained metadata and the JSON encoding burst on small hosts.
+const (
+	maxDeferredIndexes = 128
+	maxDeferredExtents = 8192
+	indexWriters       = 4
+)
+
+type pendingIndex struct {
+	index    sequentialIndex
+	modified time.Time
+}
+
 type sequenceBatch struct {
+	indexMu         sync.Mutex
+	pending         []pendingIndex
+	pendingRanges   int
 	work            work
 	queue           *sequenceQueue
 	root            *os.Root
@@ -141,29 +168,18 @@ func (s Service) openSequentialBatch(ctx context.Context, w work, outputs []down
 	go func() { defer close(sampled); b.sampleWrites(run) }()
 	closeBatch := func() error {
 		b.queue.detachBuffers()
-		stop()
-		<-sampled
+		defer func() { <-sampled }()
+		if b.indexed.Load() == 0 {
+			// No range file used the reservation. Stop any pending placement.
+			stop()
+		} else {
+			defer stop()
+		}
 		<-b.ready
 		if b.closeDirect != nil {
 			b.closeDirect()
 		}
-		var finishErr error
-		if b.file != nil {
-			if b.indexed.Load() > 0 {
-				started := time.Now()
-				finishErr = errors.Join(b.file.Truncate(b.next), b.file.Sync())
-				if finishErr == nil {
-					slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_batch_synced", "bytes", b.received.Load(), "files", b.indexed.Load(), "sync_ms", time.Since(started).Milliseconds())
-				}
-			}
-			finishErr = errors.Join(finishErr, b.file.Close())
-		}
-		// Canceled attempts and failed preparation have no published rows.
-		// Existing staging_cleanup reaps any interrupted attempt directory.
-		if b.indexed.Load() == 0 {
-			finishErr = errors.Join(finishErr, root.RemoveAll(b.directory))
-		}
-		return errors.Join(finishErr, root.Close())
+		return errors.Join(b.finish(run), root.Close())
 	}
 	stage := func(ctx context.Context, stream downloaders.RangeStream) error {
 		if allowed[stream.Output.RelativePath] != stream.Output.Size {
@@ -180,6 +196,34 @@ func (s Service) openSequentialBatch(ctx context.Context, w work, outputs []down
 		return b.stage(ctx, stream)
 	}
 	return stage, closeBatch, nil
+}
+
+// The directory belongs to this unpublished batch. If a group fails, remove
+// even its successful siblings so no partial index set can be reused. Ordinary
+// copies live outside this directory and remain valid for recovery.
+func (b *sequenceBatch) finish(ctx context.Context) error {
+	var err error
+	if b.indexed.Load() > 0 {
+		err = ctx.Err()
+		if err == nil {
+			started := time.Now()
+			err = errors.Join(b.file.Truncate(b.next), b.file.Sync())
+			dataSync := time.Since(started)
+			if err == nil {
+				err = b.flushIndexes(ctx)
+			}
+			if err == nil {
+				slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_batch_synced", "bytes", b.received.Load(), "files", b.indexed.Load(), "sync_ms", dataSync.Milliseconds(), "index_flush_ms", (time.Since(started) - dataSync).Milliseconds())
+			}
+		}
+	}
+	if b.file != nil {
+		err = errors.Join(err, b.file.Close())
+	}
+	if b.indexed.Load() == 0 || err != nil {
+		err = errors.Join(err, b.root.RemoveAll(b.directory))
+	}
+	return err
 }
 
 func (b *sequenceBatch) sampleWrites(ctx context.Context) {
@@ -328,8 +372,65 @@ func (b *sequenceBatch) stage(ctx context.Context, stream downloaders.RangeStrea
 	if _, err := index.validate(b.work.id, b.work.owner, rel, index.Size, index.Digest, b.allocated); err != nil {
 		return err
 	}
+	// Avoid competing with direct writes for journal commits on a shared spindle.
+	// Bound retained metadata even for unusually large batches. Overflow uses
+	// the original synchronous path, with the same fallback on failure.
+	item := pendingIndex{index, finished.SourceModified}
+	b.indexMu.Lock()
+	deferWrite := len(b.pending) < maxDeferredIndexes && b.pendingRanges+cap(index.Extents) <= maxDeferredExtents
+	if deferWrite {
+		b.pending = append(b.pending, item)
+		b.pendingRanges += cap(index.Extents)
+	}
+	b.indexMu.Unlock()
+	if !deferWrite {
+		if err := b.persistIndex(item); err != nil {
+			return err
+		}
+	}
+	keep = true
+	b.indexed.Add(1)
+	return nil
+}
+
+// Called once, after every stage has returned and the shared data file is durable.
+func (b *sequenceBatch) flushIndexes(ctx context.Context) error {
+	// Give the filesystem a chance to share journal commits, without
+	// removing the file or directory syncs. Drain all writers before close.
+	for group := range slices.Chunk(b.pending, indexWriters) {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		var wg sync.WaitGroup
+		var faults [indexWriters]error
+		for i, item := range group {
+			wg.Go(func() { faults[i] = b.persistIndex(item) })
+		}
+		wg.Wait()
+		if err := errors.Join(faults[:]...); err != nil {
+			return err
+		}
+	}
+	b.pending = nil
+	b.pendingRanges = 0
+	return ctx.Err()
+}
+
+func (b *sequenceBatch) persistIndex(item pendingIndex) (err error) {
+	index := item.index
+	rel := filepath.FromSlash(index.Relative)
 	started := time.Now()
 	name := sequentialIndexPath(rel)
+	// A rename can succeed before a later stat, mkdir or sync fails. An
+	// inline overflow then falls back to ordinary copying, whose cleanup
+	// must never see this as the last index and unlink the shared data.
+	defer func() {
+		if err != nil {
+			if cleanup := b.root.Remove(name); cleanup != nil && !errors.Is(cleanup, os.ErrNotExist) {
+				err = errors.Join(err, cleanup, downloaders.ErrInvalidOutput)
+			}
+		}
+	}()
 	if err := writeStoredJSON(b.root, name, index); err != nil {
 		return err
 	}
@@ -340,14 +441,11 @@ func (b *sequenceBatch) stage(ctx context.Context, stream downloaders.RangeStrea
 	if err := b.root.MkdirAll(filepath.Dir(rel), 0700); err != nil {
 		return err
 	}
-	receipt := preparedOutput{Indexed: true, Bytes: index.Size, SourceModified: finished.SourceModified.UnixNano(), TargetModified: stat.ModTime().UnixNano()}
+	receipt := preparedOutput{Indexed: true, Bytes: index.Size, SourceModified: item.modified.UnixNano(), TargetModified: stat.ModTime().UnixNano()}
 	if err := savePreparedOutput(b.root, rel, receipt); err != nil {
-		_ = b.root.Remove(name)
 		return err
 	}
-	keep = true
-	b.indexed.Add(1)
-	slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_index_prepared", "bytes", index.Size, "ranges", seen, "index_ms", time.Since(started).Milliseconds())
+	slog.Info("Baidu transfer stage", "task_id", b.work.id, "attempt_id", b.work.attempt, "stage", "sequential_index_prepared", "bytes", index.Size, "ranges", len(index.Extents), "index_ms", time.Since(started).Milliseconds())
 	return nil
 }
 
@@ -435,11 +533,17 @@ func (b *sequenceBatch) appendRange(ctx context.Context, source io.ReaderAt, chu
 	faults := make([]error, (len(buf)-1)/sequentialBlock+1)
 	planner, adaptive := b.direct.(interface{ writePlan() (io.WriterAt, int) })
 enqueue:
-	for start := 0; start < len(buf); start += sequentialBlock {
+	for pos := 0; pos < len(buf); {
+		start, block := pos, b.queue.blockSize
 		writer := b.direct
 		if adaptive {
 			next, depth := planner.writePlan()
 			writer = next
+			// Bound new writes to 3 MiB under pressure even in throughput mode.
+			// Already issued writes drain with their original size and priority.
+			if depth < cap(b.queue.writes) {
+				block = sequentialBlock
+			}
 			// appendMu serializes admission. Only completions can reduce occupancy
 			// while we wait. Already issued requests retain their original priority.
 			for depth < cap(b.queue.writes) && len(b.queue.writes) >= depth {
@@ -462,6 +566,7 @@ enqueue:
 			faults[start/sequentialBlock] = ctx.Err()
 			break enqueue
 		}
+		pos += block
 		wg.Go(func() {
 			defer func() {
 				<-b.queue.writes
@@ -470,7 +575,7 @@ enqueue:
 				default:
 				}
 			}()
-			data := buf[start:min(len(buf), start+sequentialBlock)]
+			data := buf[start:min(len(buf), start+block)]
 			n, err := writer.WriteAt(data, offset+int64(start))
 			if err == nil && n != len(data) {
 				err = io.ErrShortWrite

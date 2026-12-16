@@ -103,6 +103,21 @@ func TestSequentialStageWritesBeforeFinalAndReclaimsOneFile(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	if len(b.pending) != 2 {
+		t.Fatalf("queued %d indexes", len(b.pending))
+	}
+	if _, err := root.Stat(preparedReceipt(a.stream.Output.RelativePath)); !os.IsNotExist(err) {
+		t.Fatal("receipt published before batch sync")
+	}
+	if err := b.file.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := b.flushIndexes(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if len(b.pending) != 0 || b.pendingRanges != 0 {
+		t.Fatal("retained index buffers")
+	}
 	if err := removeStoredFile(root, a.stream.Output.RelativePath); err != nil {
 		t.Fatal(err)
 	}

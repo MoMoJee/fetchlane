@@ -1,6 +1,6 @@
 # 应用运行配置与初始化
 
-> 最近核对 2026-12-14 · 字段按应用版本验收 · [运维入口](index.md)
+> 最近核对 2026-12-16 · 字段按应用版本验收 · [运维入口](index.md)
 
 ## 配置字段
 
@@ -163,11 +163,14 @@ curl -fsS -D range.headers -H "Authorization: Bearer $FETCHLANE_TOKEN" \
 
 ## 百度官方 API 并行下载
 
+[正式发布](../changelog/2026-12-15-08-adaptive-rollout.md#正式发布)保留两项策略默认关闭。低内存环境启用资源适配时建议保留接收缓冲保护。若需单独验证磁盘退让，请同时观察前台读延迟和后台交付速度。
+
 启动时读取以下环境变量，变更后重启。受控 JSON 中的 `dynamic_scheduler` 和 `sequential_storage` 默认均关闭，发布时保留原配置。开启动态调度时，进程内的百度并行任务共享 192 个在途 Range 请求名额和独立的 192 条数据 TCP 连接额度。探测、重试和尾段交接走同一套预算，空闲连接只占连接额度。外部 CLI 与控制 API 不在这两项统计内。
 
 | 环境变量 | 默认与作用 |
 |---|---|
 | `FETCHLANE_BAIDU_BYTES_PER_SECOND` | 未设置或 0 时不限速。正整数为进程内普通下载与并行分片共享的正文 B/s。负数和解析失败会阻止服务启动。 |
+| `FETCHLANE_BAIDU_WRITE_PROFILE` | 覆盖 JSON 的 `downloaders.baidu.write_profile`。默认 `balanced`，可选 `memory` 或 `throughput`。空值采用默认档，其他值在配置检查和启动时拒绝。只影响[百度顺序写入](deployment.md#百度写入档位)。 |
 | `FETCHLANE_BAIDU_IDLE_WRITES` | 默认关闭。`1` 让百度顺序直写线程始终采用空闲优先级，`auto` 按目标设备读压力短时退让。只影响支持顺序存储的 Linux 直写路径。 |
 | `FETCHLANE_ADAPTIVE_RESOURCES` | 默认关闭。值为 `1` 时按可见 CPU 与内存预算调整校验和映射池。平台、阈值及验证方法见[资源自适应](deployment.md#资源自适应)。 |
 | `FETCHLANE_BAIDU_SMALL_RCVBUF` | 默认跟随资源适配。值为 `0` 时沿用系统缓冲，`1` 时独立启用小内存策略，其他值跟随资源适配。仅在已知内存上限不超过 384 MiB 时向内核申请 64 KiB，只影响新数据连接。 |

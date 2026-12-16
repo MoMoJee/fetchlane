@@ -9,6 +9,9 @@
     "zip_retention_seconds": 86400
   },
   "downloaders": {
+    "baidu": {
+      "write_profile": "balanced"
+    },
     "surge": {
       "enabled": false,
       "slots": 2,

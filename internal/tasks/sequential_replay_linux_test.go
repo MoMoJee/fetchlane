@@ -39,7 +39,13 @@ func BenchmarkSequentialBacklog(b *testing.B) {
 		b.Fatal(err)
 	}
 	defer closeDirect()
-	queue := newSequenceQueue()
+	profile := os.Getenv("FETCHLANE_BAIDU_WRITE_PROFILE")
+	switch profile {
+	case "", "balanced", "memory", "throughput":
+	default:
+		b.Fatal("invalid FETCHLANE_BAIDU_WRITE_PROFILE")
+	}
+	queue := sequenceQueueForProfile(profile)
 	batch := sequenceBatch{
 		queue: queue, allocated: size, direct: direct,
 		buffers: queue.attachBuffers(),

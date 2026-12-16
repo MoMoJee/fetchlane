@@ -56,7 +56,7 @@ func (q *sequenceQueue) startSampling() {
 // attached before a growth can reuse the newly available mappings.
 func (q *sequenceQueue) applyLimits(limits resourceLimits) {
 	r := q.resources
-	limit := min(limits.cpu, limits.memory)
+	limit := min(limits.cpu, limits.memory, q.maxVerify)
 	changed := limits != r.limits
 	r.limits = limits
 	r.next = time.Now().Add(resourceInterval)
