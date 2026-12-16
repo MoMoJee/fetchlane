@@ -1,35 +1,70 @@
 # FetchLane（荟下载）
 
-FetchLane 是多用户大文件下载服务。用 Web 面板或 API 提交链接，服务端负责下载、校验和保存。任务完成后，可按文件断点取回，也可跨任务选择文件，打成 ZIP 再下载。
+FetchLane 是面向团队的自托管大文件下载服务。用户通过 Web 面板或 API 提交链接后，服务器会在后台下载、校验并保存文件。关闭浏览器后任务继续运行。文件就绪后，用户可以逐个下载，也可以跨任务打包成 ZIP。单个文件支持断点续传。
 
-## 使用已部署的服务
+## 下载与取回
 
-1. 打开站点的 `/login`，使用组织账号或管理员开通的本地账号登录。
-2. 在“下载任务”粘贴链接，选择智能下载或指定下载器。支持迅雷、百度网盘、aria2 和 Surge。可用来源和参数取决于[实例配置与账号权限](docs/downloader-capabilities.md)。
-3. 从任务详情下载单个文件，或在“我的文件”中按任务勾选。一次最多打包 200 份原文件。默认每人 50 GiB，成品保留 7 天，成功取回或打包会刷新原文件保留期，ZIP 保留 24 小时。
+登录站点后，在「下载任务」中粘贴链接或上传种子，选择智能下载或指定下载器。FetchLane 根据来源、账号权限和下载器状态选择路线。
 
-程序接入可从 `/account/tokens` 签发个人 Token，按需选择权限并在签发时保存明文。用 Bearer Token 调用 `GET /api/v1/downloaders` 查看可用能力，再按[请求示例](docs/plan/first-release/backend-contracts.md#首个-openapi-请求样例与回归断言)提交任务。完整接口见 [OpenAPI](api/openapi.yaml)。[荟下载 AI 助手技能](SKILL.md)首次使用时会询问站点。
+| 来源 | 下载方式 |
+|---|---|
+| HTTP / HTTPS 直链 | 普通公网链接最多可由迅雷、aria2 和 Surge 三路同时下载。系统交付第一份通过校验的文件，随后停止其余路线并回收暂存空间。 |
+| 百度网盘 | 支持分享链接、授权路径和文件 ID。外部分享先转存到授权目录，再并行下载分片。启用顺序存储后，系统可边接收边校验并写入持久卷。 |
+| 磁力链接与 BT 种子 | 公开种子可交给迅雷或 aria2，私有种子由 aria2 读取原始种子文件。 |
+| 其他协议 | 迅雷支持迅雷链接、电驴和 FTP，aria2 支持 FTP 和 SFTP。具体协议见[下载器能力表](docs/downloader-capabilities.md)。 |
 
-## 本地构建与预览
+任务详情显示各路线的速度和进度，用户可以手动停止某一路。在「我的文件」中可以按任务或文件名搜索，一次最多勾选 200 个文件打包。
 
-使用 Go 1.27.5、Node.js 24.24.0 和 npm 11.21.3。在仓库根目录先构建网页，Go 会嵌入构建产物。
+管理员统一管理下载器账号，为每位用户分配权限、并发额度和存储空间。任务、文件和归档按用户隔离。[默认配置](config/defaults.json)为每人提供 50 GiB 空间，成品保留 7 天，取回或成功打包后重新计时。ZIP 保留 24 小时。
 
-```sh
-npm --prefix web ci
-npm --prefix web run build
-go run ./cmd/fetchlane serve --listen 127.0.0.1:8080
-```
+## 性能实测
 
-打开 [登录页](http://127.0.0.1:8080/login)。可用 `/healthz` 和 `/api/v1/version` 检查进程和构建信息。未配置数据库时只提供页面和基础探测，登录和下载接口未注册。
+### 百度网盘多文件下载
 
-运行完整服务请按[初始化顺序](docs/operations/runtime-contract.md#初始化顺序)准备受控配置和存储卷，检查配置、应用迁移、创建管理员并带 `--config` 启动。下载器和第三方账号由部署方提供。
+以下测试均使用真实分享，从提交任务计时，直到文件全部就绪且每个任务都成功读回首段数据。三任务一组的用时包含错峰提交的间隔，吞吐按整组总字节数计算。
 
-## 文档
+| 测试场景与版本 | 文件总量 | 全程用时 | 平均吞吐 |
+|---|---|---|---|
+| [正式站点，单任务](docs/changelog/2026-12-14-03-baidu-storage-scheduler.md#生产复验) · `27ebf34` | 20 个文件，65.73 GB | 127.02 秒 | **517.46 MB/s** |
+| [隔离环境，三任务并发](docs/changelog/2026-12-14-03-baidu-storage-scheduler.md#正式构建验收) · `27ebf34` | 每份 11 个文件，共 118.94 GB | 209.84 秒 | **566.83 MB/s** |
+| [隔离环境，单任务均衡档](docs/changelog/2026-12-16-02-baidu-write-tail.md#正式发布) · `c908e707` | 11 个文件，39.65 GB | 74.21 秒 | **534.25 MB/s** |
 
-- [文档索引与发布状态](docs/index.md) · [需求](docs/requirements.md) · [验收标准](docs/acceptance.md)
-- [架构](docs/architecture.md) · [开发与验证](docs/development.md) · [测试运行手册](docs/plan/first-release/verification.md)
-- [部署与运维](docs/operations/index.md) · [下载器账号](docs/downloader-accounts.md) · [默认配置](config/defaults.json)
+正式站点这轮测试中，数据连接峰值为 192 条，CPU 占用峰值约为 35.3 个逻辑核。20 个文件共通过 80 次 HTTP Range 读取核对。
 
-项目协调者负责校验和发布仓库，管理私有 GitLab 项目与公开 GitHub 仓库的同步。私有部署登记由部署人员按 [部署说明](docs/operations/deployment.md) 查找。[GitHub 公开仓库](https://github.com/MoMoJee/fetchlane)
+我们用同一份 39.65 GB 的分享[对比了两种索引写入方式](docs/changelog/2026-12-16-02-baidu-write-tail.md#真实分享)，每种各测三轮。将逐件提交改为数据同步后分组提交，每组最多 4 份索引。全程吞吐中位数从 487.52 升至 527.17 MB/s，收完数据到文件就绪的等待时间中位数从 6.73 秒缩短至 **2.10 秒**。
 
-项目采用 [MIT 许可证](LICENSE)。下载器依赖及其运行环境遵循各自许可。
+### 迅雷与 aria2
+
+| 测试条件 | 实测结果 |
+|---|---|
+| [迅雷与直连对照](docs/plan/first-release/candidate-acceptance.md#e15-两轮对照)，同一镜像站的 5.82 GiB 文件，第二轮交换下载顺序 | 迅雷两轮有效吞吐分别为直连的 **2.57 倍、4.05 倍**。计入完成验证后，第一轮用时从 210.60 秒降至 117.58 秒，第二轮从 297.36 秒降至 109.42 秒。 |
+| [aria2 单源分段](docs/downloader-capabilities.md#rc12-单文件多路并发)，128 MiB 文件，源站每条连接限速 4 MiB/s | 单连接用时 31.98 秒，16 条连接同时传输用时 **2.00 秒**。 |
+
+### 受限资源下的内存与吞吐
+
+在[限制为 2 个逻辑核心、4 GiB 内存的隔离测试](docs/changelog/2026-12-15-09-small-host-acceptance.md#百度数据路径)中，两个物理核各用一个线程，百度下载器从本机 TLS 服务读取一个 3 GiB 文件。开启资源自适应和磁盘退让后，下载进程峰值常驻内存从 369 MiB 降至 146 MiB，吞吐从 197.10 MB/s 降至 153.10 MB/s。
+
+## 部署要求
+
+| 组件 | 部署条件 |
+|---|---|
+| 运行环境 | 正式发布使用 Linux amd64。FetchLane 可执行文件内嵌 Web 面板，使用 SQLite 保存任务和用户数据。 |
+| 存储 | 准备可写的 SSD 暂存卷和持久卷。SSD 存放在途数据与 ZIP 临时文件，持久卷保存数据库、成品和归档。百度顺序写入使用支持直接写入、预分配和打洞的 ext4 卷。 |
+| 访问与登录 | 配置 HTTPS 站点和本地管理员账号。组织单点登录使用 OIDC。 |
+| 下载器 | 标准部署接入迅雷和百度网盘，可加装 aria2 和 Surge。部署方提供下载器及账号授权。百度并行下载使用 OAuth，处理分享链接还需百度 CLI。 |
+
+平台默认提供 16 个运行槽位，单用户最多占用 4 个。每条竞速路线单独占用一个槽位并预留暂存空间。例如，一个 10 GiB 的文件同时走三条路线，需要 3 个槽位和 30 GiB 暂存空间。
+
+百度顺序写入默认使用均衡档。内存受限的容器可选省内存档，独占空闲磁盘阵列时可选大块写入档。各档的写入和校验并发见[百度写入档位](docs/operations/deployment.md#百度写入档位)。
+
+从源码[构建可执行文件](docs/plan/first-release/engineering-baseline.md#从干净检出构建)使用 Go 1.27.5、Node.js 24.24.0 和 npm 11.21.3。按[初始化步骤](docs/operations/runtime-contract.md#初始化顺序)检查配置、执行数据库迁移、创建管理员并启动服务。检查 `/healthz` 和 `/readyz`，再从 `/login` 登录，确认下载器可用。
+
+## API 与自动化
+
+在 `/account/tokens` 签发个人 Token，按需授予权限。程序使用 Bearer Token 调用 `GET /api/v1/downloaders` 查询可用下载器，再按[请求示例](docs/plan/first-release/backend-contracts.md#首个-openapi-请求样例与回归断言)提交任务。完整接口见 [OpenAPI](api/openapi.yaml)。[荟下载 AI 助手技能](SKILL.md)可代已授权用户提交任务、跟踪进度并取回文件。
+
+[文档索引](docs/index.md) · [架构](docs/architecture.md) · [部署说明](docs/operations/deployment.md) · [下载器账号](docs/downloader-accounts.md)
+
+## 许可证
+
+FetchLane 采用 [MIT 许可证](LICENSE)。第三方下载器及其运行环境遵循各自许可。
